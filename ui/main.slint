@@ -294,6 +294,31 @@ export component App inherits Window {
     in property <[WatchFolderRow]> watch-folder-rows;
     in property <[WatchCandidateRow]> watch-candidate-rows;
     in-out property <string> auto-notice;
+    in-out property <int> web-tab;
+    in-out property <bool> web-enabled;
+    in-out property <string> web-bind-ip: "127.0.0.1";
+    in-out property <string> web-port: "8080";
+    in-out property <string> web-username: "admin";
+    in-out property <string> web-password;
+    in-out property <bool> web-has-password;
+    in-out property <bool> web-https;
+    in-out property <string> web-cert-path;
+    in-out property <string> web-key-path;
+    in-out property <bool> web-bypass-localhost;
+    in-out property <bool> web-bypass-subnet;
+    in-out property <string> web-whitelist;
+    in-out property <string> web-max-failures: "5";
+    in-out property <string> web-ban-minutes: "60";
+    in-out property <string> web-session-minutes: "60";
+    in-out property <bool> web-clickjacking: true;
+    in-out property <bool> web-csrf: true;
+    in-out property <bool> web-secure-cookie: true;
+    in-out property <bool> web-host-validation: true;
+    in-out property <string> web-server-domains;
+    in-out property <bool> web-custom-headers-on;
+    in-out property <string> web-custom-headers-text;
+    in-out property <string> web-status-line;
+    in-out property <string> web-notice;
     in-out property <string> torrent-query;
     in property <string> torrent-folder;
     in property <string> torrent-name;
@@ -404,6 +429,7 @@ export component App inherits Window {
                 if root.modal==11 { root.execute("torrent-back",""); }
                 else if root.modal==12 { root.modal=root.recent-return; }
                 else if root.modal==13 { root.execute("auto-back",""); }
+                else if root.modal==14 { root.execute("web-back",""); }
                 else { root.modal=0; shortcuts.focus(); }
                 return accept;
             }
@@ -435,6 +461,12 @@ export component App inherits Window {
                 label: parent.width < 980px ? "RSS" : "RSS 与自动";
                 outline: true; enabled: root.free;
                 clicked => { root.execute("automation-open",""); }
+            }
+            Btn {
+                visible: parent.width >= 980px;
+                x: 298px; y: 16px; width: 84px;
+                label: "Web 管理"; outline: true; enabled: root.free;
+                clicked => { root.execute("web-open",""); }
             }
             Btn { x: parent.width - 663px; y: 16px; width: 86px; label: "粘贴链接";
                 enabled: root.free; clicked => { root.execute("paste",""); } }
@@ -658,13 +690,76 @@ export component App inherits Window {
             visible: !root.free && !root.popup; background: #00000055;
             TouchArea {}
             Rectangle {
-                width: root.modal==13 ? min(820px, root.width - 48px) : root.modal==11 ? min(720px, root.width - 64px) : 516px;
-                height: root.modal==2 ? 231px : root.modal==5 ? 298px : root.modal==13 ? min(650px, root.height - 28px) : root.modal==11 ? min(592px, root.height - 44px) : 490px;
+                width: root.modal==13 ? min(820px, root.width - 48px) : root.modal==14 ? min(760px, root.width - 64px) : root.modal==11 ? min(720px, root.width - 64px) : 516px;
+                height: root.modal==2 ? 231px : root.modal==5 ? 298px : root.modal==13 ? min(650px, root.height - 28px) : root.modal==14 ? min(620px, root.height - 36px) : root.modal==11 ? min(592px, root.height - 44px) : 490px;
                 x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
                 background: Ink.bg; border-width: 1px; border-color: Ink.fg; border-radius: 4px;
                 Rectangle {
                     x: 26px; width: parent.width - 52px;
-                    Label { y: 22px; height: 36px; font-size: 21px; font-weight: 600; text: root.modal==1 ? "新建下载" : root.modal==11?"选择文件":root.modal==12?"最近保存目录":root.modal==13?"RSS 与自动":root.modal==3?"设置":root.modal==10?"BT 节点详情":root.modal==4?"批量下载":root.modal==5?"任务限速":root.modal==9?"关于 OFDown":root.confirm-title; }
+                    Label { y: 22px; height: 36px; font-size: 21px; font-weight: 600; text: root.modal==1 ? "新建下载" : root.modal==11?"选择文件":root.modal==12?"最近保存目录":root.modal==13?"RSS 与自动":root.modal==14?"Web 管理":root.modal==3?"设置":root.modal==10?"BT 节点详情":root.modal==4?"批量下载":root.modal==5?"任务限速":root.modal==9?"关于 OFDown":root.confirm-title; }
+                    if root.modal==14: Rectangle {
+                        for tab[i] in ["基本与 HTTPS", "认证与安全"]: Btn {
+                            x: parent.width - 230px + i * 118px; y: 22px; width: 112px; height: 32px;
+                            label: tab; outline: true; primary: root.web-tab == i;
+                            clicked => { root.web-tab = i; }
+                        }
+                        Rule { y: 66px; }
+                        if root.web-tab == 0: Rectangle {
+                            Preference { x: 0; y: 72px; height: 36px; width: 224px; label: "启用 Web 管理界面"; checked <=> root.web-enabled; enabled: !root.busy; }
+                            Hint { x: 244px; y: 72px; width: 64px; height: 36px; text: "监听 IP"; }
+                            Field { x: 310px; y: 74px; width: 170px; height: 34px; hint: "127.0.0.1"; enabled: !root.busy; value <=> root.web-bind-ip; }
+                            Hint { x: 492px; y: 72px; width: 40px; height: 36px; text: "端口"; }
+                            Field { x: 534px; y: 74px; width: parent.width - 534px; height: 34px; hint: "8080"; enabled: !root.busy; value <=> root.web-port; }
+                            Hint { x: 0; y: 116px; height: 22px; text: root.web-status-line; }
+                            Rule { y: 144px; }
+                            Hint { x: 0; y: 154px; width: 220px; height: 20px; text: "管理员用户名（默认 admin）"; }
+                            Hint { x: 236px; y: 154px; width: parent.width - 236px; height: 20px; text: root.web-has-password ? "管理员密码（已设加密口令，留空不改）" : "管理员密码（至少 8 位，启用前必填）"; }
+                            Field { x: 0; y: 178px; width: 220px; height: 36px; hint: "admin"; enabled: !root.busy; value <=> root.web-username; }
+                            Field { x: 236px; y: 178px; width: parent.width - 236px; height: 36px; secret: true; enabled: !root.busy; hint: root.web-has-password ? "留空保持原密码" : "输入至少 8 位密码"; value <=> root.web-password; }
+                            Rule { y: 224px; }
+                            Preference { x: 0; y: 232px; height: 36px; width: 312px; label: "启用 HTTPS（TLS PEM 证书）"; checked <=> root.web-https; enabled: !root.busy; }
+                            Hint { x: 324px; y: 232px; width: parent.width - 324px; height: 36px; text: "非本机监听强烈建议开启 HTTPS 加密传输。"; }
+                            Hint { x: 0; y: 274px; height: 20px; text: "PEM 证书路径（支持证书链，最大 1 MiB）"; }
+                            Field { x: 0; y: 296px; width: parent.width - 82px; height: 34px; enabled: root.web-https && !root.busy; hint: "例如 cert.pem"; value <=> root.web-cert-path; }
+                            Btn { x: parent.width - 74px; y: 296px; width: 74px; height: 34px; outline: true; enabled: root.web-https && !root.busy; label: "浏览"; clicked => { root.execute("web-browse-cert",""); } }
+                            Hint { x: 0; y: 336px; height: 20px; text: "PEM 私钥路径（PKCS#8 / RSA / EC 私钥）"; }
+                            Field { x: 0; y: 358px; width: parent.width - 82px; height: 34px; enabled: root.web-https && !root.busy; hint: "例如 key.pem"; value <=> root.web-key-path; }
+                            Btn { x: parent.width - 74px; y: 358px; width: 74px; height: 34px; outline: true; enabled: root.web-https && !root.busy; label: "浏览"; clicked => { root.execute("web-browse-key",""); } }
+                            Hint { x: 0; y: 398px; height: 20px; text: "禁用 UPnP 外网自动端口映射；备用外部 Web UI 与 DDNS 已评估暂缓。"; }
+                        }
+                        if root.web-tab == 1: Rectangle {
+                            Preference { x: 0; y: 72px; width: 334px; height: 36px; label: "免验证（本机真实回环 IP）"; checked <=> root.web-bypass-localhost; enabled: !root.busy; }
+                            Preference { x: 0; y: 110px; width: 334px; height: 36px; label: "免验证（白名单 CIDR 子网）"; checked <=> root.web-bypass-subnet; enabled: !root.busy; }
+                            Hint { x: 0; y: 150px; width: 334px; height: 20px; text: "子网白名单 CIDR（逗号或换行分隔，上限 32 条）"; }
+                            TrackerList { x: 0; y: 172px; width: 334px; height: 80px; enabled: root.web-bypass-subnet && !root.busy; hint: "例如 192.168.1.0/24"; value <=> root.web-whitelist; }
+                            Rule { x: 0; y: 262px; width: 334px; }
+                            Hint { x: 0; y: 274px; width: 104px; height: 20px; text: "失败封禁次数"; }
+                            Hint { x: 114px; y: 274px; width: 104px; height: 20px; text: "封禁时长(分)"; }
+                            Hint { x: 228px; y: 274px; width: 106px; height: 20px; text: "会话超时(分)"; }
+                            Field { x: 0; y: 298px; width: 104px; height: 34px; enabled: !root.busy; value <=> root.web-max-failures; }
+                            Field { x: 114px; y: 298px; width: 104px; height: 34px; enabled: !root.busy; value <=> root.web-ban-minutes; }
+                            Field { x: 228px; y: 298px; width: 106px; height: 34px; enabled: !root.busy; value <=> root.web-session-minutes; }
+                            Hint { x: 0; y: 344px; width: 334px; height: 66px; wrap: word-wrap; vertical-alignment: top; text: "仅依据系统 TCP 对端真实 IP 判定免验证，不采信伪造代理头；默认关闭免验证。"; }
+                            Rectangle { x: 346px; y: 74px; width: 1px; height: parent.height - 184px; background: Ink.line; }
+                            Preference { x: 358px; y: 72px; width: parent.width - 358px; height: 34px; label: "防点击劫持 (X-Frame-Options: DENY)"; checked <=> root.web-clickjacking; enabled: !root.busy; }
+                            Preference { x: 358px; y: 106px; width: parent.width - 358px; height: 34px; label: "启用 CSRF 保护 (X-OFDown-CSRF)"; checked <=> root.web-csrf; enabled: !root.busy; }
+                            Preference { x: 358px; y: 140px; width: parent.width - 358px; height: 34px; label: "HTTPS 强制 Secure Cookie"; checked <=> root.web-secure-cookie; enabled: !root.busy; }
+                            Preference { x: 358px; y: 174px; width: parent.width - 358px; height: 34px; label: "验证 Host 头防 DNS 重绑定"; checked <=> root.web-host-validation; enabled: !root.busy; }
+                            Hint { x: 358px; y: 210px; width: parent.width - 358px; height: 20px; text: "允许的服务器域名（可选，逗号分隔）"; }
+                            Field { x: 358px; y: 232px; width: parent.width - 358px; height: 34px; hint: "例如 nas.local"; enabled: root.web-host-validation && !root.busy; value <=> root.web-server-domains; }
+                            Preference { x: 358px; y: 274px; width: parent.width - 358px; height: 34px; label: "附加自定义 HTTP 响应头"; checked <=> root.web-custom-headers-on; enabled: !root.busy; }
+                            TrackerList { x: 358px; y: 310px; width: parent.width - 358px; height: 100px; enabled: root.web-custom-headers-on && !root.busy; hint: "每行一条 名称: 值（禁止覆盖内置安全响应头）"; value <=> root.web-custom-headers-text; }
+                        }
+                        Rule { y: parent.height - 104px; }
+                        Hint { y: parent.height - 96px; height: 24px;
+                            text: root.web-notice != "" ? root.web-notice : "Web 管理仅限默认下载目录与受控任务操作，密码以 PBKDF2-HMAC-SHA256 加密存储。"; }
+                        Btn { x: parent.width - 294px; y: parent.height - 62px; width: 76px; label: "关闭"; enabled: !root.busy;
+                            clicked => { root.execute("web-back",""); } }
+                        Btn { x: parent.width - 210px; y: parent.height - 62px; width: 88px; outline: true; label: "仅保存"; enabled: !root.busy;
+                            clicked => { root.execute("web-save",""); } }
+                        Btn { x: parent.width - 114px; y: parent.height - 62px; width: 114px; primary: true; label: root.busy ? "处理中" : "保存并关闭"; enabled: !root.busy;
+                            clicked => { root.execute("web-save-close",""); } }
+                    }
                     if root.modal==13: Rectangle {
                         for tab[i] in ["RSS 订阅", "下载规则", "监控目录"]: Btn {
                             x: parent.width - 318px + i * 106px; y: 22px; width: 100px; height: 32px;
@@ -1066,7 +1161,9 @@ export component App inherits Window {
                         Preference { y:240px; label:"始终显示 OFDown 托盘图标"; checked<=>root.tray-always; enabled:root.windows-desktop && !root.busy; }
                         Preference { y:276px; label:"每次运行首次转入托盘时询问"; checked<=>root.tray-hint; enabled:root.windows-desktop && !root.busy; }
                         Preference { y:312px; label:"下载活动期间防止系统自动睡眠"; checked<=>root.prevent-sleep; enabled:root.windows-desktop && !root.busy; }
-                        Hint { y:376px; width:root.warning==""?(root.windows-desktop?224px:348px):parent.width; height:40px; text:root.warning!=""?root.warning:root.windows-desktop?"手动退出有活动任务时会确认并保存进度。":"托盘与防休眠设置适用于 Windows。"; wrap:word-wrap; }
+                        Hint { y:346px; width:parent.width; height:28px; text:root.warning!=""?root.warning:root.windows-desktop?"手动退出有活动任务时会确认并保存进度。":"托盘与防休眠设置适用于 Windows。"; wrap:word-wrap; }
+                        if root.warning=="": Btn { x:0; y:379px; width:96px; height:32px; label:"Web 管理…"; outline:true; enabled:!root.busy;
+                            clicked=>{root.warning="";root.execute("web-open","");} }
                         if root.warning=="": Btn { x:root.windows-desktop?parent.width - 230px:parent.width - 104px; y:379px; width:104px; height:32px; label:"诊断日志"; outline:true; enabled:!root.busy;
                             clicked=>{root.section=11;root.warning="";} }
                         if root.windows-desktop && root.warning=="": Btn { x:parent.width - 116px; y:379px; width:116px; height:32px; label:"系统连接"; outline:true; enabled:!root.busy;
@@ -1299,14 +1396,14 @@ export component App inherits Window {
                             clicked=>{root.scheduled=false;root.warning="";} }
                     }
                     if root.modal == 2: Label { y: 61px; height: 90px; wrap: word-wrap; text: root.confirm-body; }
-                    if root.modal!=9 && root.modal!=10 && root.modal!=11 && root.modal!=12 && root.modal!=13: Btn { x: parent.width - 235px; y: parent.height - 62px; width: 89px; label: "返回"; enabled: !root.free && !root.busy;
+                    if root.modal!=9 && root.modal!=10 && root.modal!=11 && root.modal!=12 && root.modal!=13 && root.modal!=14: Btn { x: parent.width - 235px; y: parent.height - 62px; width: 89px; label: "返回"; enabled: !root.free && !root.busy;
                         clicked => {
                             if root.modal==3 && root.section>=4 {
                                 root.section = root.section==9 ? 1 : root.section==10 ? 2 : root.section==11 ? 7 : 0;
                                 root.warning="";
                             } else { root.modal=0; }
                         } }
-                    if root.modal!=11 && root.modal!=12 && root.modal!=13: Btn { x: parent.width - 135px; y: parent.height - 62px; width: 135px; primary: true; enabled: !root.free && !root.busy && !(root.modal==3 && root.refreshing);
+                    if root.modal!=11 && root.modal!=12 && root.modal!=13 && root.modal!=14: Btn { x: parent.width - 135px; y: parent.height - 62px; width: 135px; primary: true; enabled: !root.free && !root.busy && !(root.modal==3 && root.refreshing);
                         label:root.busy?"处理中":(root.modal==9 || root.modal==10)?"关闭":root.modal==1 && (root.magnet-form || root.protocol=="BT 种子")?"查看文件":root.edit-links?(root.scheduled?"加入计划":"开始下载"):root.modal==2?root.confirm-label:"保存设置";
                         clicked => {if root.modal==9 || root.modal==10 {root.modal=0;}else{root.execute(root.edit-links?"submit":root.modal==2?"confirm":"save","");}} }
                 }

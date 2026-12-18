@@ -769,6 +769,52 @@ pub fn start(ui: &App) {
                     assert_eq!(ui.get_rss_feed_rows().row_count(),1);
                     assert_eq!(ui.get_rss_rule_rows().row_count(),1);
                     assert_eq!(ui.get_watch_folder_rows().row_count(),1);
+                    ui.invoke_execute("auto-back".into(),"".into());
+                }
+                #[cfg(feature="bt")]
+                58 if ui.get_modal()==0=>{
+                    click(340.,35.);
+                    assert_eq!(ui.get_modal(),14);
+                    ui.set_web_enabled(true);
+                    ui.set_web_password("123".into());
+                    ui.invoke_execute("web-save".into(),"".into());
+                    assert!(!ui.get_busy());
+                    assert!(ui.get_web_notice().contains("8"));
+                    let port={
+                        let l=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                        l.local_addr().unwrap().port()
+                    };
+                    ui.set_web_bind_ip("127.0.0.1".into());
+                    ui.set_web_port(port.to_string().into());
+                    ui.set_web_password("Ofd#Web826".into());
+                    ui.set_web_notice("".into());
+                    shot("web-general");
+                }
+                #[cfg(feature="bt")]
+                59 if ui.get_modal()==14=>{
+                    ui.set_web_tab(1);
+                    ui.set_web_clickjacking(true);
+                    ui.set_web_csrf(true);
+                    ui.set_web_host_validation(true);
+                    ui.set_web_server_domains("ofdown.local".into());
+                    ui.set_web_custom_headers_on(true);
+                    ui.set_web_custom_headers_text("X-OFDown-Mode: smoke".into());
+                    shot("web-security");
+                    ui.invoke_execute("web-save-close".into(),"".into());
+                }
+                #[cfg(feature="bt")]
+                60 if ui.get_modal()==0 && !ui.get_busy()=>{
+                    ui.invoke_execute("web-open".into(),"".into());
+                    assert_eq!(ui.get_modal(),14);
+                    assert!(ui.get_web_enabled());
+                    assert!(ui.get_web_has_password());
+                    assert!(ui.get_web_password().is_empty());
+                    assert!(ui.get_web_status_line().contains("运行中"));
+                    ui.set_web_enabled(false);
+                    ui.invoke_execute("web-save-close".into(),"".into());
+                }
+                #[cfg(feature="bt")]
+                61 if ui.get_modal()==0 && !ui.get_busy()=>{
                     let _=slint::quit_event_loop();
                 }
                 _ => return,

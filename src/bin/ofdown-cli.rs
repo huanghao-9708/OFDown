@@ -2,7 +2,7 @@
 //! or over an existing authenticated SSH session. No network management API.
 use clap::{Parser, Subcommand};
 use ofdown::{
-    BtSelection, Phase, Service, bridge,
+    BtSelection, Phase, Service, WebControl, WebStatus, bridge,
     control::{Answer, Control, Status},
     data_folder,
 };
@@ -121,6 +121,11 @@ enum Action {
         #[command(subcommand)]
         cmd: WatchAction,
     },
+    /// 管理受控 Web 界面（默认关闭、默认绑定本机回环，需先设强密码）
+    Web {
+        #[command(subcommand)]
+        cmd: WebAction,
+    },
 }
 
 #[derive(Subcommand, Deserialize, Serialize)]
@@ -156,6 +161,64 @@ enum WatchAction {
     },
 }
 
+#[derive(Subcommand, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+enum WebAction {
+    /// 查看 Web 管理运行状态与脱敏安全策略
+    Status,
+    /// 启用 Web 管理监听（未设置密码时拒绝启用）
+    Enable,
+    /// 停用 Web 管理并释放监听端口
+    Disable,
+    /// 设置或更新 Web 管理管理员密码（传 - 从标准输入读取一行）
+    SetPassword { password: String },
+    /// 覆盖调整 Web 管理监听、HTTPS 与安全防护参数
+    Config {
+        #[arg(long)]
+        bind: Option<String>,
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=65535))]
+        port: Option<u16>,
+        #[arg(long)]
+        username: Option<String>,
+        #[arg(long, action = clap::ArgAction::Set, value_name = "true|false")]
+        https: Option<bool>,
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(long, action = clap::ArgAction::Set, value_name = "true|false")]
+        bypass_localhost: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set, value_name = "true|false")]
+        bypass_subnet: Option<bool>,
+        #[arg(long)]
+        whitelist: Option<String>,
+        #[arg(long)]
+        max_failures: Option<u16>,
+        #[arg(long)]
+        ban_minutes: Option<u32>,
+        #[arg(long)]
+        session_minutes: Option<u32>,
+        #[arg(long, action = clap::ArgAction::Set, value_name = "true|false")]
+        clickjacking: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set, value_name = "true|false")]
+        csrf: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set, value_name = "true|false")]
+        secure_cookie: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set, value_name = "true|false")]
+        host_validation: Option<bool>,
+        #[arg(long)]
+        server_domains: Option<String>,
+        #[arg(long, action = clap::ArgAction::Set, value_name = "true|false")]
+        custom_headers_enabled: Option<bool>,
+        #[arg(long = "custom-header")]
+        custom_headers: Vec<String>,
+        #[arg(long)]
+        clear_custom_headers: bool,
+        #[arg(long, action = clap::ArgAction::Set, value_name = "true|false")]
+        enable: Option<bool>,
+    },
+}
+
 const REQUEST_LIMIT: usize = 128 * 1024;
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -179,8 +242,14 @@ fn request() -> Result<Args, String> {
         return Err("远程协议版本不兼容".into());
     }
     if matches!(&req.action,Action::Download{source,..}|Action::Inspect{source,..}|Action::Send{url:source} if source=="-")
+        || matches!(
+            &req.action,
+            Action::Web {
+                cmd: WebAction::SetPassword { password }
+            } if password == "-"
+        )
     {
-        return Err("缺少远程任务地址".into());
+        return Err("缺少远程参数输入".into());
     }
     Ok(Args {
         action: req.action,
@@ -218,6 +287,11 @@ fn remote(host: &str, mut action: Action, json: bool) -> Result<(), String> {
             cmd: RssAction::Import { file, inline_json },
         } if inline_json.is_none() => {
             *inline_json = Some(read_rules_input(file)?);
+        }
+        Action::Web {
+            cmd: WebAction::SetPassword { password },
+        } if password == "-" => {
+            *password = read_input(std::mem::take(password))?;
         }
         _ => {}
     }
@@ -334,6 +408,91 @@ impl Endpoint<'_> {
             None => bridge::automation(&self.root, cmd).await,
         }
     }
+    async fn web(&self, cmd: WebControl) -> Result<WebStatus, String> {
+        match self.app {
+            Some(local) => local.web(cmd).await,
+            None => bridge::web(&self.root, cmd).await,
+        }
+    }
+}
+
+fn print_web_status(status: &WebStatus, json: bool, standalone: bool) -> Result<(), String> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(status).map_err(|_| "无法生成 Web 管理状态 JSON")?
+        );
+        return Ok(());
+    }
+    let state = if status.listening {
+        format!("运行中（{}://{}）", status.scheme, status.listen_addr)
+    } else if status.options.enabled {
+        "已启用（待主程序常驻运行）".into()
+    } else {
+        "已关闭".into()
+    };
+    println!(
+        "Web 管理：{state} · 监听 {}:{} · 协议 {} · 密码{}设置",
+        status.options.bind_ip,
+        status.options.port,
+        if status.options.https {
+            "HTTPS"
+        } else {
+            "HTTP"
+        },
+        if status.has_password { "已" } else { "未" }
+    );
+    println!(
+        "安全策略：CSRF={} · 点击劫持={} · SecureCookie={} · Host校验={} · 本机免密={} · 子网免密={}（{} 个网段）",
+        if status.options.csrf_protection {
+            "开"
+        } else {
+            "关"
+        },
+        if status.options.clickjacking_protection {
+            "开"
+        } else {
+            "关"
+        },
+        if status.options.secure_cookie {
+            "开"
+        } else {
+            "关"
+        },
+        if status.options.host_validation {
+            "开"
+        } else {
+            "关"
+        },
+        if status.options.bypass_localhost {
+            "开"
+        } else {
+            "关"
+        },
+        if status.options.bypass_subnet_auth {
+            "开"
+        } else {
+            "关"
+        },
+        status.options.auth_subnet_whitelist.len()
+    );
+    println!(
+        "防暴破与会话：连续失败 {} 次封禁 {} 分钟 · 会话超时 {} 分钟 · 活跃会话 {} · 封禁 IP {}",
+        status.options.ban_max_failures,
+        status.options.ban_minutes,
+        status.options.session_timeout_minutes,
+        status.active_sessions,
+        status.banned_clients
+    );
+    if !status.error.is_empty() {
+        println!("最近错误：{}", status.error);
+    }
+    if standalone && status.options.enabled {
+        println!(
+            "提示：当前未检测到常驻实例，配置已校验并保存，启动桌面端或运行 ofdown-cli serve 后生效。"
+        );
+    }
+    Ok(())
 }
 
 fn print_automation_report(
@@ -529,6 +688,12 @@ async fn perform(args: Args) -> Result<(), String> {
     );
     let mut app = if detached {
         None
+    } else if matches!(args.action, Action::Serve) {
+        match Service::serve(root.clone()) {
+            Ok(s) => Some(s),
+            Err(e) if e.contains("已经在运行") => return Err(e),
+            Err(e) => return Err(e),
+        }
     } else {
         match Service::headless(root.clone()) {
             Ok(s) => Some(s),
@@ -629,6 +794,119 @@ async fn perform(args: Args) -> Result<(), String> {
                 return Err("无效的监控扫描响应".into());
             };
             print_automation_report(&report, json, true)?;
+            return Ok(());
+        }
+        Action::Web { cmd } => {
+            let standalone = endpoint.app.is_some();
+            let status = match cmd {
+                WebAction::Status => endpoint.web(WebControl::Status).await?,
+                WebAction::Enable => endpoint.web(WebControl::SetEnabled(true)).await?,
+                WebAction::Disable => endpoint.web(WebControl::SetEnabled(false)).await?,
+                WebAction::SetPassword { password } => {
+                    let pw = read_input(password)?;
+                    endpoint.web(WebControl::SetPassword(pw)).await?
+                }
+                WebAction::Config {
+                    bind,
+                    port,
+                    username,
+                    https,
+                    cert,
+                    key,
+                    bypass_localhost,
+                    bypass_subnet,
+                    whitelist,
+                    max_failures,
+                    ban_minutes,
+                    session_minutes,
+                    clickjacking,
+                    csrf,
+                    secure_cookie,
+                    host_validation,
+                    server_domains,
+                    custom_headers_enabled,
+                    custom_headers,
+                    clear_custom_headers,
+                    enable,
+                } => {
+                    let current = endpoint.web(WebControl::Status).await?;
+                    let mut opts = current.options;
+                    if let Some(v) = bind {
+                        opts.bind_ip = v;
+                    }
+                    if let Some(v) = port {
+                        opts.port = v;
+                    }
+                    if let Some(v) = username {
+                        opts.username = v;
+                    }
+                    if let Some(v) = https {
+                        opts.https = v;
+                    }
+                    if let Some(v) = cert {
+                        opts.cert_path = Some(v);
+                    }
+                    if let Some(v) = key {
+                        opts.key_path = Some(v);
+                    }
+                    if let Some(v) = bypass_localhost {
+                        opts.bypass_localhost = v;
+                    }
+                    if let Some(v) = bypass_subnet {
+                        opts.bypass_subnet_auth = v;
+                    }
+                    if let Some(v) = whitelist {
+                        opts.auth_subnet_whitelist = v
+                            .split([',', ';', '\n'])
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                    }
+                    if let Some(v) = max_failures {
+                        opts.ban_max_failures = v;
+                    }
+                    if let Some(v) = ban_minutes {
+                        opts.ban_minutes = v;
+                    }
+                    if let Some(v) = session_minutes {
+                        opts.session_timeout_minutes = v;
+                    }
+                    if let Some(v) = clickjacking {
+                        opts.clickjacking_protection = v;
+                    }
+                    if let Some(v) = csrf {
+                        opts.csrf_protection = v;
+                    }
+                    if let Some(v) = secure_cookie {
+                        opts.secure_cookie = v;
+                    }
+                    if let Some(v) = host_validation {
+                        opts.host_validation = v;
+                    }
+                    if let Some(v) = server_domains {
+                        opts.server_domains = v;
+                    }
+                    if let Some(v) = custom_headers_enabled {
+                        opts.custom_headers_enabled = v;
+                    }
+                    if clear_custom_headers {
+                        opts.custom_headers.clear();
+                    }
+                    if !custom_headers.is_empty() {
+                        opts.custom_headers.extend(custom_headers);
+                    }
+                    if let Some(v) = enable {
+                        opts.enabled = v;
+                    }
+                    endpoint
+                        .web(WebControl::SaveProfile {
+                            options: Box::new(opts),
+                            new_password: None,
+                        })
+                        .await?
+                }
+            };
+            print_web_status(&status, json, standalone)?;
             return Ok(());
         }
         _ => {}

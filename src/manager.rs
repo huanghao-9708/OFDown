@@ -4,6 +4,9 @@ use crate::discovery::Discovery;
 use crate::limits::{Bucket, Limits};
 use crate::queue::BtQueueSignal;
 use crate::store::Db;
+use crate::web::{
+    WebCommand, WebControl, WebOptions, WebProfile, WebServerHandle, WebStatus, WebTasksResponse,
+};
 use std::time::{Duration, Instant};
 use std::{
     collections::{HashMap, VecDeque},
@@ -40,6 +43,11 @@ impl Bulk {
 }
 pub enum Command {
     SaveAutomation(Box<crate::automation::AutomationProfile>),
+    SaveWeb {
+        options: Box<WebOptions>,
+        new_password: Option<String>,
+    },
+    SetWebEnabled(bool),
     RefreshRss {
         run_rules: bool,
         allow_disabled_feeds: bool,
@@ -131,6 +139,7 @@ impl Command {
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub automation: Option<Arc<crate::automation::AutomationSnapshot>>,
+    pub web: Option<WebStatus>,
     pub proxy: String,
     pub http_username: String,
     pub has_http_password: bool,
@@ -149,11 +158,16 @@ pub struct Snapshot {
     /// Newly settled job, only on completion or terminal failure. Never replayed.
     pub finished: Option<Box<Job>>,
 }
-enum Event {
+pub(crate) enum Event {
     AutomationControl(
         crate::automation::AutomationControl,
         tokio::sync::oneshot::Sender<Result<crate::automation::AutomationReply>>,
     ),
+    WebControl(
+        WebCommand,
+        tokio::sync::oneshot::Sender<Result<serde_json::Value>>,
+    ),
+    WebRpc(WebControl, tokio::sync::oneshot::Sender<Result<WebStatus>>),
     RssFetched {
         results: Vec<(String, i64, Result<Vec<crate::automation::RssArticle>>)>,
         run_rules: bool,
@@ -170,6 +184,7 @@ enum Delivery {
     Full,
     Incremental,
     Headless,
+    Serve,
 }
 
 pub struct Service {
@@ -190,6 +205,9 @@ impl Service {
     pub fn headless(root: PathBuf) -> Result<Self> {
         Self::open(root, Delivery::Headless, |_| {})
     }
+    pub fn serve(root: PathBuf) -> Result<Self> {
+        Self::open(root, Delivery::Serve, |_| {})
+    }
     fn open(
         root: PathBuf,
         delivery: Delivery,
@@ -209,7 +227,7 @@ impl Service {
             .map_err(|_| "OFDown 已经在运行，请查看任务栏或托盘")?;
         let db = Db::open(&root)?;
         let mut jobs = db.load()?;
-        let (history, done) = if delivery == Delivery::Headless {
+        let (history, done) = if matches!(delivery, Delivery::Headless | Delivery::Serve) {
             (History::default(), Vec::new())
         } else {
             db.history(HistoryFilter::default())?
@@ -223,6 +241,7 @@ impl Service {
         let credentials = db.credentials()?;
         let automation = db.automation_profile()?;
         let mut automation_state = db.automation_state()?;
+        let web_profile = db.web_profile()?;
         let active_feed_ids: std::collections::HashSet<&str> =
             automation.rss.feeds.iter().map(|f| f.id.as_str()).collect();
         automation_state.prune_missing_feeds(&active_feed_ids);
@@ -312,17 +331,30 @@ impl Service {
                 rss_next_poll,
                 watch_next_scan,
                 automation_view,
+                web_profile,
+                web_server: None,
+                web_error: String::new(),
                 events: events.clone(),
                 runtime: mgr_runtime,
                 download_limit,
                 waiting: HashMap::new(),
             };
-            if delivery != Delivery::Headless {
+            if delivery != Delivery::Headless
+                && state.web_profile.options.enabled
+                && let Err(e) = state.start_web_server()
+            {
+                state
+                    .logger
+                    .record("WEB", None, &format!("启动 Web 管理失败: {e}"));
+                state.web_error = e;
+            }
+            if !matches!(delivery, Delivery::Headless | Delivery::Serve) {
                 report(Snapshot {
                     changed: None,
                     settings: state.settings.clone(),
                     destinations: state.destinations.clone(),
                     automation: Some(Arc::clone(&state.automation_view)),
+                    web: Some(state.web_status()),
                     history: state.history.clone(),
                     proxy: state.proxy.clone(),
                     http_username: state.credentials.http_username.clone(),
@@ -357,6 +389,8 @@ impl Service {
                             | Command::Options(..)
                             | Command::Profile(..)
                             | Command::SaveProfile { .. }
+                            | Command::SaveWeb { .. }
+                            | Command::SetWebEnabled(..)
                             | Command::Limit(..)
                     )
                 );
@@ -392,7 +426,7 @@ impl Service {
                     .as_ref()
                     .is_some_and(|job| job.phase == Phase::Done)
                 {
-                    if delivery == Delivery::Headless {
+                    if matches!(delivery, Delivery::Headless | Delivery::Serve) {
                         state.jobs.retain(|j| j.phase != Phase::Done);
                     } else if let Err(e) = state.history(state.history.filter.clone()) {
                         error = e;
@@ -426,6 +460,7 @@ impl Service {
                                 ip_filter_count: state.ip_filter.len(),
                                 error: String::new(),
                                 automation: None,
+                                web: None,
                                 created: None,
                                 finished: None,
                             });
@@ -435,7 +470,8 @@ impl Service {
                 }
                 while let Some(pos) = state.queue_candidate(None) {
                     let id = state.queue.remove(pos).unwrap();
-                    let active_bt = state.workers.values().filter(|w| w.protocol.p2p()).count() + 1;
+                    let _active_bt =
+                        state.workers.values().filter(|w| w.protocol.p2p()).count() + 1;
                     let Some(job) = state.jobs.iter_mut().find(|j| j.id == id) else {
                         continue;
                     };
@@ -457,7 +493,7 @@ impl Service {
                     #[cfg(feature = "bt")]
                     let bt_policy = if job.protocol.p2p() {
                         Some(crate::engine::bt::sources::BtPolicy {
-                            peer_limit: state.settings.network.effective_bt_peer_limit(active_bt),
+                            peer_limit: state.settings.network.effective_bt_peer_limit(_active_bt),
                             proxy_url: match state.settings.network.bt_proxy_url(&state.credentials)
                             {
                                 Ok(url) => url,
@@ -578,7 +614,7 @@ impl Service {
                 }
                 if !state.shutdown {
                     state.update_positions();
-                    if delivery == Delivery::Headless {
+                    if matches!(delivery, Delivery::Headless | Delivery::Serve) {
                         continue;
                     }
                     report(Snapshot {
@@ -593,6 +629,7 @@ impl Service {
                         settings: state.settings.clone(),
                         destinations: state.destinations.clone(),
                         automation: Some(Arc::clone(&state.automation_view)),
+                        web: Some(state.web_status()),
                         saved: saved && error.is_empty(),
                         jobs: state.jobs.clone(),
                         error,
@@ -625,6 +662,7 @@ impl Service {
         let _guard = self.runtime.enter();
         let tx = self.tx.clone();
         let auto_tx = self.tx.clone();
+        let web_tx = self.tx.clone();
         bridge::listen(
             &self.root,
             accept,
@@ -633,6 +671,9 @@ impl Service {
             },
             move |cmd, reply| {
                 let _ = auto_tx.try_send(Event::AutomationControl(cmd, reply));
+            },
+            move |cmd, reply| {
+                let _ = web_tx.try_send(Event::WebRpc(cmd, reply));
             },
         )
         .map_err(io)
@@ -651,6 +692,13 @@ impl Service {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tx
             .try_send(Event::AutomationControl(cmd, tx))
+            .map_err(|_| "任务管理器忙或已退出")?;
+        rx.await.map_err(|_| "任务管理器已退出")?
+    }
+    pub async fn web(&self, cmd: WebControl) -> Result<WebStatus> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .try_send(Event::WebRpc(cmd, tx))
             .map_err(|_| "任务管理器忙或已退出")?;
         rx.await.map_err(|_| "任务管理器已退出")?
     }
@@ -741,6 +789,9 @@ struct Manager {
     rss_next_poll: Option<Instant>,
     watch_next_scan: Option<Instant>,
     automation_view: Arc<crate::automation::AutomationSnapshot>,
+    web_profile: WebProfile,
+    web_server: Option<WebServerHandle>,
+    web_error: String,
     events: mpsc::SyncSender<Event>,
     runtime: tokio::runtime::Handle,
     history: History,
@@ -852,6 +903,9 @@ fn queue_limits_and_manual_priority_respect_cooldown() {
         rss_next_poll: None,
         watch_next_scan: None,
         automation_view: Default::default(),
+        web_profile: Default::default(),
+        web_server: None,
+        web_error: String::new(),
         events: mpsc::sync_channel(8).0,
         runtime: tokio::runtime::Builder::new_current_thread()
             .build()
@@ -1469,6 +1523,173 @@ impl Manager {
             }
         }
     }
+    fn start_web_server(&mut self) -> Result<()> {
+        if let Some(mut old) = self.web_server.take() {
+            old.stop(&self.runtime);
+        }
+        let srv = WebServerHandle::start(
+            &self.runtime,
+            &self.web_profile,
+            self.events.clone(),
+            self.logger.clone(),
+        )?;
+        self.web_server = Some(srv);
+        self.web_error.clear();
+        Ok(())
+    }
+    fn web_status(&self) -> WebStatus {
+        let (active_sessions, banned_clients) = self
+            .web_server
+            .as_ref()
+            .map(|s| s.metrics())
+            .unwrap_or((0, 0));
+        let listening = self.web_server.is_some();
+        let listen_addr = self
+            .web_server
+            .as_ref()
+            .map(|s| s.listen_addr.to_string())
+            .unwrap_or_else(|| {
+                format!(
+                    "{}:{}",
+                    self.web_profile.options.bind_ip, self.web_profile.options.port
+                )
+            });
+        let scheme = if self.web_profile.options.https {
+            "https"
+        } else {
+            "http"
+        }
+        .to_string();
+        WebStatus {
+            options: self.web_profile.options.clone(),
+            has_password: self.web_profile.has_password(),
+            listening,
+            listen_addr,
+            scheme,
+            active_sessions,
+            banned_clients,
+            error: self.web_error.clone(),
+        }
+    }
+    fn apply_web_profile(&mut self, mut next: WebProfile) -> Result<WebStatus> {
+        next.options = next.options.normalized(next.has_password())?;
+        self.db.save_web_profile(&next)?;
+        if let Some(mut old) = self.web_server.take() {
+            old.stop(&self.runtime);
+            if !next.options.enabled {
+                self.logger
+                    .record("WEB", None, "Web 管理已停用并关闭监听端口");
+            }
+        }
+        self.web_profile = next;
+        self.web_error.clear();
+        if self.web_profile.options.enabled
+            && !self.shutdown
+            && let Err(e) = self.start_web_server()
+        {
+            self.logger
+                .record("WEB", None, &format!("应用 Web 管理配置后启动失败: {e}"));
+            self.web_error = e.clone();
+            return Err(e);
+        }
+        Ok(self.web_status())
+    }
+    fn handle_web_rpc(&mut self, cmd: WebControl) -> Result<WebStatus> {
+        match cmd {
+            WebControl::Status => Ok(self.web_status()),
+            WebControl::SetEnabled(enabled) => {
+                let mut next = self.web_profile.clone();
+                next.options.enabled = enabled;
+                self.apply_web_profile(next)
+            }
+            WebControl::SetPassword(raw) => {
+                if raw.is_empty() {
+                    return Err("Web 管理密码不能为空".into());
+                }
+                let mut next = self.web_profile.clone();
+                next.set_password(&raw)?;
+                self.apply_web_profile(next)
+            }
+            WebControl::SaveProfile {
+                options,
+                new_password,
+            } => {
+                let mut next = self.web_profile.clone();
+                if let Some(pw) = new_password.filter(|s| !s.is_empty()) {
+                    next.set_password(&pw)?;
+                }
+                next.options = *options;
+                self.apply_web_profile(next)
+            }
+        }
+    }
+    fn handle_web_command(&mut self, cmd: WebCommand) -> Result<serde_json::Value> {
+        match cmd {
+            WebCommand::Tasks { query, group } => {
+                let payload =
+                    WebTasksResponse::from_jobs(&self.jobs, self.history.total, &query, group);
+                serde_json::to_value(payload).map_err(|_| "序列化任务列表失败".into())
+            }
+            WebCommand::Add { url, single } => {
+                let folder = self
+                    .destinations
+                    .default_folder
+                    .clone()
+                    .unwrap_or_else(|| self.default_fallback_folder());
+                let mut name = crate::suggested_name(&url);
+                if name.is_empty() {
+                    name = "download".into();
+                }
+                let id = self
+                    .handle(Event::Input(Command::Add {
+                        single,
+                        url,
+                        name,
+                        folder,
+                        expected: String::new(),
+                    }))?
+                    .ok_or("未创建任务")?;
+                Ok(serde_json::json!({ "ok": true, "id": id }))
+            }
+            WebCommand::Pause(id) => {
+                let j = self.jobs.iter().find(|j| j.id == id).ok_or("未找到任务")?;
+                if !matches!(
+                    j.phase,
+                    Phase::Running
+                        | Phase::Queued
+                        | Phase::Connecting
+                        | Phase::RetryWait
+                        | Phase::Scheduled
+                ) || j.needs_restart()
+                {
+                    return Err("当前状态不可暂停".into());
+                }
+                self.handle(Event::Input(Command::Toggle(id.clone())))?;
+                Ok(serde_json::json!({ "ok": true, "id": id }))
+            }
+            WebCommand::Resume(id) => {
+                let j = self.jobs.iter().find(|j| j.id == id).ok_or("未找到任务")?;
+                if !matches!(j.phase, Phase::Paused | Phase::Problem) || j.needs_restart() {
+                    return Err("当前状态不可恢复".into());
+                }
+                self.handle(Event::Input(Command::Toggle(id.clone())))?;
+                Ok(serde_json::json!({ "ok": true, "id": id }))
+            }
+            WebCommand::Prioritize(id) => {
+                self.handle(Event::Input(Command::Prioritize(id.clone())))?;
+                self.update_positions();
+                Ok(serde_json::json!({ "ok": true, "id": id }))
+            }
+            WebCommand::Remove(id) => {
+                let exists = self.jobs.iter().any(|j| j.id == id);
+                if !exists {
+                    return Err("未找到任务".into());
+                }
+                self.handle(Event::Input(Command::Remove(id.clone())))?;
+                Ok(serde_json::json!({ "ok": true, "id": id }))
+            }
+        }
+    }
     fn wake_due(&mut self) -> bool {
         let mut changed = false;
         let now = Instant::now();
@@ -1550,6 +1771,30 @@ impl Manager {
                 if !reply.is_closed() {
                     self.handle_automation_control(cmd, reply);
                 }
+            }
+            Event::WebControl(cmd, reply) => {
+                let res = self.handle_web_command(cmd);
+                if !reply.is_closed() {
+                    let _ = reply.send(res);
+                }
+            }
+            Event::WebRpc(cmd, reply) => {
+                let res = self.handle_web_rpc(cmd);
+                if !reply.is_closed() {
+                    let _ = reply.send(res);
+                }
+            }
+            Event::Input(Command::SaveWeb {
+                options,
+                new_password,
+            }) => {
+                self.handle_web_rpc(WebControl::SaveProfile {
+                    options,
+                    new_password,
+                })?;
+            }
+            Event::Input(Command::SetWebEnabled(enabled)) => {
+                self.handle_web_rpc(WebControl::SetEnabled(enabled))?;
             }
             Event::RssFetched {
                 results,
@@ -1914,6 +2159,9 @@ impl Manager {
             }
             Event::Input(Command::Shutdown) => {
                 self.shutdown = true;
+                if let Some(mut srv) = self.web_server.take() {
+                    srv.stop(&self.runtime);
+                }
                 self.waiting.clear();
                 for worker in self.workers.values() {
                     let _ = worker.stop.send(true);

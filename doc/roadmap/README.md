@@ -154,7 +154,7 @@ BT 任务长时间无数据时，可保存进度并让出位置。另设磁链�
 
 ## 08　可选的 Web 管理　·　P3
 
-已能通过 SSH 调用 CLI。新增 Web 服务会引入额外的访问控制与维护责任。
+1.8.0 已交付默认关闭且默认仅监听本机 `127.0.0.1:8080` 的受控 Web 管理服务（`src/web.rs`、`src/web/ui.rs`）、桌面双页签「Web 管理」弹窗与 `ofdown-cli web` 命令行：强制设置至少 8 位强密码（120,000 轮 PBKDF2-HMAC-SHA256 加盐加密保存于 `settings id=8`）后方允许启用，支持基于内核 TCP 真实对端 IP 的显式回环/CIDR 子网白名单免密、防暴力破解 IP 封禁（429）、`HttpOnly; SameSite=Strict` 会话超时、点击劫持（`DENY` + `frame-ancestors 'none'`）、CSRF（`Origin` + `X-OFDown-CSRF`）、HTTPS（`rustls` PEM 证书链 + `Secure` Cookie）、`Host` 头防重绑定及不覆盖安全头的自定义 HTTP 头；明确禁用 UPnP 外网自动映射，并将外部备用 Web UI 目录与动态域名 DDNS 评估暂缓（[第八阶段验收](phase-8.md)）。
 
 依赖　独立立项，复用既有控制协议
 

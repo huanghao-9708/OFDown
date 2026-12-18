@@ -5,10 +5,12 @@ use chrono::DateTime;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(any(feature = "bt", test))]
+use std::fs;
+#[cfg(feature = "bt")]
+use std::io::Read;
 use std::{
     collections::{HashMap, HashSet},
-    fs,
-    io::Read,
     path::{Path, PathBuf},
     sync::LazyLock,
 };
@@ -21,7 +23,9 @@ pub const MAX_RULES_IMPORT_BYTES: usize = 1024 * 1024;
 pub const MAX_PATTERN_BYTES: usize = 512;
 const MAX_REGEX_BYTES: usize = 256 * 1024;
 const MAX_URL_BYTES: usize = 2048;
+#[cfg(feature = "bt")]
 const MAX_WATCH_SCAN_FILES: usize = 512;
+#[cfg(feature = "bt")]
 const MAX_TORRENT_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_SEEN_ENTRIES: usize = 4096;
 pub const MAX_RULE_EPISODES: usize = 2048;

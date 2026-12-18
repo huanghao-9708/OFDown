@@ -59,7 +59,7 @@ def build():
              "Settings differ from the original inventory")
     notes = {r[0]: r[-1] for r in source}
     md = (DIR / "README.md").read_text(encoding="utf8")
-    delivered = {"S01": "1.1.0", "S02": "1.2.0", "S03": "1.3.0", "S04": "1.4.0", "S05": "1.5.0", "S06": "1.6.0", "S07": "1.7.0"}
+    delivered = {"S01": "1.1.0", "S02": "1.2.0", "S03": "1.3.0", "S04": "1.4.0", "S05": "1.5.0", "S06": "1.6.0", "S07": "1.7.0", "S08": "1.8.0"}
     stages = []
     for chunk in re.split(r'<a id="phase-\d+"></a>', md)[1:]:
         lines = [line.strip() for line in chunk.strip().splitlines() if line.strip()]
@@ -116,9 +116,15 @@ def build():
                         ("watch-folders.png", "监控文件夹")]:
         screenshot = (DIR.parent / "demo" / file).read_bytes()
         automation[title] = "data:image/png;base64," + base64.b64encode(screenshot).decode("ascii")
+    web = {}
+    for file, title in [("web-general.png", "Web 管理 · 基本与 HTTPS"),
+                        ("web-security.png", "Web 管理 · 认证与安全")]:
+        screenshot = (DIR.parent / "demo" / file).read_bytes()
+        web[title] = "data:image/png;base64," + base64.b64encode(screenshot).decode("ascii")
     data = json.dumps(dict(stages=stages, rows=rows, header=header, notes=notes,
                            selection=selection, queue=queue, http=http, desktop=desktop,
-                           network=network, automation=automation, images=images, trace=transfer()),
+                           network=network, automation=automation, web=web, images=images,
+                           trace=transfer()),
                       ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
     html = (ROOT / "scripts/roadmap-template.html").read_text(encoding="utf8")
     validate(html.count("/*DATA*/{}") == 1, "Template marker changed")
@@ -135,4 +141,4 @@ if __name__ == "__main__":
         validate(target.read_bytes() == content, "Regenerate with python -B scripts/roadmap.py")
     else:
         target.write_bytes(content)
-    print("Verified 258 unique records, 9 stages, 199 outcomes, 77 samples and 19 screenshots")
+    print("Verified 258 unique records, 9 stages, 230 outcomes, 77 samples and 21 screenshots")

@@ -1,9 +1,11 @@
 //! 第七阶段自动化端到端集成测试：RSS 抓取、代理认证复用、规则引擎、智能剧集与 REPACK 升级、
 //! 冷却期与去重、监控目录扫描导入、BT 内容布局发布、以及禁止命令注入边界。
+#[cfg(feature = "bt")]
+use ofdown::WatchFolder;
 use ofdown::{
     AutomationControl, AutomationProfile, AutomationReply, AutomationReport, Command, Phase,
     RssFeedConfig, RssOptions, RssRule, RuleAddMode, SaveOptions, Service, Settings, Snapshot,
-    TorrentContentLayout, WatchFolder, WatchOptions,
+    TorrentContentLayout, WatchOptions,
 };
 
 fn b64_encode(input: &[u8]) -> String {

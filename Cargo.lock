@@ -4432,16 +4432,20 @@ dependencies = [
 
 [[package]]
 name = "ofdown"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "anyhow",
  "arboard",
+ "axum",
  "bytes",
  "chrono",
  "clap",
  "dirs",
  "fontique",
  "futures-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
  "libc",
  "librqbit",
  "m3u8-rs",
@@ -4453,6 +4457,8 @@ dependencies = [
  "ring",
  "roxmltree",
  "rusqlite",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",
@@ -4460,6 +4466,8 @@ dependencies = [
  "suppaftp",
  "tempfile",
  "tokio",
+ "tokio-rustls",
+ "tower",
  "tray-icon",
  "uuid",
  "windows-sys 0.61.2",

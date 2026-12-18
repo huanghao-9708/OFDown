@@ -4,6 +4,7 @@ mod discovery;
 mod preferences;
 mod torrent;
 mod transfer_settings;
+mod web_settings;
 #[cfg(windows)]
 mod windows_integration;
 use crate::{App, Filter, Task, completion};
@@ -332,6 +333,7 @@ struct View {
     ip_filter_count: usize,
     reloading_filter: bool,
     automation: automation::Draft,
+    web: web_settings::Draft,
     discovery: discovery::Draft,
     torrent: torrent::Draft,
     history: History,
@@ -558,6 +560,9 @@ impl View {
     }
     fn action(&mut self, ui: &App, service: &Service, root: &Path, cmd: &str, id: &str) {
         if self.automation.action(ui, service, cmd, id) {
+            return;
+        }
+        if self.web.action(ui, service, cmd) {
             return;
         }
         match cmd {
@@ -1333,6 +1338,9 @@ pub fn run() -> Result<(), String> {
             if let Some(auto) = &snap.automation {
                 v.automation.apply_snapshot(&ui, auto);
             }
+            if let Some(web) = &snap.web {
+                v.web.apply_snapshot(&ui, web, snap.saved, &snap.error);
+            }
             if ui.get_modal() == 3 && ui.get_section() == 10 {
                 advanced_settings::update_filter_info(
                     &ui,
@@ -1382,6 +1390,9 @@ pub fn run() -> Result<(), String> {
             if !snap.error.is_empty() {
                 if ui.get_modal() == 13 {
                     ui.set_auto_notice(snap.error.clone().into());
+                    ui.set_busy(false);
+                } else if ui.get_modal() == 14 {
+                    ui.set_web_notice(snap.error.clone().into());
                     ui.set_busy(false);
                 } else if matches!(ui.get_modal(), 1 | 3 | 4 | 5 | 11) {
                     if ui.get_modal() == 3 && snap.error.contains("代理") {

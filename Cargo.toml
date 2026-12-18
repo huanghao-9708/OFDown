@@ -1,6 +1,6 @@
 [package]
 name = "ofdown"
-version = "1.7.0"
+version = "1.8.0"
 default-run = "ofdown"
 edition = "2024"
 publish = false
@@ -35,6 +35,14 @@ percent-encoding = "2"
 regex = "1"
 roxmltree = "0.21"
 uuid = { version = "1", features = ["v4"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server", "service", "tokio"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+ipnet = "2"
 # Use the system Fontconfig library at run time on Linux, including cross builds.
 [target.'cfg(target_os = "linux")'.dependencies]
 fontique = { version = "0.11", default-features = false, features = ["fontconfig-dlopen"], optional = true }

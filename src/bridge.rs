@@ -5,6 +5,7 @@ use crate::{
     automation::{AutomationControl, AutomationReply},
     control::{Answer, Control},
     store::crypt,
+    web::{WebControl, WebStatus},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{io, path::Path, time::Duration};
@@ -26,6 +27,7 @@ enum Request {
     Link(String),
     Command(Control),
     Automation(AutomationControl),
+    Web(WebControl),
     Ping,
     OpenBt(String),
 }
@@ -36,6 +38,7 @@ enum Response {
     Invalid,
     Report(Answer),
     Automation(crate::Result<AutomationReply>),
+    Web(crate::Result<WebStatus>),
 }
 
 #[cfg(windows)]
@@ -53,6 +56,7 @@ pub(crate) fn listen(
     + Send
     + Sync
     + 'static,
+    web: impl Fn(WebControl, oneshot::Sender<crate::Result<WebStatus>>) + Send + Sync + 'static,
 ) -> io::Result<()> {
     let home = root.to_owned();
     #[cfg(windows)]
@@ -70,7 +74,7 @@ pub(crate) fn listen(
                 else {
                     break;
                 };
-                let _ = receive(&home, &mut server, &accept, &control, &automation).await;
+                let _ = receive(&home, &mut server, &accept, &control, &automation, &web).await;
                 server = next;
             }
         });
@@ -89,7 +93,7 @@ pub(crate) fn listen(
         let listener = tokio::net::UnixListener::bind(&path)?;
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
-                let _ = receive(&home, &mut stream, &accept, &control, &automation).await;
+                let _ = receive(&home, &mut stream, &accept, &control, &automation, &web).await;
             }
         });
     }
@@ -134,6 +138,7 @@ async fn receive(
     accept: &(impl Fn(String, oneshot::Sender<bool>) + Sync),
     control: &(impl Fn(Control, oneshot::Sender<Answer>) + Sync),
     automation: &(impl Fn(AutomationControl, oneshot::Sender<crate::Result<AutomationReply>>) + Sync),
+    web: &(impl Fn(WebControl, oneshot::Sender<crate::Result<WebStatus>>) + Sync),
 ) -> io::Result<()> {
     let req = timeout(Duration::from_secs(5), read::<Request>(root, pipe))
         .await
@@ -163,6 +168,16 @@ async fn receive(
             let (tx, rx) = oneshot::channel();
             automation(cmd, tx);
             Response::Automation(
+                timeout(wait, rx)
+                    .await
+                    .map_err(|_| invalid())?
+                    .map_err(|_| invalid())?,
+            )
+        }
+        Request::Web(cmd) => {
+            let (tx, rx) = oneshot::channel();
+            web(cmd, tx);
+            Response::Web(
                 timeout(wait, rx)
                     .await
                     .map_err(|_| invalid())?
@@ -227,6 +242,13 @@ pub async fn automation(root: &Path, cmd: AutomationControl) -> crate::Result<Au
     match exchange_with(root, Request::Automation(cmd), wait).await {
         Ok(Response::Automation(result)) => result,
         _ => Err("未连接到本机 OFDown，自动化操作未确认".into()),
+    }
+}
+
+pub async fn web(root: &Path, cmd: WebControl) -> crate::Result<WebStatus> {
+    match exchange_with(root, Request::Web(cmd), Duration::from_secs(6)).await {
+        Ok(Response::Web(result)) => result,
+        _ => Err("未连接到本机 OFDown，Web 管理操作未确认".into()),
     }
 }
 

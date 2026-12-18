@@ -24,6 +24,7 @@ mod queue;
 pub mod sample;
 mod source;
 mod store;
+pub mod web;
 pub use source::{Protocol, parse_source, suggested_name};
 
 use reqwest::Url;
@@ -53,6 +54,7 @@ pub use queue::{QueueOptions, RateMode, RateOptions};
 pub use store::{History, HistoryFilter, PAGE_SIZE};
 #[cfg(windows)]
 pub use volume::available;
+pub use web::{WebControl, WebOptions, WebProfile, WebStatus};
 pub type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

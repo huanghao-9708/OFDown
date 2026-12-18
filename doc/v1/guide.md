@@ -110,8 +110,17 @@ Windows 在程序目录使用 PowerShell，Linux 和 macOS 把 `.\ofdown-cli.exe
 .\ofdown-cli.exe rss export --out rules.json
 .\ofdown-cli.exe rss import rules.json
 .\ofdown-cli.exe --json watch scan --import
+.\ofdown-cli.exe --json web status
+.\ofdown-cli.exe web set-password -
+.\ofdown-cli.exe web config --port 8080 --enable true
 .\ofdown-cli.exe --remote user@nas --json list
 ```
+
+### 可选 Web 管理安全使用说明
+
+1. 点击桌面顶栏「Web 管理」（窄窗口可从「设置 → 桌面 → Web 管理…」进入），默认处于关闭且仅绑 `127.0.0.1:8080`；开启前必须设定不少于 8 位的强密码，支持通过 `ofdown-cli web set-password -` 从标准输入写入避免明文残留在命令历史。
+2. 若绑定局域网或非回环 IP，强烈建议开启「启用 HTTPS（TLS PEM 证书）」并加载合法 PEM 证书链与私钥（仅常规本地文件、≤ 1 MiB）。开启 HTTPS 且保留「Secure Cookie」后，凭证不会明文暴露于局域网。
+3. 建议保持启用点击劫持保护、CSRF 令牌保护、`Host` 头防 DNS 重绑定校验及登录防暴破封禁，避免在不可信网络开放无密码回环或子网白名单；所有通过 Web 添加的任务只会落入默认下载目录且拒绝 `file://` 与 `.torrent` 路径。禁开启 UPnP 自动开公网端口，DDNS 与外部 Web UI 目录暂缓支持。
 
 `ofdown-cli --json status TASK_ID` 输出的 `bytes_per_second` 表示每秒接收字节数，`bytes` 表示进度。BT 传输期间还会返回 `bt`，其中 `received_bytes` 是本次会话累计接收量，可能含重传，`active_peers`、`connected_peers`、`connecting_peers` 分别是活跃、已连接和正在连接的节点数。暂停、完成后不保留这些统计。
 
