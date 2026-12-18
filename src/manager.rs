@@ -42,6 +42,20 @@ pub enum Command {
     Preferences(Settings, String),
     Options(Settings, String, Box<Discovery>),
     Profile(Settings, String, Option<Box<Discovery>>, Box<SaveOptions>),
+    SaveProfile {
+        settings: Settings,
+        proxy: String,
+        discovery: Option<Box<Discovery>>,
+        destinations: Box<SaveOptions>,
+        credentials: Box<ProxyCredentials>,
+        keep_http_password: bool,
+        keep_bt_password: bool,
+    },
+    ReloadIpFilter {
+        enabled: bool,
+        path: Option<PathBuf>,
+        blocked_ips: Vec<String>,
+    },
     PublicMagnet {
         url: String,
         name: String,
@@ -106,6 +120,11 @@ impl Command {
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub proxy: String,
+    pub http_username: String,
+    pub has_http_password: bool,
+    pub bt_username: String,
+    pub has_bt_password: bool,
+    pub ip_filter_count: usize,
     pub history: History,
     pub settings: Settings,
     pub destinations: Arc<SaveOptions>,
@@ -180,6 +199,17 @@ impl Service {
         let destinations = Arc::new(db.destinations()?);
         let initial_destinations = destinations.clone();
         let proxy = db.proxy()?;
+        let credentials = db.credentials()?;
+        let logger = Arc::new(Logger::new(root.clone(), settings.logging.clone()));
+        let (compiled_blocklist, ip_filter, startup_filter_err) =
+            match crate::network::compile_blocklist(&root, &settings.network) {
+                Ok((url, set)) => (url, set, String::new()),
+                Err(err) => {
+                    logger.record("NETWORK", None, &format!("启动加载 IP 过滤规则失败: {err}"));
+                    (None, IpFilterSet::default(), err)
+                }
+            };
+        logger.record("SERVICE", None, "任务管理器已启动");
         // An idle window, a history query and a future schedule don't need
         // an HTTP connection pool or the platform's TLS/proxy initialization.
         let mut local = None;
@@ -197,6 +227,7 @@ impl Service {
         // Each task owns its primary stream. Limit additional HTTP ranges
         // across the entire queue without blocking a primary request.
         let extra = crate::limits::RangeBudget::new(settings.range_limit);
+        let initial_settings = settings.clone();
         let handle = thread::spawn(move || {
             let _lock = lock;
             let download_limit = settings.active_download_limit();
@@ -205,6 +236,10 @@ impl Service {
                 jobs,
                 history,
                 proxy,
+                credentials,
+                logger,
+                compiled_blocklist,
+                ip_filter,
                 client: None,
                 extra,
                 queue: VecDeque::new(),
@@ -219,13 +254,18 @@ impl Service {
             if delivery != Delivery::Headless {
                 report(Snapshot {
                     changed: None,
-                    settings,
+                    settings: state.settings.clone(),
                     destinations: state.destinations.clone(),
                     history: state.history.clone(),
                     proxy: state.proxy.clone(),
+                    http_username: state.credentials.http_username.clone(),
+                    has_http_password: !state.credentials.http_password.is_empty(),
+                    bt_username: state.credentials.bt_username.clone(),
+                    has_bt_password: !state.credentials.bt_password.is_empty(),
+                    ip_filter_count: state.ip_filter.len(),
                     saved: false,
                     jobs: state.jobs.clone(),
-                    error: String::new(),
+                    error: startup_filter_err,
                     created: None,
                     finished: None,
                 });
@@ -249,6 +289,7 @@ impl Service {
                             | Command::Preferences(..)
                             | Command::Options(..)
                             | Command::Profile(..)
+                            | Command::SaveProfile { .. }
                             | Command::Limit(..)
                     )
                 );
@@ -305,11 +346,16 @@ impl Service {
                             report(Snapshot {
                                 changed: Some(Box::new(job.clone())),
                                 jobs: Vec::new(),
-                                settings: state.settings,
+                                settings: state.settings.clone(),
                                 destinations: state.destinations.clone(),
                                 saved: false,
                                 history: History::default(),
                                 proxy: String::new(),
+                                http_username: String::new(),
+                                has_http_password: false,
+                                bt_username: String::new(),
+                                has_bt_password: false,
+                                ip_filter_count: state.ip_filter.len(),
                                 error: String::new(),
                                 created: None,
                                 finished: None,
@@ -320,15 +366,47 @@ impl Service {
                 }
                 while let Some(pos) = state.queue_candidate(None) {
                     let id = state.queue.remove(pos).unwrap();
+                    let active_bt = state.workers.values().filter(|w| w.protocol.p2p()).count() + 1;
                     let Some(job) = state.jobs.iter_mut().find(|j| j.id == id) else {
                         continue;
                     };
                     let selected = if job.host == "demo.ofdown.invalid"
                         && job.url().as_deref() == Ok(sample::URL)
                     {
-                        cached_client(&mut local, "direct")
+                        cached_client(&mut local, "direct", None, None)
                     } else {
-                        cached_client(&mut state.client, &state.proxy)
+                        cached_client(
+                            &mut state.client,
+                            &state.proxy,
+                            state
+                                .settings
+                                .network
+                                .http_auth(&state.proxy, &state.credentials),
+                            state.settings.network.local_bind_ip(),
+                        )
+                    };
+                    #[cfg(feature = "bt")]
+                    let bt_policy = if job.protocol.p2p() {
+                        Some(crate::engine::bt::sources::BtPolicy {
+                            peer_limit: state.settings.network.effective_bt_peer_limit(active_bt),
+                            proxy_url: match state.settings.network.bt_proxy_url(&state.credentials)
+                            {
+                                Ok(url) => url,
+                                Err(e) => {
+                                    job.phase = Phase::Problem;
+                                    job.message = e.clone();
+                                    error = state.db.save(job).err().unwrap_or(e);
+                                    continue;
+                                }
+                            },
+                            blocklist_url: state.compiled_blocklist.clone(),
+                            ip_filter: state.ip_filter.clone(),
+                            filter_trackers: state.settings.network.ip_filter_enabled
+                                && state.settings.network.ip_filter_trackers,
+                            socks5h: state.settings.network.bt_proxy == BtProxyMode::Socks5h,
+                        })
+                    } else {
+                        None
                     };
                     let client = match selected {
                         Ok(client) => client,
@@ -350,6 +428,17 @@ impl Service {
                     };
                     job.phase = Phase::Connecting;
                     job.queue_position = 0;
+                    state.logger.record(
+                        "TASK",
+                        Some(&job.id),
+                        &format!(
+                            "开始连接 protocol={:?} source={}",
+                            job.protocol,
+                            job.url()
+                                .map(|u| logging::sanitize_source(&u))
+                                .unwrap_or_else(|_| "<unknown>".into())
+                        ),
+                    );
                     let (stop, rx) = watch::channel(false);
                     let (yield_signal, bt_queue) = watch::channel(BtQueueSignal {
                         options: state.settings.queue,
@@ -360,6 +449,9 @@ impl Service {
                         global: state.global.clone(),
                         #[cfg(feature = "bt")]
                         bt_queue: Some(bt_queue),
+                        #[cfg(feature = "bt")]
+                        bt_policy,
+                        logger: Some(state.logger.clone()),
                     };
                     #[cfg(not(feature = "bt"))]
                     drop(bt_queue);
@@ -424,7 +516,12 @@ impl Service {
                         changed: None,
                         history: state.history.clone(),
                         proxy: state.proxy.clone(),
-                        settings: state.settings,
+                        http_username: state.credentials.http_username.clone(),
+                        has_http_password: !state.credentials.http_password.is_empty(),
+                        bt_username: state.credentials.bt_username.clone(),
+                        has_bt_password: !state.credentials.bt_password.is_empty(),
+                        ip_filter_count: state.ip_filter.len(),
+                        settings: state.settings.clone(),
                         destinations: state.destinations.clone(),
                         saved: saved && error.is_empty(),
                         jobs: state.jobs.clone(),
@@ -440,12 +537,12 @@ impl Service {
             root: data_folder,
             tx,
             thread: Some(handle),
-            initial_settings: settings,
+            initial_settings,
             initial_destinations,
         })
     }
     pub fn initial_settings(&self) -> Settings {
-        self.initial_settings
+        self.initial_settings.clone()
     }
     pub fn initial_destinations(&self) -> Arc<SaveOptions> {
         self.initial_destinations.clone()
@@ -533,11 +630,16 @@ fn run_worker(job: &mut Job, db: &Db, work: impl FnOnce(&mut Job) -> Result<()>)
     }
 }
 
-fn cached_client(existing: &mut Option<reqwest::Client>, proxy: &str) -> Result<reqwest::Client> {
+fn cached_client(
+    existing: &mut Option<reqwest::Client>,
+    proxy: &str,
+    auth: Option<(&str, &str)>,
+    bind_ip: Option<std::net::IpAddr>,
+) -> Result<reqwest::Client> {
     if let Some(client) = existing {
         return Ok(client.clone());
     }
-    let client = engine::client(proxy)?;
+    let client = engine::client_with(proxy, auth, bind_ip)?;
     *existing = Some(client.clone());
     Ok(client)
 }
@@ -545,6 +647,10 @@ fn cached_client(existing: &mut Option<reqwest::Client>, proxy: &str) -> Result<
 struct Manager {
     history: History,
     proxy: String,
+    credentials: ProxyCredentials,
+    logger: Arc<Logger>,
+    compiled_blocklist: Option<String>,
+    ip_filter: IpFilterSet,
     client: Option<reqwest::Client>,
     extra: crate::limits::RangeBudget,
     settings: Settings,
@@ -631,6 +737,10 @@ fn queue_limits_and_manual_priority_respect_cooldown() {
     let mut state = Manager {
         history: History::default(),
         proxy: String::new(),
+        credentials: ProxyCredentials::default(),
+        logger: Arc::new(Logger::new(profile.clone(), LogOptions::default())),
+        compiled_blocklist: None,
+        ip_filter: IpFilterSet::default(),
         client: None,
         extra: crate::limits::RangeBudget::new(4),
         settings: Settings::default(),
@@ -1019,32 +1129,127 @@ impl Manager {
             }
             Event::Tick => {}
             Event::Input(Command::Configure(settings)) => {
-                self.db.configure(settings, &self.proxy)?;
+                self.db.configure(settings.clone(), &self.proxy)?;
+                self.logger.reconfigure(settings.logging.clone());
                 self.settings = settings;
-                self.extra.change(settings.range_limit);
+                self.extra.change(self.settings.range_limit);
+                self.client = None;
+            }
+            Event::Input(Command::ReloadIpFilter {
+                enabled,
+                path,
+                blocked_ips,
+            }) => {
+                let mut probe = self.settings.network.clone();
+                probe.ip_filter_enabled = enabled;
+                probe.ip_filter_path = path;
+                probe.blocked_ips = blocked_ips;
+                probe.validate_with(&self.settings.network, &self.credentials, &self.proxy)?;
+                let (url, set) = crate::network::compile_blocklist(self.db.root(), &probe)?;
+                self.compiled_blocklist = url;
+                self.ip_filter = set;
+                self.logger.record(
+                    "NETWORK",
+                    None,
+                    &format!("重新加载 IP 过滤规则 count={}", self.ip_filter.len()),
+                );
             }
             Event::Input(
-                command @ (Command::Preferences(..) | Command::Options(..) | Command::Profile(..)),
+                command @ (Command::Preferences(..)
+                | Command::Options(..)
+                | Command::Profile(..)
+                | Command::SaveProfile { .. }),
             ) => {
-                let (settings, proxy, bt, destinations) = match command {
-                    Command::Options(settings, proxy, bt) => (settings, proxy, Some(*bt), None),
-                    Command::Preferences(settings, proxy) => (settings, proxy, None, None),
+                let (settings, proxy, bt, destinations, creds) = match command {
+                    Command::Options(settings, proxy, bt) => {
+                        (settings, proxy, Some(*bt), None, None)
+                    }
+                    Command::Preferences(settings, proxy) => (settings, proxy, None, None, None),
                     Command::Profile(settings, proxy, bt, paths) => {
-                        (settings, proxy, bt.map(|item| *item), Some(*paths))
+                        (settings, proxy, bt.map(|item| *item), Some(*paths), None)
+                    }
+                    Command::SaveProfile {
+                        settings,
+                        proxy,
+                        discovery,
+                        destinations,
+                        mut credentials,
+                        keep_http_password,
+                        keep_bt_password,
+                    } => {
+                        if keep_http_password && credentials.http_password.is_empty() {
+                            credentials
+                                .http_password
+                                .clone_from(&self.credentials.http_password);
+                        }
+                        if keep_bt_password && credentials.bt_password.is_empty() {
+                            credentials
+                                .bt_password
+                                .clone_from(&self.credentials.bt_password);
+                        }
+                        if !settings.network.http_proxy_auth
+                            || matches!(proxy.trim(), "" | "direct")
+                        {
+                            credentials.http_username.clear();
+                            credentials.http_password.clear();
+                        }
+                        if !settings.network.bt_proxy_auth
+                            || settings.network.bt_proxy == BtProxyMode::Off
+                        {
+                            credentials.bt_username.clear();
+                            credentials.bt_password.clear();
+                        }
+                        (
+                            settings,
+                            proxy,
+                            discovery.map(|item| *item),
+                            Some(*destinations),
+                            Some(*credentials),
+                        )
                     }
                     _ => unreachable!(),
                 };
                 let proxy = proxy.trim();
-                let client = engine::client(proxy)?;
-                self.db
-                    .configure_profile(settings, proxy, bt, destinations.as_ref())?;
+                let effective_creds = creds.as_ref().unwrap_or(&self.credentials);
+                let client = engine::client_with(
+                    proxy,
+                    settings.network.http_auth(proxy, effective_creds),
+                    settings.network.local_bind_ip(),
+                )?;
+                let (compiled_blocklist, ip_filter) =
+                    crate::network::compile_blocklist(self.db.root(), &settings.network)?;
+                self.db.configure_all_options(
+                    settings.clone(),
+                    proxy,
+                    bt,
+                    destinations.as_ref(),
+                    creds.as_ref(),
+                )?;
+                self.logger.reconfigure(settings.logging.clone());
+                let _ = self.logger.verify_directory();
                 self.client = Some(client);
                 self.proxy = proxy.into();
+                if let Some(c) = creds {
+                    self.credentials = c;
+                }
+                self.compiled_blocklist = compiled_blocklist;
+                self.ip_filter = ip_filter;
                 self.settings = settings;
                 if let Some(paths) = destinations {
                     self.destinations = Arc::new(paths);
                 }
-                self.extra.change(settings.range_limit);
+                self.extra.change(self.settings.range_limit);
+                self.logger.record(
+                    "SETTINGS",
+                    None,
+                    &format!(
+                        "保存设置 ip_filter={} bt_proxy={:?} peer_limit={} global_limit={}",
+                        self.ip_filter.len(),
+                        self.settings.network.bt_proxy,
+                        self.settings.network.bt_peer_limit,
+                        self.settings.network.bt_global_limit_enabled
+                    ),
+                );
             }
             Event::Input(Command::Limit(id, kib)) => {
                 if kib > 1_048_576 {
@@ -1374,6 +1579,14 @@ impl Manager {
                         }
                     }
                     self.db.save(job)?;
+                    self.logger.record(
+                        "FINISH",
+                        Some(&job.id),
+                        &format!(
+                            "结束状态={:?} bytes={} msg={}",
+                            job.phase, job.bytes, job.message
+                        ),
+                    );
                 }
             }
         }

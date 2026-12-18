@@ -62,7 +62,7 @@ fn changing_archive_preferences_only_routes_new_tasks() {
         })
     };
     app.send(Command::Profile(
-        settings,
+        settings.clone(),
         "direct".into(),
         None,
         policy(&first, "媒体"),
@@ -305,4 +305,108 @@ fn prioritize_reorders_pending_jobs_without_bypassing_the_limit() {
     assert_eq!(next.jobs[0].name, "priority.bin");
     assert_eq!(next.jobs[1].queue_position, 1);
     assert_eq!(next.jobs[2].phase, Phase::Paused);
+}
+
+#[test]
+fn http_proxy_auth_credentials_persist_encrypted_and_logs_redact_secrets() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let log_dir = root.join("diag-logs");
+    fs::create_dir(&log_dir).unwrap();
+
+    // 启动要求 Basic 认证的本地回环代理（账号 user，密码 s3cr3t -> dXNlcjpzM2NyM3Q=）
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let proxy_url = format!("http://{proxy_addr}");
+    let auth_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits = auth_hits.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming().take(4) {
+            let Ok(mut s) = stream else { break };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(4)));
+            let mut req = vec![];
+            while !req.ends_with(b"\r\n\r\n") && req.len() < 16384 {
+                let mut b = [0];
+                if s.read_exact(&mut b).is_err() {
+                    break;
+                }
+                req.push(b[0]);
+            }
+            let text = String::from_utf8_lossy(&req);
+            let ok = text.lines().any(|line| {
+                let lower = line.to_ascii_lowercase();
+                lower.starts_with("proxy-authorization:") && line.contains("Basic dXNlcjpzM2NyM3Q=")
+            });
+            if ok {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\npayload",
+                );
+            } else {
+                let _ = s.write_all(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"ofdown\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        }
+    });
+
+    let (mut app, rx) = open(root);
+    let mut settings = Settings::default();
+    settings.network.http_proxy_auth = true;
+    settings.network.bind_ip = "127.0.0.1".into();
+    settings.logging.enabled = true;
+    settings.logging.folder = Some(log_dir.clone());
+    app.send(Command::SaveProfile {
+        settings: settings.clone(),
+        proxy: proxy_url.clone(),
+        discovery: None,
+        destinations: Box::default(),
+        credentials: Box::new(ofdown::ProxyCredentials {
+            http_username: "user".into(),
+            http_password: "s3cr3t".into(),
+            ..Default::default()
+        }),
+        keep_http_password: false,
+        keep_bt_password: false,
+    });
+    let saved = until(&rx, |s| s.saved);
+    assert!(saved.has_http_password);
+    assert_eq!(saved.http_username, "user");
+    app.shutdown();
+
+    // 验证重启后保留密码，且不带密码只传 keep_http_password: true 仍能续用加密凭据
+    let (app, rx) = open(root);
+    let loaded = until(&rx, |_| true);
+    assert!(loaded.has_http_password);
+    settings.global_kib = 512;
+    app.send(Command::SaveProfile {
+        settings,
+        proxy: proxy_url,
+        discovery: None,
+        destinations: Box::default(),
+        credentials: Box::new(ofdown::ProxyCredentials {
+            http_username: "user".into(),
+            http_password: String::new(),
+            ..Default::default()
+        }),
+        keep_http_password: true,
+        keep_bt_password: false,
+    });
+    until(&rx, |s| s.saved);
+
+    app.send(add(
+        "http://download.invalid/file.bin?token=secret_token_999",
+        root,
+        "auth.bin",
+    ));
+    let done = until(&rx, |s| s.finished.is_some()).finished.unwrap();
+    assert_eq!(done.phase, Phase::Done, "{}", done.message);
+    assert_eq!(fs::read(done.target()).unwrap(), b"payload");
+    assert_eq!(auth_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let log_text = fs::read_to_string(log_dir.join("ofdown.log")).unwrap();
+    assert!(log_text.contains("http://download.invalid"));
+    assert!(!log_text.contains("secret_token_999"));
+    assert!(!log_text.contains("s3cr3t"));
+    assert!(!log_text.contains(&root.to_string_lossy().to_string()));
 }

@@ -15,7 +15,9 @@ mod volume;
 use platform::file_id;
 mod intake;
 mod limits;
-mod manager;
+pub mod logging;
+pub mod manager;
+pub mod network;
 mod publication;
 mod queue;
 pub mod sample;
@@ -33,7 +35,11 @@ use std::{
 
 pub use destinations::{DesktopOptions, SaveOptions, WindowClose};
 pub use intake::{Intake, category, extract_links};
+pub use logging::{LogOptions, LogRetainUnit, Logger};
 pub use manager::{Bulk, Command, Service, Snapshot};
+pub use network::{
+    BtProxyMode, IpFilterSet, NetworkOptions, ProxyCredentials, local_interface_hints,
+};
 #[cfg(unix)]
 pub use platform::available;
 pub use queue::{QueueOptions, RateMode, RateOptions};
@@ -81,7 +87,7 @@ pub fn data_folder() -> PathBuf {
         .unwrap_or_else(|| dirs::data_local_dir().unwrap_or_default().join("OFDown"))
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Settings {
     pub global_kib: u32,
@@ -98,6 +104,10 @@ pub struct Settings {
     pub rate_plan: RateOptions,
     #[serde(skip_serializing_if = "is_default")]
     pub desktop: DesktopOptions,
+    #[serde(skip_serializing_if = "is_default")]
+    pub logging: LogOptions,
+    #[serde(skip_serializing_if = "is_default")]
+    pub network: NetworkOptions,
 }
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     value == &T::default()
@@ -116,11 +126,13 @@ impl Default for Settings {
             queue: QueueOptions::default(),
             rate_plan: RateOptions::default(),
             desktop: DesktopOptions::default(),
+            logging: LogOptions::default(),
+            network: NetworkOptions::default(),
         }
     }
 }
 impl Settings {
-    pub fn active_download_limit(self) -> (u32, bool) {
+    pub fn active_download_limit(&self) -> (u32, bool) {
         use chrono::Timelike;
         let minute = if self.rate_plan.mode == RateMode::Schedule {
             let now = chrono::Local::now();
@@ -140,6 +152,8 @@ impl Settings {
     pub fn validate(self) -> Result<Self> {
         self.queue.validate()?;
         self.rate_plan.validate()?;
+        self.logging.validate()?;
+        self.network.validate()?;
         if self.desktop.recent_folders > 20 {
             return Err("最近保存目录可保留 0–20 条".into());
         }
@@ -272,6 +286,8 @@ pub struct BtStats {
     pub original_trackers: u32,
     pub extra_trackers: u32,
     pub update_failed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub proxied: bool,
     /// Windowed receive rate sampled in two-second slots, newest on the right.
     pub recent_bps: [u32; 30],
     pub sample_count: u8,
@@ -288,6 +304,12 @@ impl BtStats {
     pub fn sources(&self) -> String {
         if self.private {
             return "私有种子 · 仅使用原始来源".into();
+        }
+        if self.proxied {
+            return format!(
+                "BT 代理已开启（已禁用 UDP/DHT/局域网）· 原有 {} · 补充 {}",
+                self.original_trackers, self.extra_trackers
+            );
         }
         let mut text = format!(
             "Tracker 原有 {} · 补充 {} · DHT {} · 局域网 {}",

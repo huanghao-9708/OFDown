@@ -9,12 +9,12 @@ use std::{
     collections::HashSet,
     net::SocketAddr,
     path::Component,
-    sync::{Arc, Mutex},
+    sync::{Arc, RwLock},
 };
 use tokio::time::{sleep_until, timeout, timeout_at};
-mod metrics;
+pub(crate) mod metrics;
 mod selection;
-mod sources;
+pub(crate) mod sources;
 mod storage;
 mod tree;
 
@@ -170,7 +170,7 @@ struct Transfer<'a> {
     limits: &'a Limits,
     notify: &'a dyn Fn(&Job),
     ready: &'a sources::Ready,
-    file: Arc<Mutex<Option<fs::File>>>,
+    file: Arc<RwLock<Option<fs::File>>>,
 }
 impl Transfer<'_> {
     async fn download(
@@ -181,6 +181,7 @@ impl Transfer<'_> {
     ) -> Result<()> {
         let sources::Ready {
             list,
+            transfer_bytes,
             peers,
             session,
             extra,
@@ -207,7 +208,7 @@ impl Transfer<'_> {
         }
         let old_size = self
             .file
-            .lock()
+            .read()
             .unwrap()
             .as_ref()
             .unwrap()
@@ -234,7 +235,7 @@ impl Transfer<'_> {
         self.db.save(j)?;
         (self.notify)(j);
         self.file
-            .lock()
+            .write()
             .unwrap()
             .as_ref()
             .unwrap()
@@ -247,7 +248,7 @@ impl Transfer<'_> {
         };
         let result = session
             .add_torrent(
-                AddTorrent::from_bytes(list.torrent_bytes.clone()),
+                AddTorrent::from_bytes(transfer_bytes.clone()),
                 Some(AddTorrentOptions {
                     output_folder: Some(folder),
                     initial_peers: Some(peers.clone()),
@@ -262,6 +263,8 @@ impl Transfer<'_> {
             .map_err(|_| "无法初始化 BT 分块存储")?;
         let handle = result.into_handle().ok_or("未创建 BT 传输")?;
         let mut saved = Instant::now();
+        let mut synced_verified = j.bytes;
+        let mut synced_received = 0u64;
         let mut meter = metrics::Throughput::new(saved);
         let mut peers = metrics::Peers::default();
         let mut trend = metrics::Trend::new(saved);
@@ -335,9 +338,12 @@ impl Transfer<'_> {
                 } else {
                     j.bt_can_yield = false;
                 }
-                if saved.elapsed() >= Duration::from_secs(3) {
+                let received_now = j.bt.map_or(0, |b| b.received_bytes);
+                if saved.elapsed() >= Duration::from_secs(3)
+                    && (j.bytes != synced_verified || received_now != synced_received)
+                {
                     self.file
-                        .lock()
+                        .read()
                         .unwrap()
                         .as_ref()
                         .unwrap()
@@ -345,6 +351,8 @@ impl Transfer<'_> {
                         .map_err(io)?;
                     self.db.save(j)?;
                     saved = Instant::now();
+                    synced_verified = j.bytes;
+                    synced_received = received_now;
                 }
                 if state.finished {
                     // A buffered burst can leave budget to repay. Stop showing a
@@ -393,7 +401,7 @@ fn verify(
     use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
     file.seek(SeekFrom::Start(0)).map_err(io)?;
     let mut full = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = vec![0u8; 1024 * 1024];
     for (index, expected) in plan.hashes.as_chunks::<20>().0.iter().enumerate() {
         let start = index as u64 * u64::from(plan.piece_len);
         let mut todo = (plan.total - start).min(u64::from(plan.piece_len));
@@ -470,11 +478,28 @@ pub(super) async fn run(
     j.tree_digest.clear();
     j.bt_staging = None;
     notify(j);
+    let default_policy = sources::BtPolicy::default();
+    let policy = limits.bt_policy.as_ref().unwrap_or(&default_policy);
     let ready = tokio::select! {
         biased;
         _=stop.changed()=>return Ok(()),
-        res=sources::resolve(j,source,db,limits,notify)=>res?
+        res=sources::resolve(j,source,db,limits,policy,notify)=>res?
     };
+    if let Some(logger) = &limits.logger {
+        logger.record(
+            "BT",
+            Some(&j.id),
+            &format!(
+                "准备传输 peer_limit={} proxied={} dht={} local={} orig_tr={} extra_tr={}",
+                policy.peer_limit,
+                ready.stats.proxied,
+                ready.stats.dht,
+                ready.stats.local_discovery,
+                ready.stats.original_trackers,
+                ready.stats.extra_trackers
+            ),
+        );
+    }
     let cancel = ready.session.cancellation_token().clone().drop_guard();
     let plan = layout(&ready.list)?;
     let selected = selection::Selection::new(&plan, j.bt_files.as_deref())?;
@@ -486,7 +511,7 @@ pub(super) async fn run(
         db.save(j)?;
         f
     };
-    let shared = Arc::new(Mutex::new(Some(file)));
+    let shared = Arc::new(RwLock::new(Some(file)));
     let transfer = Transfer {
         ready: &ready,
         db,
@@ -502,7 +527,7 @@ pub(super) async fn run(
     ready.session.stop().await;
     cancel.disarm();
     // Revoke every storage handle before hashing, including late peer writes.
-    let mut file = shared.lock().unwrap().take().ok_or("临时文件已关闭")?;
+    let mut file = shared.write().unwrap().take().ok_or("临时文件已关闭")?;
     file.sync_all().map_err(io)?;
     let Some(()) = result.transpose()? else {
         return Ok(());

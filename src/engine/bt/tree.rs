@@ -23,7 +23,8 @@ pub(super) fn publish(
     j.phase = Phase::Publishing;
     j.strategy = "BT · 正在保存文件夹".into();
     notify(j);
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = vec![0u8; 512 * 1024];
+    let mut checked_dirs = std::collections::HashSet::new();
     for entry in plan.entries.iter().filter(|entry| selected.includes(entry)) {
         if *stop.borrow() {
             return Ok(());
@@ -32,13 +33,15 @@ pub(super) fn publish(
         if let Some(parent) = entry.name.parent() {
             for part in parent.components() {
                 path.push(part.as_os_str());
-                if let Err(e) = fs::create_dir(&path)
-                    && e.kind() != std::io::ErrorKind::AlreadyExists
-                {
-                    return Err(io(e));
-                }
-                if !intake::plain_folder(&path)? {
-                    return Err("BT 目标目录类型发生变化".into());
+                if checked_dirs.insert(path.clone()) {
+                    if let Err(e) = fs::create_dir(&path)
+                        && e.kind() != std::io::ErrorKind::AlreadyExists
+                    {
+                        return Err(io(e));
+                    }
+                    if !intake::plain_folder(&path)? {
+                        return Err("BT 目标目录类型发生变化".into());
+                    }
                 }
             }
         }

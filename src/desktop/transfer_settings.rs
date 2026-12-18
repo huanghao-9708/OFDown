@@ -1,7 +1,7 @@
 use super::*;
 use ofdown::{QueueOptions, RateMode, RateOptions};
 
-pub(super) fn load(ui: &App, prefs: Settings) {
+pub(super) fn load(ui: &App, prefs: &Settings) {
     let queue = prefs.queue;
     ui.set_bt_slots(queue.bt_jobs.to_string().into());
     ui.set_probe_slots(queue.magnet_probes.to_string().into());

@@ -1,3 +1,4 @@
+mod advanced_settings;
 mod discovery;
 mod preferences;
 mod torrent;
@@ -323,6 +324,12 @@ enum Pending {
 #[derive(Default)]
 struct View {
     proxy: String,
+    http_username: String,
+    has_http_password: bool,
+    bt_username: String,
+    has_bt_password: bool,
+    ip_filter_count: usize,
+    reloading_filter: bool,
     discovery: discovery::Draft,
     torrent: torrent::Draft,
     history: History,
@@ -556,6 +563,19 @@ impl View {
             | "associate-disable" | "default-apps" => {
                 windows_integration::action(ui, cmd);
             }
+            "reload-ip-filter" if !ui.get_busy() => {
+                let enabled = ui.get_ip_filter_on();
+                let raw_path = ui.get_ip_filter_path();
+                let path = (!raw_path.trim().is_empty()).then(|| PathBuf::from(raw_path.trim()));
+                let blocked_ips = advanced_settings::blocked_list(ui);
+                self.reloading_filter = true;
+                ui.set_warning("正在重新加载 IP 过滤规则…".into());
+                service.send(Command::ReloadIpFilter {
+                    enabled,
+                    path,
+                    blocked_ips,
+                });
+            }
             "settings" => {
                 if cfg!(feature = "bt")
                     && let Err(e) = self.discovery.open(ui, service)
@@ -581,8 +601,9 @@ impl View {
                 ui.set_range_limit(self.settings.range_limit.to_string().into());
                 ui.set_speed_limit(self.settings.global_kib.to_string().into());
                 ui.set_retries(self.settings.retries.to_string().into());
-                transfer_settings::load(ui, self.settings);
+                transfer_settings::load(ui, &self.settings);
                 preferences::load(ui, self.settings.desktop, &self.destinations);
+                advanced_settings::load(ui, self);
                 ui.set_single(self.settings.single);
                 ui.set_warning("".into());
                 ui.set_busy(false);
@@ -624,24 +645,6 @@ impl View {
                             return;
                         }
                     };
-                    let settings = Settings {
-                        categorize: ui.get_categorize(),
-                        notify: ui.get_notify(),
-                        reveal: ui.get_reveal(),
-                        global_kib: kib,
-                        single: ui.get_single(),
-                        concurrent: ui.get_slots().trim().parse().unwrap_or(0),
-                        range_limit: ui.get_range_limit().trim().parse().unwrap_or(0),
-                        retries: ui.get_retries().trim().parse().unwrap_or(255),
-                        queue,
-                        rate_plan,
-                        desktop,
-                    };
-                    if let Err(e) = settings.validate() {
-                        ui.set_section(0);
-                        ui.set_warning(e.into());
-                        return;
-                    }
                     let proxy = match ui.get_proxy_mode() {
                         0 => String::new(),
                         1 => "direct".into(),
@@ -655,6 +658,34 @@ impl View {
                             raw
                         }
                     };
+                    let (network, credentials, logging, keep_http_password, keep_bt_password) =
+                        match advanced_settings::read(ui, self, &proxy) {
+                            Ok(values) => values,
+                            Err(e) => {
+                                ui.set_warning(e.into());
+                                return;
+                            }
+                        };
+                    let settings = Settings {
+                        categorize: ui.get_categorize(),
+                        notify: ui.get_notify(),
+                        reveal: ui.get_reveal(),
+                        global_kib: kib,
+                        single: ui.get_single(),
+                        concurrent: ui.get_slots().trim().parse().unwrap_or(0),
+                        range_limit: ui.get_range_limit().trim().parse().unwrap_or(0),
+                        retries: ui.get_retries().trim().parse().unwrap_or(255),
+                        queue,
+                        rate_plan,
+                        desktop,
+                        logging,
+                        network,
+                    };
+                    if let Err(e) = settings.clone().validate() {
+                        ui.set_section(0);
+                        ui.set_warning(e.into());
+                        return;
+                    }
                     let discovery = if cfg!(feature = "bt") {
                         if ui.get_refreshing() {
                             return;
@@ -670,12 +701,15 @@ impl View {
                         None
                     };
                     ui.set_busy(true);
-                    service.send(Command::Profile(
+                    service.send(Command::SaveProfile {
                         settings,
                         proxy,
                         discovery,
-                        Box::new(destinations),
-                    ));
+                        destinations: Box::new(destinations),
+                        credentials: Box::new(credentials),
+                        keep_http_password,
+                        keep_bt_password,
+                    });
                 } else if ui.get_modal() == 5 {
                     ui.set_busy(true);
                     service.send(Command::Limit(self.limit_id.clone(), kib));
@@ -1259,7 +1293,7 @@ pub fn run() -> Result<(), String> {
         && args.first().is_some_and(|arg| arg == "--tray")
         && tray_icon.get_or_init(|| tray(&ui)).is_some();
     let view = Rc::new(RefCell::new(View {
-        settings: initial,
+        settings: initial.clone(),
         destinations,
         recent,
         ..View::default()
@@ -1281,11 +1315,32 @@ pub fn run() -> Result<(), String> {
                 continue;
             }
             redraw = true;
-            let previous = v.settings;
-            v.settings = snap.settings;
+            let previous = v.settings.clone();
+            v.settings = snap.settings.clone();
             v.destinations = snap.destinations;
             v.proxy = snap.proxy;
+            v.http_username = snap.http_username;
+            v.has_http_password = snap.has_http_password;
+            v.bt_username = snap.bt_username;
+            v.has_bt_password = snap.has_bt_password;
+            v.ip_filter_count = snap.ip_filter_count;
             v.history = snap.history;
+            if ui.get_modal() == 3 && ui.get_section() == 10 {
+                advanced_settings::update_filter_info(
+                    &ui,
+                    ui.get_ip_filter_on(),
+                    v.ip_filter_count,
+                );
+                if v.reloading_filter && snap.error.is_empty() {
+                    ui.set_warning(format!("已加载 {} 条 IP 过滤规则", v.ip_filter_count).into());
+                }
+            }
+            if snap.saved {
+                v.reloading_filter = false;
+            }
+            if !snap.error.is_empty() {
+                v.reloading_filter = false;
+            }
             if v.settings.desktop.tray_always
                 || v.settings.desktop.close == WindowClose::AlwaysTray
                 || snap.finished.is_some()
@@ -1369,7 +1424,7 @@ pub fn run() -> Result<(), String> {
             v.actions.update(
                 &ui,
                 icon,
-                snap.settings,
+                &snap.settings,
                 &snap.jobs,
                 snap.finished.as_deref(),
             );
@@ -1405,6 +1460,29 @@ pub fn run() -> Result<(), String> {
                     .pick_folder()
                 {
                     ui.set_folder(dir.to_string_lossy().as_ref().into());
+                }
+                return;
+            }
+            if cmd == "browse-ip-filter" {
+                if let Some(file) = rfd::FileDialog::new()
+                    .add_filter("IP 过滤规则", &["p2p", "txt", "dat"])
+                    .pick_file()
+                {
+                    ui.set_ip_filter_path(file.to_string_lossy().as_ref().into());
+                }
+                return;
+            }
+            if cmd == "browse-log" {
+                let start = if ui.get_log_folder().is_empty() {
+                    ui.get_folder()
+                } else {
+                    ui.get_log_folder()
+                };
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_directory(start.as_str())
+                    .pick_folder()
+                {
+                    ui.set_log_folder(dir.to_string_lossy().as_ref().into());
                 }
                 return;
             }

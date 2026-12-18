@@ -45,11 +45,8 @@ impl Db {
         let mut c = Connection::open(root.join("tasks.sqlite3")).map_err(db_err)?;
         c.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(db_err)?;
-        c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
-        PRAGMA foreign_keys=ON;
-        CREATE TABLE IF NOT EXISTS tasks(seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, data TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS limits(id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,kib INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY, data TEXT NOT NULL);").map_err(db_err)?;
+        c.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
+            .map_err(db_err)?;
         let version: i32 = c
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(db_err)?;
@@ -57,12 +54,25 @@ impl Db {
             return Err("任务库来自更高版本，请用新版 OFDown 打开".into());
         }
         if version == 0 {
+            c.execute_batch("PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS tasks(seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, data TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS limits(id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,kib INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY, data TEXT NOT NULL);").map_err(db_err)?;
             let tx = c.transaction().map_err(db_err)?;
-            tx.execute_batch(
-                "ALTER TABLE tasks ADD COLUMN name_key TEXT;
-                ALTER TABLE tasks ADD COLUMN kind TEXT;",
-            )
-            .map_err(db_err)?;
+            let has_name_key: bool = tx
+                .query_row(
+                    "SELECT count(*) > 0 FROM pragma_table_info('tasks') WHERE name='name_key'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if !has_name_key {
+                tx.execute_batch(
+                    "ALTER TABLE tasks ADD COLUMN name_key TEXT;
+                    ALTER TABLE tasks ADD COLUMN kind TEXT;",
+                )
+                .map_err(db_err)?;
+            }
             {
                 let mut rows=tx.prepare("SELECT seq,json_extract(data,'$.name') FROM tasks WHERE json_extract(data,'$.phase')='Done'").map_err(db_err)?;
                 let mut update = tx
@@ -136,6 +146,30 @@ impl Db {
             .map_err(db_err)?;
         Ok(())
     }
+    fn read_credentials(c: &Connection, root: &Path) -> Result<ProxyCredentials> {
+        let data: Option<Vec<u8>> = c
+            .query_row("SELECT data FROM settings WHERE id=5", [], |r| r.get(0))
+            .optional()
+            .map_err(db_err)?;
+        let Some(data) = data else {
+            return Ok(ProxyCredentials::default());
+        };
+        let creds = serde_json::from_slice::<ProxyCredentials>(&crypt(root, &data, false)?)
+            .map_err(|_| "代理凭据格式有误")?;
+        creds.validate()?;
+        Ok(creds)
+    }
+    pub fn credentials(&self) -> Result<ProxyCredentials> {
+        Self::read_credentials(&self.0, self.root())
+    }
+    fn write_credentials(c: &Connection, root: &Path, creds: &ProxyCredentials) -> Result<()> {
+        creds.validate()?;
+        let bytes = serde_json::to_vec(creds).map_err(|_| "无法保存代理凭据")?;
+        let protected = crypt(root, &bytes, true)?;
+        c.execute("INSERT OR REPLACE INTO settings VALUES (5,?1)", [protected])
+            .map_err(db_err)?;
+        Ok(())
+    }
     // No network work is performed inside a SQLite transaction. A short lease
     // coordinates concurrent starts, and a newer user edit wins over a late result.
     #[cfg(feature = "bt")]
@@ -188,6 +222,24 @@ impl Db {
         bt: Option<Discovery>,
         paths: Option<&SaveOptions>,
     ) -> Result<()> {
+        self.configure_all_options(p, proxy, bt, paths, None)
+    }
+    pub fn configure_all_options(
+        &mut self,
+        p: Settings,
+        proxy: &str,
+        bt: Option<Discovery>,
+        paths: Option<&SaveOptions>,
+        creds: Option<&ProxyCredentials>,
+    ) -> Result<()> {
+        let previous = self.settings()?;
+        p.logging.validate_changes(&previous.logging)?;
+        let effective_creds = match creds {
+            Some(c) => c.clone(),
+            None => self.credentials()?,
+        };
+        p.network
+            .validate_with(&previous.network, &effective_creds, proxy)?;
         let data = serde_json::to_string(&p.validate()?).map_err(|_| "无法保存设置")?;
         if let Some(wanted) = paths {
             wanted.validate_changes(&self.destinations()?)?;
@@ -205,6 +257,9 @@ impl Db {
             let data = serde_json::to_string(paths).map_err(|_| "无法保存目录设置")?;
             tx.execute("INSERT OR REPLACE INTO settings VALUES (4,?1)", [data])
                 .map_err(db_err)?;
+        }
+        if let Some(creds) = creds {
+            Self::write_credentials(&tx, &self.1, creds)?;
         }
         tx.execute(
             "INSERT OR REPLACE INTO settings VALUES (1,?1),(2,?2)",

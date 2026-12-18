@@ -161,7 +161,7 @@ impl Actions {
         &mut self,
         ui: &App,
         tray: Option<&TrayIcon>,
-        settings: Settings,
+        settings: &Settings,
         jobs: &[Job],
         finished: Option<&Job>,
     ) {

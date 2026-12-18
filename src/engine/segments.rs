@@ -329,6 +329,13 @@ impl Reader {
             permits: vec![permit],
             control: Controller::new(rate, ceiling),
         });
+        if let Some(logger) = &self.limits.logger {
+            logger.record(
+                "HTTP",
+                Some(&j.id),
+                &format!("启用智能分段 ceiling={ceiling}"),
+            );
+        }
         j.strategy = "智能分段".into();
         Ok(())
     }
@@ -443,6 +450,9 @@ mod tests {
             limits: Limits {
                 #[cfg(feature = "bt")]
                 bt_queue: None,
+                #[cfg(feature = "bt")]
+                bt_policy: None,
+                logger: None,
                 local: Bucket::new(0),
                 global: Bucket::new(0),
             },

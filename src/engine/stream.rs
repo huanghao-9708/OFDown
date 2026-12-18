@@ -5,7 +5,7 @@ use super::*;
 pub(super) struct Sink<'a> {
     pub job: &'a mut Job,
     pub db: &'a Db,
-    pub file: &'a mut fs::File,
+    pub writer: BufferedWriter<'a>,
     pub hash: &'a mut Sha256,
     pub limits: &'a Limits,
     pub notify: &'a dyn Fn(&Job),
@@ -28,7 +28,7 @@ impl<'a> Sink<'a> {
         Self {
             job,
             db,
-            file,
+            writer: BufferedWriter::new(file),
             hash,
             limits,
             notify,
@@ -67,7 +67,7 @@ impl<'a> Sink<'a> {
             if self.job.total.is_some_and(|total| n > total) {
                 return Err("响应超过声明长度，已停止写入".into());
             }
-            self.file.write_all(chunk).map_err(io)?;
+            self.writer.write(chunk).map_err(io)?;
             self.hash.update(chunk);
             self.job.bytes = n;
             if self.job.protocol == Protocol::Ftp
@@ -86,7 +86,8 @@ impl<'a> Sink<'a> {
         Ok(())
     }
     pub fn commit(&mut self) -> Result<()> {
-        checkpoint(self.db, self.job, self.file, self.hash)?;
+        self.writer.flush().map_err(io)?;
+        checkpoint(self.db, self.job, self.writer.file(), self.hash)?;
         self.saved = Instant::now();
         self.durable = self.job.bytes;
         Ok(())
@@ -95,12 +96,13 @@ impl<'a> Sink<'a> {
         if self.job.protocol == Protocol::Ftp {
             return self.commit();
         }
+        self.writer.discard();
         let prior = self.db.get(&self.job.id).ok_or("无法读取上次分片进度")?;
         self.job.bytes = prior.bytes;
         self.job.units_done = prior.units_done;
         self.job.digest = prior.digest;
-        self.file.set_len(self.job.bytes).map_err(io)?;
-        self.file.sync_all().map_err(io)
+        self.writer.file().set_len(self.job.bytes).map_err(io)?;
+        self.writer.file().sync_all().map_err(io)
     }
 
     pub async fn transfer(

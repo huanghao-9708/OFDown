@@ -1,5 +1,39 @@
 # OFDown 验证报告
 
+## 00　1.6.0 高级网络、磁盘 I/O 与脱敏日志
+
+在本地隔离环境中分别验证：手动 HTTP 代理 Basic 认证凭据经 DPAPI 加密持久化并在留空密码再保存时保留使用，日志确认记录主域名并剥离令牌、口令与用户路径；BT 启用 SOCKS5 认证代理后配合诱饵 UDP 套接字及高干扰 DHT/局域网设置，通过 `rewrite_torrent_trackers`（保留原 `info` 字节使 `info_hash` 不变）确保零 UDP/DHT/LPD 泄漏并通过代理完成下载；配置含 `127.0.0.1` 的 P2P IP 过滤规则与「同时匹配 Tracker」时零连接阻断，随后停用并保存即顺利完成传输。
+
+Windows 通过 99 项 Rust 测试（含 `--lib` 32 项、`src/main.rs` 3 项、集成测试 63 项与 `recovery_matrix` 100 次异常退出矩阵 `[14, 12, 14, 10, 9, 16, 13, 12]`，另 `hundred_thousand_tasks` 独立通过；跳过 `public_https` 与 `compare_sample` 2 项可选/计时忽略项）。桌面冒烟脚本 `.\scripts\smoke.ps1` 在独立任务库跑通 53 步交互并产出 44 张截图（含 `bt-proxy.png`、`bt-connections-filter.png`、`diagnostics-log.png`）。Windows `bundle` 打包产出 `OFDown-1.6.0-Windows-x64.zip`（15.71 MB）与 `OFDown-1.6.0-Windows-x64.msi`（12.68 MB），均核对 28 个载荷文件；跨版本回环测试显示 `1.5.0` 暂停于 4 MiB（4,194,304 字节）的 BT 任务在 `1.6.0` 用原编号继续完成并复现 7.512 秒停发恢复，SHA-256 均一致；浏览器扩展（10/10）与注册脚本（1/1）通过。Linux x64 / musl CLI / macOS 发行包构建及安装 `marked` 重生成离线 `review.html` 未在本机 Windows 环境执行。
+
+同环境连续 3 轮性能与磁盘 I/O 中位对照（`dist/OFDown-1.5.0-Windows-x64` → `dist/OFDown-1.6.0-Windows-x64`）：
+
+| 测试项 | 1.5.0 基线 | 1.6.0 实测 | 关键说明 |
+|---|---:|---:|---|
+| `multi-http`（10 × 4 MiB） | 1.1195 s / CPU 0.375 s / 549 writes | 1.2014 s / CPU 0.3125 s / 498 writes | 写系统调用 -9.3%，CPU -16.7%，失败 0 |
+| `small-http`（60 × 32 KiB） | 6.4093 s / CPU 0.6875 s / 2236 writes / 5.869 MB | 6.6630 s / CPU 0.6094 s / 1876 writes / 5.374 MB | 写操作 -16.1%，写放大量 -8.4%，CPU -11.4%，失败 0 |
+| `mixed-bt`（多文件 BT） | 1.9271 s / CPU 0.2969 s / 615 reads / 834 writes | 1.9322 s / CPU 0.2969 s / 608 reads / 826 writes | 峰值工作集 16.065 MB，失败 0 |
+| 磁盘微基准（3 轮中位） | `set_len+fsync` 206.51 ms；`120×8K fsync` 250.93 ms；4K 直写 52.97 ms | `zero_fill` 72.59 ms；免逐文件 110.71 ms；256K 缓冲 **21.31 ms** | 256K 缓冲合并提速 **2.49×**；大文件拒用写零预分配免 100% 写放大 |
+| 桌面 `benchmark.py`（3 轮中位） | 启动 111.3 ms；空闲 [30.54, 8.032] MB；10 任务峰值 [38.109, 13.013] MB | 启动 114.1 ms；空闲 [30.822, 8.139] MB；10 任务峰值 [40.935, 15.888] MB | 空闲 CPU 均为 0.0%，完成后回落 [37.22, 12.218] MB |
+| 10 万条历史数据库 | — | 冷开启 + 首页 21.083 ms；40 次子串检索 p50 32.29 ms / p95 38.55 ms / max 47.49 ms | 通过全量一致性断言 |
+
+```powershell
+cargo fmt --check
+cargo clippy --locked --release --all-features --all-targets -- -D warnings
+cargo test --release --locked --lib -- --test-threads=1
+cargo test --release --locked --tests -- --test-threads=1
+cargo test --release --locked --lib engine::recovery_tests::recovery_matrix -- --ignored --nocapture
+.\scripts\smoke.ps1
+python -B scripts/perf_io.py dist/OFDown-1.5.0-Windows-x64 --rounds 3
+python -B scripts/perf_io.py dist/OFDown-1.6.0-Windows-x64 --disk-micro --rounds 3
+python -B tests/test_archive.py dist/OFDown-1.6.0-Windows-x64.zip --bt-selection --http-connections
+python -B tests/test_bt_release.py dist/OFDown-1.6.0-Windows-x64 --previous dist/OFDown-1.5.0-Windows-x64
+```
+
+![Windows BT 代理与本机绑定](../demo/bt-proxy.png)
+![Windows BT 连接预算与 IP 过滤](../demo/bt-connections-filter.png)
+![Windows 脱敏诊断日志](../demo/diagnostics-log.png)
+
 ## 00　1.5.0 桌面行为与文件归档
 
 在隔离任务库先提交一个按类型归档的任务，改默认目录和分类父文件夹后再提交一个。关闭并重开，旧任务仍使用第一条路径，新任务进入新的分类目录。回归覆盖最近目录从旧版单条记录迁移、保留项数、清空、同名种子副本编号及保留原种子与成品。

@@ -112,7 +112,7 @@ pub fn start(ui: &App) {
                 }
             };
             let click = |x, y| pointer(x, y, false);
-            if start.elapsed().as_secs() > 55 || j.group == 3 {
+            if start.elapsed().as_secs() > 75 || j.group == 3 {
                 shot("error");
                 let _ = slint::quit_event_loop();
                 return;
@@ -641,6 +641,42 @@ pub fn start(ui: &App) {
                     ui.invoke_execute("settings".into(),"".into());
                     assert!(ui.get_double_pause() && ui.get_double_reveal());
                     assert_eq!(ui.get_recent_limit(),"3");
+                    ui.set_section(9);
+                    ui.set_bt_proxy_mode(2);
+                    ui.set_bt_proxy_host("127.0.0.1".into());
+                    ui.set_bt_proxy_port("1080".into());
+                    ui.set_bind_ip("127.0.0.1".into());
+                    shot("bt-proxy");
+                    ui.set_bt_proxy_mode(0);
+                    ui.set_bind_ip("".into());
+                    ui.set_section(10);
+                    ui.set_bt_global_limit_on(true);
+                    ui.set_bt_global_limit("120".into());
+                    ui.set_bt_peer_limit("24".into());
+                    ui.set_ip_filter_on(true);
+                    ui.set_blocked_ips("198.51.100.1\n192.0.2.0/24".into());
+                    ui.invoke_execute("reload-ip-filter".into(),"".into());
+                }
+                #[cfg(feature="bt")]
+                52 if ui.get_ip_filter_info().contains("2 条") && !ui.get_warning().contains("正在")=>{
+                    shot("bt-connections-filter");
+                    ui.set_ip_filter_on(false);
+                    ui.set_blocked_ips("".into());
+                    ui.set_warning("".into());
+                    ui.set_section(11);
+                    ui.set_log_enabled(true);
+                    ui.set_log_max_kib("512".into());
+                    shot("diagnostics-log");
+                    ui.invoke_execute("save".into(),"".into());
+                }
+                #[cfg(feature="bt")]
+                53 if ui.get_modal()==0=>{
+                    ui.invoke_execute("settings".into(),"".into());
+                    assert!(ui.get_log_enabled());
+                    assert_eq!(ui.get_log_max_kib(),"512");
+                    assert!(ui.get_bt_global_limit_on());
+                    assert_eq!(ui.get_bt_global_limit(),"120");
+                    assert_eq!(ui.get_bt_peer_limit(),"24");
                     let _=slint::quit_event_loop();
                 }
                 _ => return,

@@ -81,6 +81,7 @@ component Field inherits Rectangle {
     in-out property <string> value <=> input.text;
     in property <string> hint;
     in property <bool> enabled: true;
+    in property <bool> secret: false;
     callback edited();
     callback accepted();
     out property <bool> editing: input.has-focus;
@@ -93,6 +94,7 @@ component Field inherits Rectangle {
         x: 11px; width: parent.width - 22px; height: parent.height;
         font-size: 14px; color: Ink.fg; selection-background-color: Ink.fg; selection-foreground-color: Ink.bg;
         enabled: root.enabled; single-line: true; vertical-alignment: center;
+        input-type: root.secret ? InputType.password : InputType.text;
         edited => { root.edited(); }
         accepted => { root.accepted(); }
     }
@@ -206,6 +208,35 @@ export component App inherits Window {
     in-out property <string> start-time;
     in-out property <int> proxy-mode;
     in-out property <string> proxy;
+    in-out property <bool> http-proxy-auth;
+    in-out property <string> http-proxy-user;
+    in-out property <string> http-proxy-pass;
+    in-out property <bool> http-proxy-has-pass;
+    in-out property <int> bt-proxy-mode;
+    in-out property <string> bt-proxy-host;
+    in-out property <string> bt-proxy-port;
+    in-out property <bool> bt-proxy-auth;
+    in-out property <string> bt-proxy-user;
+    in-out property <string> bt-proxy-pass;
+    in-out property <bool> bt-proxy-has-pass;
+    in-out property <string> bind-ip;
+    in-out property <string> bind-ip-hints;
+    in-out property <bool> bt-global-limit-on;
+    in-out property <string> bt-global-limit;
+    in-out property <bool> bt-peer-limit-on;
+    in-out property <string> bt-peer-limit;
+    in-out property <bool> ip-filter-on;
+    in-out property <string> ip-filter-path;
+    in-out property <bool> ip-filter-trackers;
+    in-out property <string> blocked-ips;
+    in-out property <string> ip-filter-info;
+    in-out property <bool> log-enabled;
+    in-out property <string> log-folder;
+    in-out property <bool> log-rotate-size;
+    in-out property <string> log-max-kib;
+    in-out property <bool> log-prune-old;
+    in-out property <string> log-retain-value;
+    in-out property <int> log-retain-unit;
     in-out property <int> section;
     in property <bool> bt-enabled;
     in-out property <bool> public-magnet;
@@ -712,7 +743,7 @@ export component App inherits Window {
                     if root.modal==3: Rectangle {
                         for name[i] in ["下载","代理","BT 与磁力","在线列表"]: Btn {
                             x:104px + 91px*i; y:24px; height:32px; width:87px;
-                            label:name; primary:root.section==i || (i==0 && root.section>=4); outline:true;
+                            label:name; primary:root.section==i || (i==0 && ((root.section>=4 && root.section<=8) || root.section==11)) || (i==1 && root.section==9) || (i==2 && root.section==10); outline:true;
                             enabled:!root.busy && !root.refreshing && (i<2 || root.bt-enabled);
                             clicked=>{root.section=i;root.warning="";}
                         }
@@ -779,7 +810,9 @@ export component App inherits Window {
                         Preference { y:240px; label:"始终显示 OFDown 托盘图标"; checked<=>root.tray-always; enabled:root.windows-desktop && !root.busy; }
                         Preference { y:276px; label:"每次运行首次转入托盘时询问"; checked<=>root.tray-hint; enabled:root.windows-desktop && !root.busy; }
                         Preference { y:312px; label:"下载活动期间防止系统自动睡眠"; checked<=>root.prevent-sleep; enabled:root.windows-desktop && !root.busy; }
-                        Hint { y:376px; width:root.windows-desktop && root.warning==""?340px:parent.width; height:40px; text:root.warning!=""?root.warning:root.windows-desktop?"手动退出有活动任务时会确认并保存进度。":"托盘与防休眠设置适用于 Windows。"; wrap:word-wrap; }
+                        Hint { y:376px; width:root.warning==""?(root.windows-desktop?224px:348px):parent.width; height:40px; text:root.warning!=""?root.warning:root.windows-desktop?"手动退出有活动任务时会确认并保存进度。":"托盘与防休眠设置适用于 Windows。"; wrap:word-wrap; }
+                        if root.warning=="": Btn { x:root.windows-desktop?parent.width - 230px:parent.width - 104px; y:379px; width:104px; height:32px; label:"诊断日志"; outline:true; enabled:!root.busy;
+                            clicked=>{root.section=11;root.warning="";} }
                         if root.windows-desktop && root.warning=="": Btn { x:parent.width - 116px; y:379px; width:116px; height:32px; label:"系统连接"; outline:true; enabled:!root.busy;
                             clicked=>{root.execute("system-status","");root.section=8;} }
                     }
@@ -839,13 +872,43 @@ export component App inherits Window {
                             x:i*156px; width:150px; y:110px; label:mode; outline:true; primary:root.proxy-mode==i;
                             enabled:!root.busy; clicked=>{root.proxy-mode=i;root.warning="";}
                         }
-                        Hint { y:177px; height:26px; text:"代理地址"; }
-                        Field { y:207px; value <=> root.proxy; enabled:root.proxy-mode==2 && !root.busy;
+                        Hint { y:160px; height:22px; text:"代理地址"; }
+                        Field { y:185px; value <=> root.proxy; enabled:root.proxy-mode==2 && !root.busy;
                             hint:root.proxy-mode==2?"http://127.0.0.1:8080":"选择手动代理后可输入"; }
-                        Hint { y:259px; height:62px; wrap:word-wrap; text:"支持 HTTP 和 HTTPS 代理。请勿在地址中填写账号或密码。\n保存后对新连接的任务生效，正在传输的任务需暂停后继续。"; }
-                        Rule { y:330px; }
-                        Label { y:341px; height:31px; text:"FTP、BT 和磁力链接直接联网。"; }
-                        Hint { y:376px; height:42px; wrap:word-wrap; text:root.warning!=""?root.warning:"本地试下载只连接本机，不经过代理。"; }
+                        Preference { y:231px; label:"启用 HTTP 代理身份验证"; checked <=> root.http-proxy-auth; enabled:root.proxy-mode==2 && !root.busy; }
+                        Hint { x:0; y:274px; width:222px; height:20px; text:"用户名"; }
+                        Hint { x:242px; y:274px; width:222px; height:20px; text:"密码"; }
+                        Field { x:0; y:297px; width:222px; value <=> root.http-proxy-user; enabled:root.proxy-mode==2 && root.http-proxy-auth && !root.busy; hint:"代理账号"; }
+                        Field { x:242px; y:297px; width:222px; value <=> root.http-proxy-pass; secret:true; enabled:root.proxy-mode==2 && root.http-proxy-auth && !root.busy;
+                            hint:root.http-proxy-has-pass?"已保存（留空保留原密码）":"代理密码"; }
+                        Rule { y:346px; }
+                        Label { y:356px; width:root.warning==""?324px:parent.width; height:24px; text:"FTP 明文直连；BT 与本机绑定可单独配置。"; }
+                        if root.warning=="": Btn { x:parent.width - 132px; y:354px; width:132px; height:32px; label:"BT 代理与绑定 ›"; outline:true; enabled:!root.busy;
+                            clicked=>{root.section=9;root.warning="";} }
+                        Hint { y:386px; width:root.warning==""?324px:parent.width; height:34px; wrap:word-wrap; text:root.warning!=""?root.warning:"请勿在地址中带账号。保存后对新连接生效。"; }
+                    }
+                    if root.modal==3 && root.section==9: Rectangle {
+                        Label { y:70px; height:32px; width:136px; text:"BT 代理"; }
+                        for mode[i] in ["关闭","SOCKS5","SOCKS5h"]: Btn {
+                            x:148px + i*106px; y:70px; height:32px; width:100px;
+                            primary:root.bt-proxy-mode==i; outline:true; label:mode; enabled:root.bt-enabled && !root.busy;
+                            clicked=>{root.bt-proxy-mode=i;root.warning="";}
+                        }
+                        Hint { x:0; y:111px; width:310px; height:21px; text:"代理主机"; }
+                        Hint { x:324px; y:111px; width:140px; height:21px; text:"端口"; }
+                        Field { x:0; y:134px; width:310px; value <=> root.bt-proxy-host; enabled:root.bt-enabled && root.bt-proxy-mode!=0 && !root.busy; hint:"127.0.0.1"; }
+                        Field { x:324px; y:134px; width:140px; value <=> root.bt-proxy-port; enabled:root.bt-enabled && root.bt-proxy-mode!=0 && !root.busy; hint:"1080"; }
+                        Preference { y:177px; label:"BT 代理需要用户名和密码"; checked <=> root.bt-proxy-auth; enabled:root.bt-enabled && root.bt-proxy-mode!=0 && !root.busy; }
+                        Hint { x:0; y:221px; width:222px; height:21px; text:"用户名"; }
+                        Hint { x:242px; y:221px; width:222px; height:21px; text:"密码"; }
+                        Field { x:0; y:244px; width:222px; value <=> root.bt-proxy-user; enabled:root.bt-enabled && root.bt-proxy-mode!=0 && root.bt-proxy-auth && !root.busy; hint:"代理账号"; }
+                        Field { x:242px; y:244px; width:222px; value <=> root.bt-proxy-pass; secret:true; enabled:root.bt-enabled && root.bt-proxy-mode!=0 && root.bt-proxy-auth && !root.busy;
+                            hint:root.bt-proxy-has-pass?"已保存（留空保留原密码）":"代理密码"; }
+                        Rule { y:294px; }
+                        Hint { x:0; y:302px; width:235px; height:21px; text:"本机出口 IP（仅 HTTP/HLS，留空自动）"; }
+                        Hint { x:235px; y:302px; width:parent.width - 235px; height:21px; horizontal-alignment:right; text:root.bind-ip-hints; }
+                        Field { y:326px; value <=> root.bind-ip; enabled:!root.busy; hint:"例如 192.168.1.10，留空由系统决定"; }
+                        Hint { y:374px; height:44px; wrap:word-wrap; text:root.warning!=""?root.warning:"启用 BT 代理时将自动禁用 UDP Tracker、DHT 与局域网发现，防止本机 IP 泄漏。"; }
                     }
                     if root.modal==3 && root.section==2: Rectangle {
                         Label { y:73px; height:32px; width:184px; text:"DHT 节点发现"; }
@@ -865,8 +928,49 @@ export component App inherits Window {
                         Hint { y:235px; height:26px; horizontal-alignment:right; text:"每行一条，最多 32 条"; }
                         TrackerList { y:269px; height:99px; value <=> root.manual-trackers; enabled:!root.busy;
                             hint:"支持 HTTP、HTTPS 和带端口的 UDP 地址"; }
-                        Hint { y:376px; height:42px; wrap:word-wrap;
+                        Hint { y:376px; width:root.warning==""?324px:parent.width; height:42px; wrap:word-wrap;
                             text:root.warning!="" ? root.warning : "仅给公开任务补充来源。保存后对新建或恢复的任务生效。"; }
+                        if root.warning=="": Btn { x:parent.width - 130px; y:379px; width:130px; height:32px; label:"连接与过滤 ›"; outline:true; enabled:!root.busy;
+                            clicked=>{root.section=10;root.warning="";} }
+                    }
+                    if root.modal==3 && root.section==10: Rectangle {
+                        Preference { x:0; y:70px; width:332px; label:"限制全局 BT 最大连接数"; checked <=> root.bt-global-limit-on; enabled:!root.busy; }
+                        Field { x:348px; y:70px; width:116px; value <=> root.bt-global-limit; enabled:root.bt-global-limit-on && !root.busy; hint:"10–1000"; }
+                        Preference { x:0; y:116px; width:332px; label:"限制单个 BT 最大连接数"; checked <=> root.bt-peer-limit-on; enabled:!root.busy; }
+                        Field { x:348px; y:116px; width:116px; value <=> root.bt-peer-limit; enabled:root.bt-peer-limit-on && !root.busy; hint:"4–200"; }
+                        Rule { y:164px; }
+                        Preference { x:0; y:170px; width:222px; label:"启用 IP 过滤"; checked <=> root.ip-filter-on; enabled:!root.busy; }
+                        Preference { x:242px; y:170px; width:222px; label:"同时匹配 Tracker"; checked <=> root.ip-filter-trackers; enabled:root.ip-filter-on && !root.busy; }
+                        Hint { x:0; y:214px; width:256px; height:21px; text:"IP 过滤文件（P2P/CIDR/IP 文本）"; }
+                        Hint { x:256px; y:214px; width:parent.width - 256px; height:21px; horizontal-alignment:right; text:root.ip-filter-info; }
+                        Field { x:0; y:237px; width:parent.width - 166px; value <=> root.ip-filter-path; enabled:root.ip-filter-on && !root.busy; hint:"可选，留空只使用下方手动屏蔽规则"; }
+                        Btn { x:parent.width - 158px; y:237px; width:68px; label:"浏览"; outline:true; enabled:root.ip-filter-on && !root.busy;
+                            clicked=>{root.execute("browse-ip-filter","");} }
+                        Btn { x:parent.width - 82px; y:237px; width:82px; label:"重载"; outline:true; enabled:root.ip-filter-on && !root.busy;
+                            clicked=>{root.execute("reload-ip-filter","");} }
+                        Hint { y:282px; height:20px; text:"手动屏蔽 IP / CIDR / 区间（每行一条）"; }
+                        TrackerList { y:304px; height:68px; value <=> root.blocked-ips; enabled:root.ip-filter-on && !root.busy;
+                            hint:"例如 198.51.100.1、10.0.0.0/8 或 192.0.2.1-192.0.2.9"; }
+                        Hint { y:376px; height:42px; wrap:word-wrap; text:root.warning!=""?root.warning:"保存或重载后验证生效，对新启动的 BT 任务生效。"; }
+                    }
+                    if root.modal==3 && root.section==11: Rectangle {
+                        Preference { y:70px; label:"启用本地诊断日志（默认关闭，严格脱敏）"; checked <=> root.log-enabled; enabled:!root.busy; }
+                        Hint { y:118px; height:22px; text:"日志保存路径 · 留空使用数据目录 logs 文件夹"; }
+                        Field { x:0; y:142px; width:parent.width - 82px; value <=> root.log-folder; enabled:root.log-enabled && !root.busy; hint:"留空使用默认路径"; }
+                        Btn { x:parent.width - 74px; y:142px; width:74px; label:"浏览"; outline:true; enabled:root.log-enabled && !root.busy;
+                            clicked=>{root.execute("browse-log","");} }
+                        Preference { y:190px; label:"大于指定大小时轮转备份日志文件"; checked <=> root.log-rotate-size; enabled:root.log-enabled && !root.busy; }
+                        Hint { x:0; y:235px; width:240px; height:22px; text:"单文件大小阈值（KiB · 16–65536）"; }
+                        Field { x:252px; y:230px; width:212px; value <=> root.log-max-kib; enabled:root.log-enabled && root.log-rotate-size && !root.busy; hint:"1024"; }
+                        Preference { y:278px; label:"删除早于指定时间的备份日志文件"; checked <=> root.log-prune-old; enabled:root.log-enabled && !root.busy; }
+                        Hint { x:0; y:325px; width:146px; height:22px; text:"保留时长（1–365）"; }
+                        Field { x:154px; y:320px; width:114px; value <=> root.log-retain-value; enabled:root.log-enabled && root.log-prune-old && !root.busy; hint:"30"; }
+                        for unit[i] in ["天","月"]: Btn {
+                            x:280px + i*94px; y:320px; width:88px; height:38px; outline:true; label:unit;
+                            primary:root.log-retain-unit==i; enabled:root.log-enabled && root.log-prune-old && !root.busy;
+                            clicked=>{root.log-retain-unit=i;}
+                        }
+                        Hint { y:376px; height:42px; wrap:word-wrap; text:root.warning!=""?root.warning:"自动剥离链接令牌、查询参数、账号密码、节点地址与私密路径。"; }
                     }
                     if root.modal==3 && root.section==3: Rectangle {
                         Preference { y:66px; label:"为公开任务自动添加在线 Tracker"; checked <=> root.subscribe; enabled:!root.busy; }
@@ -941,8 +1045,10 @@ export component App inherits Window {
                     if root.modal == 2: Label { y: 61px; height: 90px; wrap: word-wrap; text: root.confirm-body; }
                     if root.modal!=9 && root.modal!=10 && root.modal!=11 && root.modal!=12: Btn { x: parent.width - 235px; y: parent.height - 62px; width: 89px; label: "返回"; enabled: !root.free && !root.busy;
                         clicked => {
-                            if root.modal==3 && root.section>=4 { root.section=0;root.warning=""; }
-                            else { root.modal=0; }
+                            if root.modal==3 && root.section>=4 {
+                                root.section = root.section==9 ? 1 : root.section==10 ? 2 : root.section==11 ? 7 : 0;
+                                root.warning="";
+                            } else { root.modal=0; }
                         } }
                     if root.modal!=11 && root.modal!=12: Btn { x: parent.width - 135px; y: parent.height - 62px; width: 135px; primary: true; enabled: !root.free && !root.busy && !(root.modal==3 && root.refreshing);
                         label:root.busy?"处理中":(root.modal==9 || root.modal==10)?"关闭":root.modal==1 && (root.magnet-form || root.protocol=="BT 种子")?"查看文件":root.edit-links?(root.scheduled?"加入计划":"开始下载"):root.modal==2?root.confirm-label:"保存设置";

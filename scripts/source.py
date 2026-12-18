@@ -26,6 +26,7 @@ FILES = [
     "scripts/roadmap-template.html", "doc/roadmap/index.html",
     "doc/roadmap/README.md", "doc/roadmap/phase-1.md", "doc/roadmap/phase-2.md",
     "doc/roadmap/phase-3.md", "doc/roadmap/phase-4.md", "doc/roadmap/phase-5.md",
+    "doc/roadmap/phase-6.md",
     "doc/roadmap/backlog.csv",
     "doc/roadmap/transfer.csv", "doc/research/xdown-settings.md",
     "doc/research/xdown-settings.csv", "doc/research/xdown-settings.html",

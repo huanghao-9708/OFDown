@@ -8,14 +8,13 @@ use librqbit::{
 };
 use std::{
     fs::File,
-    io::{Read, Seek, SeekFrom, Write},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, RwLock},
 };
 
 #[derive(Clone)]
 pub(super) struct Factory {
-    pub file: Arc<Mutex<Option<File>>>,
+    pub file: Arc<RwLock<Option<File>>>,
     pub info_hash: String,
     pub selection: PieceMap,
 }
@@ -37,7 +36,7 @@ impl StorageFactory for Factory {
             .map(|f| (f.offset_in_torrent, f.len))
             .collect();
         Ok(Pieces {
-            file: Mutex::new(Some(self.file.clone())),
+            file: RwLock::new(Some(self.file.clone())),
             ranges,
             selection: self.selection.clone(),
         })
@@ -47,11 +46,55 @@ impl StorageFactory for Factory {
     }
 }
 
-type Shared = Arc<Mutex<Option<File>>>;
+type Shared = Arc<RwLock<Option<File>>>;
 pub(super) struct Pieces {
-    file: Mutex<Option<Shared>>,
+    file: RwLock<Option<Shared>>,
     ranges: Vec<(u64, u64)>,
     selection: PieceMap,
+}
+
+fn read_at_exact(file: &File, mut pos: u64, mut buf: &mut [u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        #[cfg(windows)]
+        let n = file.seek_read(buf, pos)?;
+        #[cfg(unix)]
+        let n = file.read_at(buf, pos)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected eof",
+            ));
+        }
+        pos += n as u64;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+fn write_at_all(file: &File, mut pos: u64, mut buf: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        #[cfg(windows)]
+        let n = file.seek_write(buf, pos)?;
+        #[cfg(unix)]
+        let n = file.write_at(buf, pos)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "write zero",
+            ));
+        }
+        pos += n as u64;
+        buf = &buf[n..];
+    }
+    Ok(())
 }
 
 impl Pieces {
@@ -64,18 +107,17 @@ impl Pieces {
         let abs = start.checked_add(offset).context("invalid offset")?;
         Ok(self.selection.position(abs, size as u64))
     }
-    fn access(&self, abs: u64, op: impl FnOnce(&mut File) -> std::io::Result<()>) -> Result<()> {
+    fn access(&self, op: impl FnOnce(&File) -> std::io::Result<()>) -> Result<()> {
         let owner = self
             .file
-            .lock()
+            .read()
             .map_err(|_| anyhow::anyhow!("buffer unavailable"))?;
-        let mut inner = owner
+        let inner = owner
             .as_ref()
             .context("storage closed")?
-            .lock()
+            .read()
             .map_err(|_| anyhow::anyhow!("storage unavailable"))?;
-        let file = inner.as_mut().context("storage closed")?;
-        file.seek(SeekFrom::Start(abs))?;
+        let file = inner.as_ref().context("storage closed")?;
         op(file)?;
         Ok(())
     }
@@ -86,7 +128,7 @@ impl TorrentStorage for Pieces {
     }
     fn pread_exact(&self, id: usize, offset: u64, buf: &mut [u8]) -> Result<()> {
         if let Some(abs) = self.position(id, offset, buf.len())? {
-            self.access(abs, |f| f.read_exact(buf))
+            self.access(|f| read_at_exact(f, abs, buf))
         } else {
             // Initial checking walks the entire torrent. Returning an error for
             // a skipped piece would cause it to skip the rest of that file too.
@@ -101,7 +143,7 @@ impl TorrentStorage for Pieces {
             return Ok(());
         }
         let abs = position.context("unselected piece")?;
-        self.access(abs, |f| f.write_all(buf))
+        self.access(|f| write_at_all(f, abs, buf))
     }
     fn remove_file(&self, _: usize, _: &Path) -> Result<()> {
         Ok(())
@@ -119,12 +161,12 @@ impl TorrentStorage for Pieces {
     fn take(&self) -> Result<Box<dyn TorrentStorage>> {
         let shared = self
             .file
-            .lock()
+            .write()
             .map_err(|_| anyhow::anyhow!("storage unavailable"))?
             .take()
             .context("storage closed")?;
         Ok(Box::new(Self {
-            file: Mutex::new(Some(shared)),
+            file: RwLock::new(Some(shared)),
             ranges: self.ranges.clone(),
             selection: self.selection.clone(),
         }))

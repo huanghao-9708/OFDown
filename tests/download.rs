@@ -486,7 +486,7 @@ fn category_uses_final_name_and_restart_does_not_replay_completion() {
         notify: false,
         ..Default::default()
     };
-    s.send(Command::Configure(cfg));
+    s.send(Command::Configure(cfg.clone()));
     wait(&rx, |snap| snap.saved);
     let root = d.path().join("说明.PDF");
     fs::write(&root, b"original").unwrap();
@@ -566,7 +566,7 @@ fn settings_and_shared_bucket() {
         ..Default::default()
     };
     let (s, rx) = start(&d);
-    s.send(Command::Configure(cfg));
+    s.send(Command::Configure(cfg.clone()));
     wait(&rx, |s| s.saved && s.settings == cfg);
     drop(s);
     let (s, rx) = start(&d);

@@ -16,8 +16,22 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
+#[cfg(test)]
 pub fn client(proxy: &str) -> Result<Client> {
+    client_with(proxy, None, None)
+}
+
+pub fn client_with(
+    proxy: &str,
+    auth: Option<(&str, &str)>,
+    bind_ip: Option<std::net::IpAddr>,
+) -> Result<Client> {
     let builder = Client::builder();
+    let builder = if let Some(ip) = bind_ip {
+        builder.local_address(Some(ip))
+    } else {
+        builder
+    };
     let builder = match proxy {
         "" => builder,
         "direct" => builder.no_proxy(),
@@ -28,7 +42,11 @@ pub fn client(proxy: &str) -> Result<Client> {
             {
                 return Err(invalid.into());
             }
-            builder.proxy(reqwest::Proxy::all(url).map_err(|_| invalid)?)
+            let mut p = reqwest::Proxy::all(url).map_err(|_| invalid)?;
+            if let Some((user, pass)) = auth {
+                p = p.basic_auth(user, pass);
+            }
+            builder.proxy(p)
         }
     };
     builder
@@ -85,12 +103,62 @@ fn checkpoint(db: &Db, j: &mut Job, f: &fs::File, h: &Sha256) -> Result<()> {
     j.digest = hex(h.clone());
     db.save(j)
 }
+const WRITE_BUF_CAP: usize = 256 * 1024;
+
+/// 合并小块写入的系统调用，在显式检查点、暂停或校验前统一刷入内核句柄。
+pub(super) struct BufferedWriter<'a> {
+    file: &'a mut fs::File,
+    buf: Vec<u8>,
+}
+
+impl<'a> BufferedWriter<'a> {
+    pub(super) fn new(file: &'a mut fs::File) -> Self {
+        Self {
+            file,
+            buf: Vec::with_capacity(WRITE_BUF_CAP),
+        }
+    }
+
+    pub(super) fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
+        if self.buf.is_empty() && data.len() >= WRITE_BUF_CAP {
+            return self.file.write_all(data);
+        }
+        if self.buf.len() + data.len() > WRITE_BUF_CAP {
+            self.flush()?;
+        }
+        if data.len() >= WRITE_BUF_CAP {
+            self.file.write_all(data)
+        } else {
+            self.buf.extend_from_slice(data);
+            Ok(())
+        }
+    }
+
+    pub(super) fn flush(&mut self) -> std::io::Result<()> {
+        if !self.buf.is_empty() {
+            self.file.write_all(&self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+
+    pub(super) fn discard(&mut self) {
+        self.buf.clear();
+    }
+
+    pub(super) fn file(&mut self) -> &mut fs::File {
+        self.file
+    }
+}
+
 fn prepare(db: &Db, j: &mut Job, stop: &watch::Receiver<bool>) -> Result<(fs::File, Sha256)> {
     let mut h = Sha256::new();
     if j.file_id.is_none() {
         let f = open_part(j, true)?;
         j.file_id = Some(file_id(&f)?);
-        checkpoint(db, j, &f, &h)?;
+        // 新建零字节暂存文件尚未写入载荷，仅落库 file_id 即可识别归属，避免冗余空文件 sync_all。
+        j.digest = hex(h.clone());
+        db.save(j)?;
         return Ok((f, h));
     }
     let mut f = existing(j)?;
@@ -410,8 +478,12 @@ pub async fn run(
         }
         let mut body = segments::Reader::new(j, response, extra, limits);
         j.phase = Phase::Running;
-        db.save(j)?;
+        // 已知不超过 512 KiB 且首次下载的小文件，省去写入前的中间状态刷盘以降低小文件写放大。
+        if j.bytes > 0 || j.total.is_none_or(|t| t > 512 * 1024) {
+            db.save(j)?;
+        }
         notify(j);
+        let mut writer = BufferedWriter::new(&mut f);
         let mut last = Instant::now();
         let mut saved = last;
         let mut saved_bytes = j.bytes;
@@ -419,24 +491,31 @@ pub async fn run(
         loop {
             let chunk = tokio::select! {
                 biased;
-                _=stop.changed()=>{checkpoint(db,j,&f,&h)?;return Ok(())},
+                _=stop.changed()=>{
+                    writer.flush().map_err(io)?;
+                    checkpoint(db,j,writer.file(),&h)?;
+                    return Ok(())
+                },
                 res=body.next(j,client,&notify)=>res
             };
             let chunk = match chunk {
                 Ok(Some(c)) => c,
                 Ok(None) => break,
                 Err(e) => {
-                    checkpoint(db, j, &f, &h)?;
+                    writer.flush().map_err(io)?;
+                    checkpoint(db, j, writer.file(), &h)?;
                     return Err(e);
                 }
             };
             let next = j.bytes.checked_add(chunk.len() as u64).ok_or("文件过大")?;
             if j.total.is_some_and(|t| next > t) {
-                checkpoint(db, j, &f, &h)?;
+                writer.flush().map_err(io)?;
+                checkpoint(db, j, writer.file(), &h)?;
                 return Err("响应超过声明长度".into());
             }
-            if let Err(e) = f.write_all(&chunk) {
-                checkpoint(db, j, &f, &h)?;
+            if let Err(e) = writer.write(&chunk) {
+                let _ = writer.flush();
+                checkpoint(db, j, writer.file(), &h)?;
                 return Err(io(e));
             }
             h.update(&chunk);
@@ -444,11 +523,14 @@ pub async fn run(
             if saved.elapsed() >= Duration::from_secs(2)
                 || j.bytes - saved_bytes >= 16 * 1024 * 1024
             {
-                checkpoint(db, j, &f, &h)?;
+                writer.flush().map_err(io)?;
+                checkpoint(db, j, writer.file(), &h)?;
                 saved = Instant::now();
                 saved_bytes = j.bytes;
             }
             if last.elapsed() >= Duration::from_millis(250) {
+                // 上报实时进度前将数据写入内核句柄，避免用户态滞留超出界面所见进度的未落盘字节。
+                writer.flush().map_err(io)?;
                 let instant = (j.bytes - prev) as f64 / last.elapsed().as_secs_f64();
                 j.rate = if j.rate > 0. {
                     0.35 * j.rate + 0.65 * instant
@@ -460,6 +542,7 @@ pub async fn run(
                 notify(j)
             }
         }
+        writer.flush().map_err(io)?;
         if j.total.is_some_and(|n| j.bytes != n) {
             checkpoint(db, j, &f, &h)?;
             j.retry_after = Some(0);

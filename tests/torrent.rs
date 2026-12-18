@@ -691,6 +691,7 @@ fn stalled_bt_yields_one_slot_after_caps_end_and_automatically_resumes() {
         },
         ..Default::default()
     };
+    let settings_next = settings.clone();
     app.send(Command::Configure(settings));
     add(
         &app,
@@ -717,7 +718,7 @@ fn stalled_bt_yields_one_slot_after_caps_end_and_automatically_resumes() {
     app.send(Command::Limit(id.clone(), 128));
     app.send(Command::Configure(Settings {
         rate_plan: ofdown::RateOptions::default(),
-        ..settings
+        ..settings_next
     }));
     let local_cap = queue_snapshot(&rx, |jobs| {
         jobs.get(1)
@@ -1227,4 +1228,289 @@ fn four_mib_piece_reports_traffic_before_verification() {
         assert_eq!(done.bytes, data.len() as u64);
         assert_eq!(fs::read(done.target()).unwrap(), data);
     }
+}
+
+fn socks5_auth_proxy(
+    expected_user: &'static str,
+    expected_pass: &'static str,
+) -> (u16, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let forwarded = Arc::new(AtomicUsize::new(0));
+    let count = forwarded.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut client) = stream else { break };
+            let count = count.clone();
+            thread::spawn(move || {
+                let mut hdr = [0u8; 2];
+                if client.read_exact(&mut hdr).is_err() || hdr[0] != 5 {
+                    return;
+                }
+                let mut methods = vec![0u8; hdr[1] as usize];
+                if client.read_exact(&mut methods).is_err() {
+                    return;
+                }
+                if !methods.contains(&2) {
+                    let _ = client.write_all(&[5, 0xff]);
+                    return;
+                }
+                if client.write_all(&[5, 2]).is_err() {
+                    return;
+                }
+                let mut ver_ulen = [0u8; 2];
+                if client.read_exact(&mut ver_ulen).is_err() || ver_ulen[0] != 1 {
+                    return;
+                }
+                let mut user = vec![0u8; ver_ulen[1] as usize];
+                if client.read_exact(&mut user).is_err() {
+                    return;
+                }
+                let mut plen = [0u8; 1];
+                if client.read_exact(&mut plen).is_err() {
+                    return;
+                }
+                let mut pass = vec![0u8; plen[0] as usize];
+                if client.read_exact(&mut pass).is_err() {
+                    return;
+                }
+                if user != expected_user.as_bytes() || pass != expected_pass.as_bytes() {
+                    let _ = client.write_all(&[1, 1]);
+                    return;
+                }
+                if client.write_all(&[1, 0]).is_err() {
+                    return;
+                }
+                let mut req = [0u8; 4];
+                if client.read_exact(&mut req).is_err() || req[0] != 5 || req[1] != 1 {
+                    return;
+                }
+                let dest = match req[3] {
+                    1 => {
+                        let mut ip = [0u8; 4];
+                        let mut p = [0u8; 2];
+                        if client.read_exact(&mut ip).is_err() || client.read_exact(&mut p).is_err()
+                        {
+                            return;
+                        }
+                        std::net::SocketAddr::from((ip, u16::from_be_bytes(p)))
+                    }
+                    4 => {
+                        let mut ip = [0u8; 16];
+                        let mut p = [0u8; 2];
+                        if client.read_exact(&mut ip).is_err() || client.read_exact(&mut p).is_err()
+                        {
+                            return;
+                        }
+                        std::net::SocketAddr::from((ip, u16::from_be_bytes(p)))
+                    }
+                    _ => return,
+                };
+                let Ok(mut remote) = std::net::TcpStream::connect(dest) else {
+                    let _ = client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]);
+                    return;
+                };
+                if client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).is_err() {
+                    return;
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut c_r = client.try_clone().unwrap();
+                let mut r_w = remote.try_clone().unwrap();
+                let t = thread::spawn(move || {
+                    let _ = std::io::copy(&mut c_r, &mut r_w);
+                    let _ = r_w.shutdown(std::net::Shutdown::Write);
+                });
+                let _ = std::io::copy(&mut remote, &mut client);
+                let _ = client.shutdown(std::net::Shutdown::Write);
+                let _ = t.join();
+            });
+        }
+    });
+    (port, forwarded)
+}
+
+#[test]
+fn bt_socks5_proxy_enforces_no_udp_dht_or_lsd_leak_and_finishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path();
+    let seed = folder.join("seed");
+    fs::create_dir(&seed).unwrap();
+    let file = seed.join("Proxied.bin");
+    let data = vec![77u8; 320 * 1024 + 17];
+    let digest = format!("{:x}", Sha256::digest(&data));
+    fs::write(&file, &data).unwrap();
+
+    // 诱饵 UDP Tracker，如果在代理模式下发送了 UDP 报文则会立即记录
+    let udp_trap = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp_trap.set_nonblocking(true).unwrap();
+    let udp_url = format!("udp://{}/announce", udp_trap.local_addr().unwrap());
+
+    let swarm = Swarm::new(&seed);
+    let torrent = folder.join("proxied.torrent");
+    swarm.seeder.share(
+        &file,
+        &torrent,
+        64 * 1024,
+        vec![udp_url, swarm.tracker.clone()],
+    );
+
+    let (socks_port, forwarded) = socks5_auth_proxy("btuser", "btpass");
+    let (app, rx) = start(folder);
+    let mut settings = Settings {
+        notify: false,
+        global_kib: 192,
+        ..Settings::default()
+    };
+    settings.network.bt_proxy = ofdown::BtProxyMode::Socks5;
+    settings.network.bt_proxy_host = "127.0.0.1".into();
+    settings.network.bt_proxy_port = socks_port;
+    settings.network.bt_proxy_auth = true;
+    settings.network.bt_global_limit_enabled = true;
+    settings.network.bt_global_limit = 60;
+    settings.network.bt_peer_limit = 16;
+
+    // 刻意同时打开 DHT=Public 与局域网发现，验证启用代理时会被强制禁用以防止真实 IP 泄漏
+    let mut discovery = Discovery::default();
+    discovery.dht = Dht::Public;
+    discovery.local = true;
+    discovery.manual = vec!["udp://127.0.0.1:65432/announce".into()];
+    app.send(Command::SaveProfile {
+        settings,
+        proxy: "direct".into(),
+        discovery: Some(Box::new(discovery)),
+        destinations: Box::default(),
+        credentials: Box::new(ofdown::ProxyCredentials {
+            bt_username: "btuser".into(),
+            bt_password: "btpass".into(),
+            ..Default::default()
+        }),
+        keep_http_password: false,
+        keep_bt_password: false,
+    });
+    loop {
+        let s = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(s.error.is_empty(), "{}", s.error);
+        if s.saved {
+            break;
+        }
+    }
+
+    add(
+        &app,
+        folder,
+        torrent.to_string_lossy().into(),
+        digest.clone(),
+    );
+    let mut saw_proxied_stats = false;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let done = loop {
+        let snap = rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        assert!(snap.error.is_empty(), "{}", snap.error);
+        if let Some(j) = snap.jobs.first() {
+            assert_ne!(j.phase, Phase::Problem, "{}", j.message);
+            if let Some(bt) = j.bt {
+                assert_eq!(j.name, "Proxied.bin");
+                assert!(!bt.dht && !bt.local_discovery);
+                assert!(bt.proxied);
+                assert_eq!(bt.original_trackers, 1);
+                assert_eq!(bt.extra_trackers, 0);
+                saw_proxied_stats = true;
+            }
+            if j.phase == Phase::Done {
+                assert_eq!(j.name, "Proxied.bin");
+                break j.clone();
+            }
+        }
+    };
+    assert_eq!(done.digest, digest);
+    assert_eq!(fs::read(done.target()).unwrap(), data);
+    assert!(saw_proxied_stats);
+    assert!(forwarded.load(Ordering::SeqCst) >= 2);
+    let mut trap_buf = [0u8; 64];
+    assert!(udp_trap.recv(&mut trap_buf).is_err());
+}
+
+#[test]
+fn ip_filter_blocks_matching_peer_until_reloaded_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path();
+    let seed = folder.join("seed");
+    fs::create_dir(&seed).unwrap();
+    let file = seed.join("Filtered.bin");
+    let data = vec![55u8; 192 * 1024 + 17];
+    let digest = format!("{:x}", Sha256::digest(&data));
+    fs::write(&file, &data).unwrap();
+
+    let swarm = Swarm::new(&seed);
+    let torrent = folder.join("filtered.torrent");
+    swarm
+        .seeder
+        .share(&file, &torrent, 64 * 1024, vec![swarm.tracker.clone()]);
+
+    let filter_file = folder.join("block.p2p");
+    fs::write(&filter_file, "loopback:127.0.0.1-127.0.0.1\n").unwrap();
+
+    let (app, rx) = start(folder);
+    let mut settings = Settings {
+        notify: false,
+        global_kib: 192,
+        ..Settings::default()
+    };
+    settings.network.ip_filter_enabled = true;
+    settings.network.ip_filter_trackers = true;
+    settings.network.ip_filter_path = Some(filter_file);
+    app.send(Command::SaveProfile {
+        settings: settings.clone(),
+        proxy: "direct".into(),
+        discovery: None,
+        destinations: Box::default(),
+        credentials: Box::default(),
+        keep_http_password: false,
+        keep_bt_password: false,
+    });
+    let saved = loop {
+        let s = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        if s.saved {
+            break s;
+        }
+    };
+    assert_eq!(saved.ip_filter_count, 1);
+
+    // 屏蔽 127.0.0.1 时应无法连接到本机 Tracker/Peer，处于寻找/等待状态
+    add(
+        &app,
+        folder,
+        torrent.to_string_lossy().into(),
+        digest.clone(),
+    );
+    let blocked = receive(&rx, |j| j.bt.is_some());
+    assert_eq!(blocked.bt.unwrap().connected_peers, 0);
+    assert_eq!(swarm.requests.original.load(Ordering::SeqCst), 0);
+
+    // 暂停后关闭 IP 过滤并重载生效，重新继续即顺利完成
+    app.send(Command::Toggle(blocked.id.clone()));
+    receive(&rx, |j| j.phase == Phase::Paused);
+    settings.network.ip_filter_enabled = false;
+    app.send(Command::SaveProfile {
+        settings,
+        proxy: "direct".into(),
+        discovery: None,
+        destinations: Box::default(),
+        credentials: Box::default(),
+        keep_http_password: false,
+        keep_bt_password: false,
+    });
+    loop {
+        let s = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        if s.saved {
+            assert_eq!(s.ip_filter_count, 0);
+            break;
+        }
+    }
+    app.send(Command::Toggle(blocked.id));
+    let done = receive(&rx, |j| j.phase == Phase::Done);
+    assert_eq!(done.digest, digest);
+    assert_eq!(fs::read(done.target()).unwrap(), data);
 }
