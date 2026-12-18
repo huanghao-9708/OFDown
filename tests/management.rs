@@ -1,0 +1,308 @@
+use ofdown::{Bulk, Command, HistoryFilter, Phase, Service, Settings, Snapshot, control::Control};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::TcpListener,
+    path::Path,
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::{Duration, Instant},
+};
+
+fn open(root: &Path) -> (Service, Receiver<Snapshot>) {
+    let (tx, rx) = mpsc::channel();
+    let app = Service::start(root.join("db"), move |snap| {
+        let _ = tx.send(snap);
+    })
+    .unwrap();
+    (app, rx)
+}
+fn until(rx: &Receiver<Snapshot>, ok: impl Fn(&Snapshot) -> bool) -> Snapshot {
+    let start = Instant::now();
+    loop {
+        let snap = rx
+            .recv_timeout(Duration::from_secs(12).saturating_sub(start.elapsed()))
+            .unwrap();
+        assert!(snap.error.is_empty(), "{}", snap.error);
+        if ok(&snap) {
+            return snap;
+        }
+    }
+}
+fn add(input: &str, dir: &Path, name: &str) -> Command {
+    Command::Add {
+        single: true,
+        url: input.into(),
+        folder: dir.into(),
+        name: name.into(),
+        expected: String::new(),
+    }
+}
+
+#[test]
+fn changing_archive_preferences_only_routes_new_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let first = base.join("old");
+    let second = base.join("new");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    let (app, rx) = open(base);
+    let settings = Settings {
+        categorize: true,
+        ..Settings::default()
+    };
+    let at = chrono::Utc::now().timestamp() + 3600;
+    let url = "https://example.org/show.mkv";
+    let policy = |dir: &Path, category: &str| {
+        Box::new(ofdown::SaveOptions {
+            default_folder: Some(dir.into()),
+            category_group: category.into(),
+            ..Default::default()
+        })
+    };
+    app.send(Command::Profile(
+        settings,
+        "direct".into(),
+        None,
+        policy(&first, "媒体"),
+    ));
+    until(&rx, |s| s.saved);
+    app.send(add(url, &first, "show.mkv").at(Some(at)));
+    let old = until(&rx, |s| s.created.is_some()).jobs.remove(0);
+    assert_eq!(
+        old.target(),
+        first.join("媒体").join("视频").join("show.mkv")
+    );
+    assert_eq!(old.restart_folder(true), first);
+    app.send(Command::Profile(
+        settings,
+        "direct".into(),
+        None,
+        policy(&second, "娱乐"),
+    ));
+    until(&rx, |s| s.saved);
+    app.send(add(url, &second, "show.mkv").at(Some(at)));
+    let new = until(&rx, |s| s.created.is_some()).jobs.remove(0);
+    assert_eq!(
+        new.target(),
+        second.join("娱乐").join("视频").join("show.mkv")
+    );
+    drop(app);
+    let (_app, rx) = open(base);
+    let state = until(&rx, |s| s.jobs.len() == 2);
+    assert_eq!(state.jobs[1].target(), old.target());
+    assert_eq!(state.jobs[0].target(), new.target());
+    assert_eq!(
+        state.destinations.default_folder.as_deref(),
+        Some(second.as_path())
+    );
+}
+fn server(n: usize) -> (String, Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for socket in listener.incoming().take(n) {
+            let mut socket = socket.unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            let mut request = vec![];
+            while !request.ends_with(b"\r\n\r\n") && request.len() < 16384 {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            tx.send(String::from_utf8(request).unwrap()).unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc")
+                .unwrap();
+        }
+    });
+    (format!("http://{addr}"), rx)
+}
+#[test]
+fn future_jobs_wait_survive_reopen_and_can_be_paused() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let (url, requests) = server(1);
+    let (mut app, rx) = open(root);
+    let at = chrono::Utc::now().timestamp() + 3;
+    app.send(add(&url, root, "first.bin").at(Some(at)));
+    let first = until(&rx, |s| s.created.is_some()).jobs.remove(0);
+    assert_eq!((first.phase, first.start_at), (Phase::Scheduled, Some(at)));
+    app.send(add(&url, root, "second.bin").at(Some(at)));
+    let second = until(&rx, |s| s.created.is_some()).jobs.remove(0);
+    app.send(Command::Bulk(Bulk::Pause, vec![second.id.clone()]));
+    let paused = until(&rx, |s| s.jobs[0].phase == Phase::Paused);
+    assert!(paused.jobs[0].start_at.is_none());
+    assert_eq!(paused.jobs[1].phase, Phase::Scheduled);
+    app.shutdown();
+    assert!(requests.try_recv().is_err());
+    let (_app, rx) = open(root);
+    let reopened = until(&rx, |s| s.jobs.len() == 2);
+    assert_eq!(reopened.jobs[1].phase, Phase::Scheduled);
+    assert!(requests.recv_timeout(Duration::from_millis(150)).is_err());
+    requests.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(chrono::Utc::now().timestamp() >= at);
+    let page = until(&rx, |s| s.finished.is_some());
+    assert_eq!(page.history.total, 1);
+    assert_eq!(page.jobs[0].phase, Phase::Paused);
+    assert!(first.target().is_file() && !second.target().exists());
+}
+#[test]
+fn proxy_persists_and_history_filters_never_swallow_completion() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let (proxy, requests) = server(1);
+    let (mut app, rx) = open(root);
+    app.send(Command::Preferences(Settings::default(), proxy.clone()));
+    until(&rx, |s| s.saved);
+    app.shutdown();
+    let (app, rx) = open(root);
+    let saved = until(&rx, |_| true);
+    assert_eq!(saved.proxy, proxy);
+    app.send(Command::History(HistoryFilter {
+        kind: "视频".into(),
+        ..Default::default()
+    }));
+    until(&rx, |s| s.history.filter.kind == "视频");
+    app.send(add(
+        "http://download.invalid/report.pdf",
+        root,
+        "report.pdf",
+    ));
+    let snap = until(&rx, |s| s.finished.is_some());
+    let report = snap.finished.unwrap();
+    assert_eq!(report.phase, Phase::Done, "{}", report.message);
+    assert_eq!(snap.history.total, 0);
+    assert!(snap.jobs.is_empty());
+    assert!(
+        requests
+            .recv()
+            .unwrap()
+            .starts_with("GET http://download.invalid/report.pdf ")
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let result = rt
+        .block_on(app.control(Control::Status(report.id.clone())))
+        .unwrap();
+    assert_eq!(result[0].phase, Phase::Done);
+    let list = rt
+        .block_on(app.control(Control::List {
+            offset: 0,
+            count: 2,
+        }))
+        .unwrap();
+    assert_eq!(list.len(), 1);
+    app.send(Command::History(HistoryFilter {
+        query: "  RePoRT  ".into(),
+        kind: "文档".into(),
+        ..Default::default()
+    }));
+    let found = until(&rx, |s| s.history.total == 1);
+    assert_eq!(found.jobs[0].id, report.id);
+    app.send(Command::Bulk(Bulk::Clear, vec![report.id.clone()]));
+    until(&rx, |s| s.jobs.is_empty() && s.history.total == 0);
+    assert_eq!(fs::read(report.target()).unwrap(), b"abc");
+}
+#[test]
+fn invalid_proxy_and_past_schedule_leave_preferences_and_queue_untouched() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let (app, rx) = open(root);
+    until(&rx, |_| true);
+    for raw in [
+        "http://user:key@localhost:80",
+        "http://localhost:8080/p",
+        "ftp://example.org/file",
+        "https://example.org/?x",
+    ] {
+        app.send(Command::Preferences(
+            Settings {
+                global_kib: 64,
+                ..Default::default()
+            },
+            raw.into(),
+        ));
+        let s = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!s.error.is_empty() && !s.saved && s.proxy.is_empty());
+        assert_eq!(s.settings, Settings::default());
+        assert!(!s.error.contains("key"));
+    }
+    app.send(add("https://example.org/unused", root, "a").at(Some(1)));
+    let s = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(s.error.contains("时间") && s.jobs.is_empty());
+    assert!(ofdown::parse_schedule("1999-12-31 23:59").is_err());
+    assert!(ofdown::parse_schedule("tomorrow").is_err());
+    let future = chrono::Local::now() + chrono::Duration::minutes(10);
+    assert!(ofdown::parse_schedule(&future.format("%Y-%m-%d %H:%M").to_string()).is_ok());
+}
+#[test]
+fn scheduled_batch_resumes_only_confirmed_items() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let (url, requests) = server(1);
+    let (app, rx) = open(root);
+    app.send(
+        Command::Batch {
+            urls: format!("{url}/a.txt\n{url}/b.txt\n{url}/a.txt"),
+            single: false,
+            folder: root.into(),
+        }
+        .at(Some(chrono::Utc::now().timestamp() + 3600)),
+    );
+    let jobs = until(&rx, |s| s.created.is_some()).jobs;
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs.iter().all(|j| j.phase == Phase::Scheduled));
+    app.send(Command::Bulk(
+        Bulk::Pause,
+        jobs.iter().map(|j| j.id.clone()).collect(),
+    ));
+    until(&rx, |s| s.jobs.iter().all(|j| j.phase == Phase::Paused));
+    app.send(Command::Bulk(
+        Bulk::Resume,
+        vec![jobs[1].id.clone(), jobs[1].id.clone()],
+    ));
+    let state = until(&rx, |s| s.finished.is_some());
+    assert!(requests.recv().unwrap().starts_with("GET /a.txt "));
+    assert_eq!(state.jobs[0].phase, Phase::Paused);
+    assert_eq!(state.jobs[1].phase, Phase::Done);
+}
+
+#[test]
+fn prioritize_reorders_pending_jobs_without_bypassing_the_limit() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let (app, rx) = open(root);
+    app.send(Command::Configure(Settings {
+        concurrent: 1,
+        global_kib: 64,
+        ..Default::default()
+    }));
+    until(&rx, |s| s.saved);
+    app.send(add(ofdown::sample::URL, root, "primary.bin"));
+    let active = until(&rx, |s| {
+        s.jobs.first().is_some_and(|j| j.phase == Phase::Running)
+    })
+    .jobs
+    .remove(0);
+    for name in ["second.bin", "priority.bin"] {
+        app.send(add(ofdown::sample::URL, root, name));
+    }
+    let waiting = until(&rx, |s| s.jobs.len() == 3);
+    assert_eq!(waiting.jobs[0].queue_position, 2);
+    app.send(Command::Prioritize(waiting.jobs[0].id.clone()));
+    let sorted = until(&rx, |s| s.jobs[0].queue_position == 1);
+    assert_eq!(sorted.jobs[1].queue_position, 2);
+    assert_eq!(sorted.jobs[2].phase, Phase::Running);
+    app.send(Command::Toggle(active.id));
+    let next = until(&rx, |s| s.jobs[0].phase == Phase::Running);
+    assert_eq!(next.jobs[0].name, "priority.bin");
+    assert_eq!(next.jobs[1].queue_position, 1);
+    assert_eq!(next.jobs[2].phase, Phase::Paused);
+}

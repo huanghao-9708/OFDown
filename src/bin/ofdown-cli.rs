@@ -1,0 +1,582 @@
+//! OFDown CLI. The same commands work directly, against the desktop instance,
+//! or over an existing authenticated SSH session. No network management API.
+use clap::{Parser, Subcommand};
+use ofdown::{
+    BtSelection, Phase, Service, bridge,
+    control::{Answer, Control, Status},
+    data_folder,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{self, BufRead, Read, Write},
+    path::PathBuf,
+    process::{Command as Process, ExitCode, Stdio},
+    time::Duration,
+};
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "OFDown · 原生多协议下载器",
+    arg_required_else_help = true
+)]
+struct Args {
+    /// 输出可供脚本读取的 JSON，隐藏原始链接
+    #[arg(long, global = true)]
+    json: bool,
+    /// 使用已配置且可信的 SSH 主机，例如 user@nas。远端需要安装 ofdown-cli
+    #[arg(long, global = true, value_name = "SSH_HOST")]
+    remote: Option<String>,
+    #[command(subcommand)]
+    action: Action,
+}
+
+#[derive(Subcommand, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+enum Action {
+    /// Internal stdin protocol. Never parse command-line strings or a shell command from stdin.
+    #[command(hide = true)]
+    #[serde(skip)]
+    Rpc,
+    /// 下载 HTTP(S)、匿名 FTP、M3U8、磁力链接或本地 .torrent。使用 - 从标准输入读取
+    #[command(alias = "get")]
+    Download {
+        source: String,
+        /// 已存在的保存目录，默认当前目录
+        #[arg(short = 'd', long, default_value = ".")]
+        dir: PathBuf,
+        /// 自定义文件名，BT 为目标名称
+        #[arg(short = 'o', long, default_value = "")]
+        name: String,
+        /// 来自可信来源的 64 位 SHA-256 校验值
+        #[arg(long, default_value = "")]
+        sha256: String,
+        /// HTTP 只使用一个请求流
+        #[arg(long)]
+        single: bool,
+        /// HTTP 自动分段的单任务并发上限（2–32），同时受全局预算限制
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[arg(long, conflicts_with_all = ["single", "files", "only_add", "public_magnet"], value_parser = clap::value_parser!(u8).range(2..=32))]
+        connections: Option<u8>,
+        /// 按本地时间开始，格式 "YYYY-MM-DD HH:MM"，需保持实例运行
+        #[arg(long)]
+        at: Option<String>,
+        /// 提交给正在运行的实例后立即返回
+        #[arg(long)]
+        detach: bool,
+        /// 种子清单中选定的编号，逗号分隔，从 0 开始
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[arg(long)]
+        files: Option<String>,
+        /// 校验种子清单所示的信息哈希
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[arg(long, requires = "files")]
+        info_hash: Option<String>,
+        /// 仅添加 BT 任务，稍后手动继续
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[arg(long, conflicts_with = "at")]
+        only_add: bool,
+        /// 确认磁链公开，允许提前使用补充来源
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[arg(long)]
+        public_magnet: bool,
+    },
+    /// 读取本地种子或磁力链接的文件清单
+    Inspect {
+        source: String,
+        #[arg(long)]
+        public_magnet: bool,
+    },
+    /// 列出任务，默认最近 25 条
+    List {
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(short,long,default_value_t=25,value_parser=clap::value_parser!(u32).range(1..=100))]
+        count: u32,
+    },
+    /// 查看单个任务
+    Status { id: String },
+    /// 将排队或让位等待的任务移到队首，仍遵守并行上限
+    Prioritize { id: String },
+    /// 安全暂停可续传的任务
+    Pause { id: String },
+    /// 恢复暂停任务或重新尝试出错的任务
+    Resume {
+        id: String,
+        #[arg(long)]
+        detach: bool,
+    },
+    /// 在已启动的桌面窗口中预填一条 HTTP(S) 链接
+    Send { url: String },
+    /// 在前台运行任务管理器以接受本机命令，Ctrl+C 保存进度退出
+    #[serde(skip)]
+    Serve,
+}
+
+const REQUEST_LIMIT: usize = 128 * 1024;
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RemoteRequest {
+    version: u8,
+    json: bool,
+    action: Action,
+}
+fn request() -> Result<Args, String> {
+    let mut raw = String::new();
+    io::stdin()
+        .lock()
+        .take(REQUEST_LIMIT as u64 + 1)
+        .read_line(&mut raw)
+        .map_err(|_| "远程请求读取失败")?;
+    if raw.len() > REQUEST_LIMIT {
+        return Err("远程请求过长".into());
+    }
+    let req: RemoteRequest = serde_json::from_str(&raw).map_err(|_| "远程请求格式有误")?;
+    if req.version != 1 {
+        return Err("远程协议版本不兼容".into());
+    }
+    if matches!(&req.action,Action::Download{source,..}|Action::Inspect{source,..}|Action::Send{url:source} if source=="-")
+    {
+        return Err("缺少远程任务地址".into());
+    }
+    Ok(Args {
+        action: req.action,
+        json: req.json,
+        remote: None,
+    })
+}
+
+fn ssh_target(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 512
+        && !s.starts_with('-')
+        && !s.ends_with('@')
+        && s.matches('@').count() <= 1
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.@:-[]".contains(&b))
+}
+
+fn remote(host: &str, mut action: Action, json: bool) -> Result<(), String> {
+    if !ssh_target(host) {
+        return Err("请指定 SSH 主机别名或 user@host，端口在 SSH 配置中设置".into());
+    }
+    match &mut action {
+        Action::Serve | Action::Rpc => {
+            return Err("请在远端本地运行 serve，远程只支持任务操作".into());
+        }
+        Action::Download { source, .. }
+        | Action::Inspect { source, .. }
+        | Action::Send { url: source }
+            if source == "-" =>
+        {
+            *source = read_input(std::mem::take(source))?
+        }
+        _ => {}
+    }
+    let mut data = serde_json::to_vec(&RemoteRequest {
+        version: 1,
+        action,
+        json,
+    })
+    .map_err(|_| "无法编码远程任务")?;
+    data.push(b'\n');
+    if data.len() > REQUEST_LIMIT {
+        return Err("远程请求过长".into());
+    }
+    // All variable data travels over stdin. The remote command is fixed.
+    let mut child = Process::new("ssh")
+        .args([
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            "ConnectTimeout=15",
+            "--",
+            host,
+            "ofdown-cli",
+            "rpc",
+        ])
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|_| "无法启动 OpenSSH 客户端")?;
+    let write = child
+        .stdin
+        .take()
+        .ok_or("无法写入远程请求")?
+        .write_all(&data);
+    let status = child
+        .wait()
+        .map_err(|_| "无法确定远程请求结果，请查看远端列表")?;
+    if status.code() == Some(255) || write.is_err() {
+        return Err("SSH 连接中断或认证失败，请核对主机配置与远程任务列表".into());
+    }
+    if !status.success() {
+        // The remote CLI already wrote a concrete failure, including JSON when requested.
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
+fn read_input(raw: String) -> Result<String, String> {
+    let mut s = raw;
+    if s == "-" {
+        s = io::stdin()
+            .lock()
+            .take(16386)
+            .lines()
+            .next()
+            .ok_or("标准输入为空")?
+            .map_err(|_| "无法读取输入")?;
+    }
+    if s.len() > 16384 {
+        return Err("地址超过 16 KiB".into());
+    }
+    Ok(s)
+}
+fn source(raw: String) -> Result<String, String> {
+    let mut s = read_input(raw)?;
+    if s.to_ascii_lowercase().ends_with(".torrent") && !s.contains("://") {
+        let path = std::path::absolute(s).map_err(|_| "种子文件路径无效")?;
+        s = path.to_string_lossy().into_owned();
+    }
+    Ok(s)
+}
+
+struct Endpoint<'a> {
+    app: Option<&'a Service>,
+    root: PathBuf,
+}
+impl Endpoint<'_> {
+    async fn call(&self, cmd: Control) -> Answer {
+        match self.app {
+            Some(local) => local.control(cmd).await,
+            None => bridge::control(&self.root, cmd).await,
+        }
+    }
+}
+
+fn print_status(items: &[Status], json: bool, one: bool) -> Result<(), String> {
+    if json {
+        let encoded = if one {
+            serde_json::to_string(items.first().ok_or("未找到该任务")?)
+        } else {
+            serde_json::to_string(items)
+        };
+        println!("{}", encoded.map_err(|_| "无法生成状态 JSON")?);
+    } else {
+        for j in items {
+            let total = j.total.map_or_else(|| "?".into(), |t| t.to_string());
+            println!(
+                "{}  {}  {}  {}/{} B  {}",
+                j.id,
+                j.phase.label(),
+                j.protocol.label(),
+                j.bytes,
+                total,
+                j.name
+            );
+            if let Some(bt) = j.bt {
+                println!(
+                    "  接收 {:.1} KiB/s · 节点 {} 活跃，{} 已连接，{} 连接中",
+                    j.bytes_per_second as f64 / 1024.,
+                    bt.active_peers,
+                    bt.connected_peers,
+                    bt.connecting_peers
+                );
+                println!(
+                    "  {} · {} · {}",
+                    bt.activity.label(),
+                    bt.last_payload(),
+                    bt.sources()
+                );
+            }
+            if j.queue_position > 0 {
+                println!("  队列第 {} 位", j.queue_position);
+            }
+            if let Some(at) = j
+                .start_at
+                .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+            {
+                println!(
+                    "  计划开始  {}",
+                    at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S")
+                );
+            }
+            if !j.message.is_empty() {
+                println!("  {}", j.message);
+            }
+            if let Some(hash) = &j.sha256 {
+                println!("  SHA-256  {hash}");
+            }
+        }
+        if items.is_empty() {
+            println!("暂无任务");
+        }
+    }
+    Ok(())
+}
+
+async fn perform(args: Args) -> Result<(), String> {
+    let root = data_folder();
+    let json = args.json;
+    if let Action::Inspect {
+        source: input,
+        public_magnet,
+    } = args.action
+    {
+        let preview = ofdown::preview_bt(&root, &source(input)?, public_magnet).await?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string(&preview).map_err(|_| "无法生成种子清单")?
+            );
+        } else {
+            println!("{}  {}", preview.info_hash, preview.name);
+            for file in preview.files {
+                println!("{}  {} B  {}", file.index, file.bytes, file.path);
+            }
+        }
+        return Ok(());
+    }
+    if let Action::Send { url } = args.action {
+        let response = bridge::send(&root, &source(url)?).await;
+        if response != "accepted" {
+            return Err(format!("桌面端未接受链接 · {response}"));
+        }
+        println!(
+            "{}",
+            if json {
+                r#"{"status":"accepted"}"#
+            } else {
+                "请在桌面端确认下载"
+            }
+        );
+        return Ok(());
+    }
+    let detached = matches!(
+        args.action,
+        Action::Download { detach: true, .. } | Action::Resume { detach: true, .. }
+    );
+    let mut app = if detached {
+        None
+    } else {
+        match Service::headless(root.clone()) {
+            Ok(s) => Some(s),
+            Err(e) if e.contains("已经在运行") => None,
+            Err(e) => return Err(e),
+        }
+    };
+    if let Some(s) = &app {
+        s.listen(|_, reply| {
+            let _ = reply.send(false);
+        })?;
+    }
+    if matches!(args.action, Action::Serve) {
+        let service = app.as_mut().ok_or("OFDown 已经在运行")?;
+        if json {
+            println!(r#"{{"status":"ready"}}"#);
+        } else {
+            println!("OFDown 已就绪 · Ctrl+C 保存进度并退出");
+        }
+        tokio::signal::ctrl_c()
+            .await
+            .map_err(|_| "无法等待退出信号")?;
+        service.shutdown();
+        return Ok(());
+    }
+    let endpoint = Endpoint {
+        app: app.as_ref(),
+        root,
+    };
+    let (cmd, wait, one) = match args.action {
+        Action::Download {
+            source: input,
+            dir,
+            name,
+            sha256,
+            single,
+            connections,
+            at,
+            files,
+            info_hash,
+            only_add,
+            public_magnet,
+            ..
+        } => {
+            let folder = std::path::absolute(dir).map_err(|_| "保存目录无效")?;
+            let input = source(input)?;
+            let at = at.as_deref().map(ofdown::parse_schedule).transpose()?;
+            if let Some(range_limit) = connections {
+                if !(2..=32).contains(&range_limit)
+                    || single
+                    || files.is_some()
+                    || only_add
+                    || public_magnet
+                {
+                    return Err("分段上限为 2–32，仅适用于 HTTP 自动分段".into());
+                }
+                (
+                    Control::AddHttp {
+                        input,
+                        name,
+                        folder,
+                        sha256,
+                        range_limit,
+                        at,
+                    },
+                    true,
+                    true,
+                )
+            } else if files.is_some() || only_add || public_magnet {
+                let preview = ofdown::preview_bt(&endpoint.root, &input, public_magnet).await?;
+                if info_hash.is_some_and(|hash| !hash.eq_ignore_ascii_case(&preview.info_hash)) {
+                    return Err("种子信息哈希已变化，请重新读取文件清单".into());
+                }
+                let files =
+                    match files {
+                        None => preview.files.iter().map(|file| file.index).collect(),
+                        Some(raw) => {
+                            let mut ids = raw
+                                .split(',')
+                                .map(|value| value.trim().parse::<usize>())
+                                .collect::<Result<Vec<_>, _>>()
+                                .map_err(|_| "文件编号必须为逗号分隔的整数")?;
+                            ids.sort_unstable();
+                            ids.dedup();
+                            if ids.iter().any(|id| {
+                                preview
+                                    .files
+                                    .binary_search_by_key(id, |file| file.index)
+                                    .is_err()
+                            }) {
+                                return Err("种子清单中没有选定的文件编号".into());
+                            }
+                            if !preview.files.iter().any(|file| {
+                                file.bytes > 0 && ids.binary_search(&file.index).is_ok()
+                            }) {
+                                return Err("请至少选择一个有内容的文件".into());
+                            }
+                            ids
+                        }
+                    };
+                (
+                    Control::AddBt {
+                        input,
+                        folder,
+                        name,
+                        sha256,
+                        selection: BtSelection {
+                            info_hash: preview.info_hash,
+                            files,
+                        },
+                        public: public_magnet,
+                        paused: only_add,
+                        at,
+                    },
+                    !only_add,
+                    true,
+                )
+            } else {
+                (
+                    Control::Add {
+                        input,
+                        name,
+                        folder,
+                        sha256,
+                        single,
+                        at,
+                    },
+                    true,
+                    true,
+                )
+            }
+        }
+        Action::Resume { id, .. } => (Control::Resume(id), true, true),
+        Action::Prioritize { id } => (Control::Prioritize(id), false, true),
+        Action::Pause { id } => (Control::Pause(id), false, true),
+        Action::Status { id } => (Control::Status(id), false, true),
+        Action::List { offset, count } => (
+            Control::List {
+                offset,
+                count: count as usize,
+            },
+            false,
+            false,
+        ),
+        _ => unreachable!(),
+    };
+    let mut results = endpoint.call(cmd).await?;
+    if wait && !detached {
+        let id = results.first().ok_or("找不到已创建的任务")?.id.clone();
+        if !json {
+            eprintln!("任务 {id} · Ctrl+C 停止等待");
+        }
+        let mut previous = std::time::Instant::now();
+        let interrupt = tokio::signal::ctrl_c();
+        tokio::pin!(interrupt);
+        loop {
+            let state = results.first().ok_or("找不到任务")?;
+            if state.phase.group() != 1 {
+                break;
+            }
+            if !json && previous.elapsed() >= Duration::from_secs(1) {
+                eprintln!(
+                    "{}  {} B  {} KiB/s",
+                    state.phase.label(),
+                    state.bytes,
+                    state.bytes_per_second / 1024
+                );
+                previous = std::time::Instant::now();
+            }
+            tokio::select! {
+                _=&mut interrupt=> {
+                    if endpoint.app.is_some() {
+                        let _=endpoint.call(Control::Pause(id.clone())).await;
+                    }
+                    return Err("已停止等待，独立进程将保存进度并退出，已有桌面任务可在窗口中管理".into());
+                },
+                _=tokio::time::sleep(Duration::from_millis(350))=>()
+            }
+            results = endpoint.call(Control::Status(id.clone())).await?;
+        }
+    }
+    print_status(&results, json, one)?;
+    if wait && !detached && results.first().is_some_and(|s| s.phase != Phase::Done) {
+        return Err("下载尚未完成".into());
+    }
+    Ok(())
+}
+
+fn execute(args: Args) -> Result<(), String> {
+    if let Some(host) = args.remote {
+        return remote(&host, args.action, args.json);
+    }
+    let args = if matches!(args.action, Action::Rpc) {
+        request()?
+    } else {
+        args
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())
+        .and_then(|rt| rt.block_on(perform(args)))
+}
+
+fn main() -> ExitCode {
+    let args = Args::parse();
+    let json = args.json || matches!(args.action, Action::Rpc);
+    match execute(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            if json {
+                eprintln!("{}", serde_json::json!({"error":e}));
+            } else {
+                eprintln!("OFDown · {e}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}

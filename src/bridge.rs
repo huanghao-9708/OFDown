@@ -1,0 +1,224 @@
+//! Single-request, local handoff. Named pipes on Windows, private Unix
+//! sockets on Linux and macOS. Neither API opens a network control port.
+use crate::{
+    address,
+    control::{Answer, Control},
+    store::crypt,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{io, path::Path, time::Duration};
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::oneshot,
+    time::timeout,
+};
+
+pub const ORIGIN: &str = "chrome-extension://macbmhegdelidgfioppnpekccnnhgnih/";
+pub const FIREFOX_ORIGIN: &str = "ofdown@openfastdown.local";
+const MAX_PACKET: usize = 512 * 1024;
+
+#[derive(Serialize, Deserialize)]
+enum Request {
+    Show,
+    Link(String),
+    Command(Control),
+    Ping,
+    OpenBt(String),
+}
+#[derive(Serialize, Deserialize)]
+enum Response {
+    Accepted,
+    Busy,
+    Invalid,
+    Report(Answer),
+}
+
+#[cfg(windows)]
+fn pipe_name(root: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(root.as_os_str().as_encoded_bytes());
+    format!(r"\\.\pipe\ofdown-handoff-{hash:x}")
+}
+
+pub(crate) fn listen(
+    root: &Path,
+    accept: impl Fn(String, oneshot::Sender<bool>) + Send + Sync + 'static,
+    control: impl Fn(Control, oneshot::Sender<Answer>) + Send + Sync + 'static,
+) -> io::Result<()> {
+    let home = root.to_owned();
+    #[cfg(windows)]
+    {
+        let name = pipe_name(root);
+        let mut server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(&name)?;
+        tokio::spawn(async move {
+            while server.connect().await.is_ok() {
+                let Ok(next) = ServerOptions::new()
+                    .reject_remote_clients(true)
+                    .create(&name)
+                else {
+                    break;
+                };
+                let _ = timeout(
+                    Duration::from_secs(5),
+                    receive(&home, &mut server, &accept, &control),
+                )
+                .await;
+                server = next;
+            }
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        let path = root.join("control.sock");
+        if let Ok(m) = path.symlink_metadata() {
+            if !m.file_type().is_socket() || std::os::unix::net::UnixStream::connect(&path).is_ok()
+            {
+                return Err(io::ErrorKind::AddrInUse.into());
+            }
+            std::fs::remove_file(&path)?;
+        }
+        let listener = tokio::net::UnixListener::bind(&path)?;
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = timeout(
+                    Duration::from_secs(5),
+                    receive(&home, &mut stream, &accept, &control),
+                )
+                .await;
+            }
+        });
+    }
+    Ok(())
+}
+
+fn invalid() -> io::Error {
+    io::ErrorKind::InvalidData.into()
+}
+
+async fn read<T: DeserializeOwned>(
+    root: &Path,
+    pipe: &mut (impl AsyncRead + Unpin),
+) -> io::Result<T> {
+    let len = pipe.read_u32_le().await? as usize;
+    if !(1..=MAX_PACKET).contains(&len) {
+        return Err(invalid());
+    }
+    let mut buf = vec![0; len];
+    pipe.read_exact(&mut buf).await?;
+    let plain = crypt(root, &buf, false).map_err(|_| invalid())?;
+    serde_json::from_slice(&plain).map_err(|_| invalid())
+}
+
+async fn write<T: Serialize>(
+    root: &Path,
+    pipe: &mut (impl AsyncWrite + Unpin),
+    item: &T,
+) -> io::Result<()> {
+    let bytes = serde_json::to_vec(item)?;
+    let sealed = crypt(root, &bytes, true).map_err(|_| invalid())?;
+    if sealed.len() > MAX_PACKET {
+        return Err(invalid());
+    }
+    pipe.write_u32_le(sealed.len() as u32).await?;
+    pipe.write_all(&sealed).await
+}
+
+async fn receive(
+    root: &Path,
+    pipe: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    accept: &(impl Fn(String, oneshot::Sender<bool>) + Sync),
+    control: &(impl Fn(Control, oneshot::Sender<Answer>) + Sync),
+) -> io::Result<()> {
+    let response = match read::<Request>(root, pipe).await? {
+        Request::Ping => Response::Accepted,
+        Request::Command(cmd) => {
+            let (tx, rx) = oneshot::channel();
+            control(cmd, tx);
+            Response::Report(rx.await.map_err(|_| invalid())?)
+        }
+        Request::Link(url) if address(&url).is_err() => Response::Invalid,
+        Request::OpenBt(input) if !is_bt(&input) => Response::Invalid,
+        action => {
+            let (tx, rx) = oneshot::channel();
+            let arg = match action {
+                Request::Link(url) | Request::OpenBt(url) => url,
+                _ => String::new(),
+            };
+            accept(arg, tx);
+            if rx.await.unwrap_or(false) {
+                Response::Accepted
+            } else {
+                Response::Busy
+            }
+        }
+    };
+    write(root, pipe, &response).await?;
+    let _ = pipe.read_u8().await;
+    Ok(())
+}
+
+async fn exchange(root: &Path, req: Request) -> io::Result<Response> {
+    #[cfg(windows)]
+    let mut client = ClientOptions::new().open(pipe_name(root))?;
+    #[cfg(unix)]
+    let mut client = tokio::net::UnixStream::connect(root.join("control.sock")).await?;
+    timeout(Duration::from_secs(6), async {
+        write(root, &mut client, &req).await?;
+        let result = read(root, &mut client).await?;
+        let _ = client.write_u8(0).await;
+        Ok(result)
+    })
+    .await
+    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
+pub async fn control(root: &Path, cmd: Control) -> Answer {
+    match exchange(root, Request::Command(cmd)).await {
+        Ok(Response::Report(result)) => result,
+        _ => Err("未连接到本机 OFDown，操作未确认，请检查任务列表".into()),
+    }
+}
+
+pub async fn activate(root: &Path) -> bool {
+    matches!(exchange(root, Request::Show).await, Ok(Response::Accepted))
+}
+
+pub async fn probe(root: &Path) -> &'static str {
+    match exchange(root, Request::Ping).await {
+        Ok(Response::Accepted) => "ready",
+        Err(e) if e.raw_os_error() == Some(231) => "busy",
+        _ => "offline",
+    }
+}
+
+fn is_bt(input: &str) -> bool {
+    crate::parse_source(input).is_ok_and(|(protocol, _)| protocol.p2p())
+}
+
+pub async fn open_bt(root: &Path, source: &str) -> bool {
+    is_bt(source)
+        && matches!(
+            exchange(root, Request::OpenBt(source.into())).await,
+            Ok(Response::Accepted)
+        )
+}
+
+/// A browser acknowledgement only means that the confirmation form opened.
+pub async fn send(root: &Path, input: &str) -> &'static str {
+    let Ok(url) = address(input) else {
+        return "invalid";
+    };
+    match exchange(root, Request::Link(url.into())).await {
+        Ok(Response::Accepted) => "accepted",
+        Ok(Response::Busy) => "busy",
+        Ok(Response::Invalid) => "invalid",
+        Err(e) if e.raw_os_error() == Some(231) => "busy",
+        _ => "offline",
+    }
+}

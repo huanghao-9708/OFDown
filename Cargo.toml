@@ -1,0 +1,69 @@
+[package]
+name = "ofdown"
+version = "1.5.0"
+default-run = "ofdown"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "ofdown"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[dependencies]
+tempfile = "3"
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+ring = "0.17"
+librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls", "disable-upload"], optional = true }
+suppaftp = { version = "13.1", features = ["tokio", "no-log"] }
+m3u8-rs = "6"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+futures-util = "0.3"
+serde = { version = '1', features = ['derive'] }
+serde_json = '1'
+slint = { version = "=1.18.1", optional = true, default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-18"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync", "net", "io-util", "signal"] }
+sha2 = "0.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
+dirs = "6"
+rfd = { version = "0.17", optional = true }
+arboard = { version = "3", optional = true, default-features = false }
+percent-encoding = "2"
+uuid = { version = "1", features = ["v4"] }
+# Use the system Fontconfig library at run time on Linux, including cross builds.
+[target.'cfg(target_os = "linux")'.dependencies]
+fontique = { version = "0.11", default-features = false, features = ["fontconfig-dlopen"], optional = true }
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = { version = "0.23", default-features = false, optional = true }
+windows-sys = {version="0.61", features=["Win32_Security_Cryptography", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Power", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"]}
+
+
+[profile.release]
+strip = true
+opt-level = 2
+
+
+# Keep the iteration profile fast. Ship with cross-crate dead-code elimination.
+[profile.bundle]
+inherits = "release"
+lto = "thin"
+codegen-units = 8
+opt-level = "s"
+
+[features]
+default = ["desktop", "bt"]
+desktop = ["dep:slint", "dep:rfd", "dep:arboard", "dep:tray-icon", "dep:fontique"]
+bt = ["dep:librqbit"]
+smoke = ["desktop", "dep:png"]
+[dependencies.png]
+version='0.18'
+optional=true
+
+[build-dependencies]
+winresource = "0.1.31"

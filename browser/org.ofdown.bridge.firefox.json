@@ -1,0 +1,9 @@
+{
+  "name": "org.ofdown.bridge",
+  "description": "OFDown browser link handoff",
+  "path": "ofdown-host.exe",
+  "type": "stdio",
+  "allowed_extensions": [
+    "ofdown@openfastdown.local"
+  ]
+}

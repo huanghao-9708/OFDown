@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>接管规则 · OFDown</title>
+<style>
+  :root { color-scheme: light dark; --paper:#fff; --ink:#111; --muted:#545454; --line:#b8b8b8; }
+  @media (prefers-color-scheme:dark) {
+    :root { --paper:#171717; --ink:#f5f5f5; --muted:#bbb; --line:#696969; }
+  }
+  body { max-width:620px; margin:40px auto; padding:0 24px; background:var(--paper); color:var(--ink); font:15px/1.6 "Microsoft YaHei UI",sans-serif; }
+  h1,h2,p { margin:0; }
+  h1 { font-size:27px; }
+  h2 { font-size:18px; margin-bottom:12px; }
+  header p, small, output { color:var(--muted); }
+  form,section { margin-top:24px; padding-top:22px; border-top:1px solid var(--line); }
+  label,small,output { display:block; }
+  small { margin:0 0 12px; }
+  label { margin:10px 0 4px; }
+  textarea,input:not([type=checkbox]),button { box-sizing:border-box; border:1px solid var(--line); border-radius:3px; font:inherit; }
+  textarea,input:not([type=checkbox]) { display:block; width:100%; padding:7px 10px; background:var(--paper); color:var(--ink); }
+  textarea { min-height:56px; resize:vertical; }
+  input[type=checkbox] { accent-color:var(--ink); }
+  button { margin-top:10px; padding:6px 14px; background:var(--paper); color:var(--ink); cursor:pointer; font-weight:600; }
+  button[type=submit] { background:var(--ink); color:var(--paper); border-color:var(--ink); }
+  button:disabled { cursor:wait; opacity:.55; }
+  :focus-visible { outline:2px solid var(--ink); outline-offset:2px; }
+  output { margin-top:6px; min-height:24px; }
+  code { overflow-wrap:anywhere; user-select:all; }
+</style>
+<header>
+  <h1>OFDown · 接管规则</h1>
+  <p>规则用于「接管本页下载链接」。手动粘贴和右键发送仍可直接使用。</p>
+</header>
+<form id="rules">
+  <label for="suffixes">文件后缀</label>
+  <textarea id="suffixes" maxlength="2048" placeholder="zip tar.gz mp4" spellcheck="false"></textarea>
+  <label><input id="download" type="checkbox"> 也匹配带 download 标记的链接</label>
+  <label><input id="excludeDomains" type="checkbox"> 排除指定域名及其子域名</label>
+  <textarea id="domains" aria-label="排除域名列表" maxlength="2048" placeholder="example.org" spellcheck="false"></textarea>
+  <small>页面或目标地址命中排除项时，交由浏览器处理。</small>
+  <label for="minimumMiB">最小文件大小（MiB，0 为关闭）</label>
+  <input id="minimumMiB" type="number" min="0" max="1048576" step="1" required>
+  <label for="types">HTTP 内容类型（留空为关闭）</label>
+  <input id="types" type="text" maxlength="2048" placeholder="application/zip video/*" spellcheck="false">
+  <small>后缀、域名和类型均用空格、换行或逗号分隔。启用大小或类型后，只读取同源文件的 HEAD 响应。无法核对时交由浏览器处理。</small>
+  <button type="submit">保存规则</button>
+  <button id="reset" type="button">填入默认值</button>
+  <output id="status" aria-live="polite"></output>
+</form>
+<section>
+  <h2>匹配预览</h2>
+  <label for="link">文件链接</label>
+  <input type="url" id="link" maxlength="16384" spellcheck="false" placeholder="https://example.org/file.zip">
+  <label for="page">链接所在页面（选填）</label>
+  <input type="url" id="page" maxlength="16384" spellcheck="false" placeholder="https://example.org/downloads">
+  <label><input type="checkbox" id="marked"> 链接带 download 标记</label>
+  <button id="preview" type="button">检查匹配</button>
+  <output id="match" aria-live="polite"></output>
+</section>
+<section>
+  <h2>桌面连接</h2>
+  <p>当前扩展 ID <code id="extensionId"></code></p>
+  <button id="probe" type="button">检查连接</button>
+  <output id="connection" aria-live="polite"></output>
+</section>
+<script src="rules.js"></script>
+<script src="options.js"></script>
+</html>

@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>OFDown · 迭代路线与 258 条设置对照</title>
+<style>
+:root{--ink:#121212;--paper:#fff;--line:#dcdcdc;--muted:#575757;--soft:#f4f4f4}
+@media(prefers-color-scheme:dark){:root{--ink:#fafafa;--paper:#151515;--line:#414141;--muted:#c0c0c0;--soft:#242424}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:14px/1.65 "Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif;font-variant-numeric:tabular-nums}
+button,select,input{color:inherit;background:var(--paper);border:1px solid var(--line);border-radius:3px;font:inherit;padding:7px 12px;max-width:100%;min-width:0}
+button,select,summary{cursor:pointer}
+button:hover,select:hover,summary:hover{background:var(--soft)}
+:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+header{border-bottom:1px solid var(--ink)}
+.top,.layout{max-width:1400px;margin:auto;padding:0 clamp(16px,4vw,64px)}
+.top{display:flex;gap:16px;align-items:center;min-height:76px}
+.brand{font:900 25px Arial,sans-serif;letter-spacing:-1px;display:flex;gap:10px;align-items:center}
+.brand svg{background:var(--ink);color:var(--paper)}
+.version, .muted,small{color:var(--muted);font-size:13px}
+.top button{margin-left:auto}
+.layout{display:grid;grid-template-columns:292px minmax(0,1fr);gap:clamp(24px,4.5vw,70px)}
+aside{padding:33px 0;align-self:start;position:sticky;top:0;max-height:100vh;overflow-y:auto}
+main{padding:36px 0 60px;min-width:0}
+.eyebrow{font-size:12px;font-weight:650;letter-spacing:.09em;color:var(--muted)}
+aside .eyebrow{padding:0 12px 12px}
+#rail{display:grid;gap:3px}
+#rail button{display:grid;grid-template-columns:29px minmax(0,1fr) auto;align-items:center;width:100%;text-align:left;border:0;padding:10px 12px;line-height:1.6}
+#rail button[aria-current]{background:var(--ink);color:var(--paper)}
+#rail button span{font-size:12px;opacity:.78}
+#rail b{font-weight:600}
+#rail button:nth-child(2),#rail button:nth-child(9){margin-top:10px}
+.foot{margin:21px 12px 0;padding-top:14px;border-top:1px solid var(--line);color:var(--muted);font-size:13px}
+h1,h2,p{margin:0}
+h1{font-size:clamp(25px,2.8vw,39px);line-height:1.24;letter-spacing:-.03em;margin:9px 0 15px}
+h2{font-size:19px}
+#reason{font-size:15px;max-width:54em}
+#summary{padding-bottom:24px;border-bottom:1px solid var(--ink)}
+#stage{display:none}
+#steps{margin:14px 0 2px;padding-left:22px}
+#steps li{padding:2px 0}
+#needs,#acceptance{margin:12px 0 0;display:grid;grid-template-columns:60px 1fr;column-gap:9px;align-items:start}
+#needs{color:var(--muted);font-size:13px}
+#acceptance{padding:14px 0 0;border-top:1px solid var(--line)}
+#screens{display:flex;gap:7px;flex-wrap:wrap;margin:19px 0 0}
+#screens button{font-size:13px;padding:5px 10px}
+#screens #trace-open{background:var(--ink);color:var(--paper);border-color:var(--ink)}
+#screens:empty,#steps:empty,#needs:empty,#acceptance:empty{display:none}
+.bar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:24px 0 12px}
+#total{font-size:14px}
+#reset{margin-left:auto;font-size:13px;border:0;padding:4px 8px;text-decoration:underline;text-underline-offset:4px}
+.tools{display:grid;grid-template-columns:minmax(130px,1fr) auto auto;gap:9px}
+#list{margin-top:16px;border-bottom:1px solid var(--line)}
+details{border-top:1px solid var(--line)}
+summary{display:grid;list-style:none;position:relative;grid-template-columns:88px minmax(170px,1fr) minmax(180px,1.1fr) 16px;align-items:start;gap:15px;padding:16px 6px}
+summary::-webkit-details-marker{display:none}
+summary::after{content:"+";font:21px/1.2 Arial;text-align:center}
+details[open] summary::after{content:"−"}
+summary span,summary small{display:block;overflow-wrap:anywhere}
+summary strong{font-weight:600}
+summary small{margin-top:4px;font-size:12px}
+.code{font:12px/2 Consolas,"Courier New",monospace;color:var(--muted)}
+.answer{font-size:13px}
+.more{background:var(--soft);padding:14px 16px;display:grid;grid-template-columns:100px minmax(0,1fr);gap:7px 12px;font-size:13px;overflow-wrap:anywhere}
+.more b{font-weight:600}
+#empty{padding:34px 0;text-align:center}
+dialog{border:1px solid var(--line);color:inherit;background:var(--paper);padding:12px;width:fit-content;max-width:96vw}
+dialog::backdrop{background:#000a}
+dialog img{display:block;max-width:100%;max-height:77vh;object-fit:contain}
+dialog form{display:flex;align-items:center;justify-content:space-between;margin:0 0 10px}
+#trace{width:min(710px,96vw);padding:clamp(13px,3vw,26px);max-height:94dvh}
+#trace form b{font-size:18px}
+#trace p.muted{text-wrap:balance}
+#trace form button{font-size:13px;padding:4px 10px}
+.readout{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:15px;padding-top:14px;border-top:1px solid var(--line)}
+.readout output{display:block;font-size:clamp(16px,2.4vw,22px);font-weight:650;letter-spacing:-.025em}
+#plot{position:relative;height:clamp(110px,23vh,178px);margin-top:14px;border-bottom:1px solid var(--line);cursor:crosshair;touch-action:pan-y}
+#plot svg{display:block;width:100%;height:100%}
+#marker{position:absolute;top:0;bottom:0;width:1px;background:var(--ink);pointer-events:none}
+#marker i{position:absolute;background:var(--ink);border-radius:50%;border:2px solid var(--paper);width:11px;height:11px;transform:translate(-5px,-5px)}
+#sample{width:100%;padding:0;margin:12px 0 1px;accent-color:var(--ink);cursor:pointer}
+.times,#jumps,#state{display:flex;justify-content:space-between;align-items:center;gap:7px;flex-wrap:wrap}
+#jumps{margin:12px 0;justify-content:start}
+#jumps button,#save-trace{font-size:13px;padding:4px 9px}
+#state{border-bottom:1px solid var(--line);padding-bottom:12px;margin-bottom:12px}
+#note{font-size:13px;line-height:1.7;color:var(--muted)}
+@media(max-width:580px){.readout{grid-template-columns:1fr 1fr}#trace form b{font-size:16px}.times small{font-size:11px}#jumps button{font-size:12px;padding:4px 7px}}
+#top-note{margin-top:16px}
+@media(max-width:1080px){.layout{grid-template-columns:244px minmax(0,1fr)}#rail button{padding:9px 7px;font-size:13px}summary{grid-template-columns:80px minmax(0,1fr) 16px;gap:4px 10px}.answer{grid-column:2}.code{grid-row:1/3}summary::after{grid-column:3;grid-row:1}}
+@media(max-width:840px){.layout{display:block}#rail,aside .foot{display:none}aside{position:static;max-height:none;padding:18px 0 0}aside .eyebrow{display:none}#stage{display:block;width:100%;font-weight:600;padding:10px}main{padding-top:22px}.version{display:none}.top{min-height:64px;gap:8px}.brand{font-size:22px}.top button{padding:6px 9px;font-size:13px}}
+@media(max-width:580px){.tools{grid-template-columns:1fr 1fr}.tools input{grid-column:1/-1;font-size:16px}.top .muted{display:none}summary{grid-template-columns:minmax(0,1fr) 16px;padding:12px 0}.code{grid-column:1;grid-row:1}.answer{grid-column:1;color:var(--muted)}summary::after{grid-column:2;grid-row:1}.more{grid-template-columns:1fr;gap:4px;padding:12px}.more b:not(:first-child){margin-top:6px}#needs,#acceptance{grid-template-columns:1fr;gap:3px}h2{font-size:17px}#reason{font-size:14px}}
+@media print{aside,.tools,.top button,#reset,#screens,dialog{display:none}.layout{display:block}details{break-inside:avoid}body{font-size:11pt}.top,.layout{padding:0}.answer{color:#111}}
+</style>
+</head>
+<body>
+<header><div class="top">
+<div class="brand"><svg aria-hidden="true" width="30" height="30" viewBox="0 0 30 30"><path d="M15 5v15M8 14l7 7 7-7M7 25h16" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>OFDown</div>
+<span class="muted">迭代路线</span><span class="version">1.5.0</span>
+<button id="export" title="导出当前筛选的设置">导出 CSV ↓</button>
+</div></header>
+<div class="layout">
+<aside>
+<div class="eyebrow">实施顺序　/　7 个阶段 + 2 个候选</div>
+<nav id="rail" aria-label="按阶段查看"></nav>
+<select id="stage" aria-label="选择阶段"></select>
+<p class="foot">P0 核心下载　 P1 日常效率<br>P2 条件增强　 P3 独立候选</p>
+<p class="foot">对照 XDown 2.0.9.5 的 9 页设置。条目包含开关、参数和只读信息，数量不等于工时。</p>
+</aside>
+<main>
+<section id="summary">
+<div id="status" class="eyebrow"></div>
+<h1 id="title"></h1><p id="reason"></p>
+<ol id="steps"></ol><p id="needs"></p>
+<p id="acceptance"></p><div id="screens"></div>
+</section>
+<div class="bar"><h2>设置对照</h2><span id="total" aria-live="polite" class="muted"></span>
+<button id="reset">查看全部 258 条</button></div>
+<div class="tools">
+<input id="search" type="search" placeholder="搜索名称、编号、用途…" aria-label="在选定范围内搜索">
+<select id="priority" aria-label="按优先级筛选"><option value="">全部优先级</option><option>P0</option><option>P1</option><option>P2</option><option>P3</option></select>
+<select id="page" aria-label="按原设置页筛选"><option value="">全部原页面</option></select>
+</div>
+<div id="list"></div><p id="empty" hidden>当前范围内没有匹配项。可清空筛选或查看全部条目。</p>
+<p class="muted" id="top-note">展开任一行可查看原功能说明和 1.0.1 的覆盖情况。已交付阶段列出实际结果，其余阶段列出安排依据。</p>
+</main>
+</div>
+<dialog id="preview" aria-labelledby="shotTitle"><form method="dialog"><b id="shotTitle"></b><button>关闭</button></form><img id="shot" alt=""></dialog>
+<dialog id="trace" aria-labelledby="trace-title">
+<form method="dialog"><b id="trace-title">磁力下载　/　停发与恢复</b><button>关闭</button></form>
+<p class="muted">OFDown 1.1.0 · Windows · 本机单节点 · 4 MiB 分块 · 77 次采样</p>
+<div class="readout">
+<div><small>用时 / 秒</small><output id="elapsed"></output></div>
+<div><small>接收速度 / KiB/s</small><output id="speed"></output></div>
+<div><small>本次接收 / MiB</small><output id="received"></output></div>
+<div><small>已校验 / MiB</small><output id="verified"></output></div>
+</div>
+<div id="plot" aria-hidden="true">
+<svg viewBox="0 0 1000 200" preserveAspectRatio="none">
+<rect id="gap" height="200" fill="var(--soft)"/>
+<path d="M0 50H1000M0 100H1000M0 150H1000" stroke="var(--line)" stroke-dasharray="4 5" fill="none"/>
+<polyline id="curve" stroke="currentColor" stroke-width="2.2" vector-effect="non-scaling-stroke" fill="none" stroke-linejoin="round"/>
+</svg>
+<div id="marker"><i></i></div>
+</div>
+<input type="range" id="sample" min="0" step="1" aria-label="选择实测采样时刻" aria-describedby="note">
+<div class="times"><small>0 秒</small><small>灰色区间为节点停发</small><small>23.185 秒</small></div>
+<div id="jumps"></div>
+<div id="state"><b id="activity"></b><span id="peers" class="muted"></span></div>
+<p id="note">拖动滑块或按方向键查看。曲线为近 4 秒的平均接收速度。第 6.281 秒暂停发送，第 13.809 秒恢复。成品摘要与原文件一致。</p>
+</dialog>
+<script>
+"use strict";
+const data=/*DATA*/{};
+const $=id=>document.getElementById(id);
+const el=(tag,content,cls)=>{
+  const n=document.createElement(tag);
+  n.textContent=content;
+  if(cls)n.className=cls;
+  return n;
+};
+const addPair=(node,a,b)=>node.append(el("b",a),el("span",b));
+const all={key:"all",name:"全部设置",count:data.rows.length,priority:""};
+let current,filtered=[];
+const stages=[all,...data.stages];
+const trace=data.trace.slice(1);
+const duration=Number(trace.at(-1)[0]);
+const peak=Math.max(...trace.map(row=>Number(row[3])));
+const y=rate=>.96-.9*rate/peak;
+$("sample").max=trace.length-1;
+$("gap").setAttribute("x",1000*6.281/duration);
+$("gap").setAttribute("width",1000*(13.809-6.281)/duration);
+$("curve").setAttribute("points",trace.filter(r=>r[1]==="Running")
+  .map(r=>[1000*r[0]/duration,200*y(r[3])].join(",")).join(" "));
+function showSample(index){
+  const [time,phase,bytes,rate,received,connected,active,,idle,activity]=trace[index];
+  const speed=(rate/1024).toFixed(1);
+  const label=({Checking:"检查中",Done:"完成 · 摘要一致"})[phase]
+    ||(activity==="waiting"?"等待数据":"正在接收");
+  $("sample").value=index;
+  $("sample").setAttribute("aria-valuetext",time+" 秒，"+label+"，"+speed+" KiB/s");
+  $("elapsed").textContent=time;
+  $("speed").textContent=speed;
+  $("received").textContent=received?(received/1048576).toFixed(2):"—";
+  $("verified").textContent=(bytes/1048576).toFixed(2);
+  $("activity").textContent=label;
+  $("peers").textContent=connected?active+" 活跃 · "+connected+" 连接 · "+(Number(idle)?idle+" 秒未收数":"刚收到数据"):"无实时节点统计";
+  $("marker").style.left=100*time/duration+"%";
+  $("marker").firstElementChild.style.top=100*y(rate)+"%";
+}
+$("sample").oninput=e=>showSample(Number(e.target.value));
+function seek(e){
+  const box=$("plot").getBoundingClientRect();
+  const t=duration*(e.clientX-box.left)/box.width;
+  const i=trace.reduce((best,r,i)=>Math.abs(t-r[0])<Math.abs(t-trace[best][0])?i:best,0);
+  showSample(i);
+}
+$("plot").onpointerdown=e=>{$("plot").setPointerCapture(e.pointerId);seek(e);};
+$("plot").onpointermove=e=>{if(e.buttons===1)seek(e);};
+for(const [label,t] of [["首次接收","0.539"],["节点停发","6.281"],["速度归零","10.511"],["恢复接收","14.111"],["校验完成","23.185"]]){
+  const b=el("button",label);
+  b.onclick=()=>showSample(trace.findIndex(r=>r[0]===t));
+  $("jumps").append(b);
+}
+const save=el("button","采样 CSV ↓");
+save.id="save-trace";
+save.onclick=()=>download(data.trace.map(r=>r.join(",")).join("\n")+"\n","OFDown-1.1.0-transfer.csv");
+$("jumps").append(save);
+for(const stage of stages){
+  const btn=el("button","");
+  btn.dataset.stage=stage.key;
+  btn.append(el("span",stage===all?"＋":stage.key.slice(1)),el("b",stage.name),
+             el("span",stage===all?stage.count:stage.priority+" · "+stage.count));
+  btn.addEventListener("click",()=>navigate(stage.key));
+  $("rail").append(btn);
+  $("stage").add(new Option((stage===all?"":stage.key.slice(1)+"　"+stage.priority+"　")+stage.name+"　"+stage.count+" 条",stage.key));
+}
+for(const page of new Set(data.rows.map(r=>r[1])))$("page").add(new Option(page,page));
+function displayStage(s){
+  current=s;
+  $("stage").value=s.key;
+  for(const b of $("rail").children){
+    if(b.dataset.stage===s.key)b.setAttribute("aria-current","page");
+    else b.removeAttribute("aria-current");
+  }
+  for(const id of ["steps","needs","acceptance","screens"])$(id).replaceChildren();
+  if(s===all){
+    $("status").textContent="9 页设置　/　258 条原始记录";
+    $("title").textContent="全部设置与优先级";
+    $("reason").textContent="先改善磁力下载，再做选文件、续传和队列管理。前七个阶段按实施顺序排列，Web 管理和做种上传留作独立候选。每条设置只归入一个阶段。";
+  }else{
+    const badge=s.version?"已验收 · "+s.version:s.key==="S06"?"下一阶段":s.priority==="P3"?"独立候选":"计划中";
+    $("status").textContent="阶段 "+s.key.slice(1)+"　/　"+s.priority+"　/　"+badge;
+    $("title").textContent=s.name;
+    $("reason").textContent=s.reason;
+    for(const step of s.steps)$("steps").append(el("li",step));
+    addPair($("needs"),"依赖",s.requires);
+    addPair($("acceptance"),"验收条件",s.acceptance);
+    if(s.key==="S02"){
+      screenshot("种子文件选择",data.selection);
+      return;
+    }
+    if(s.key==="S03"){
+      for (const [title,uri] of Object.entries(data.queue)) screenshot(title,uri);
+      return;
+    }
+    if(s.key==="S04"){
+      for (const [title,uri] of Object.entries(data.http)) screenshot(title,uri);
+      return;
+    }
+    if(s.key==="S05"){
+      for (const [title,uri] of Object.entries(data.desktop)) screenshot(title,uri);
+      return;
+    }
+    if(s.key!=="S01")return;
+    const view=el("button","查看实测曲线 ↗");
+    view.id="trace-open";
+    view.onclick=()=>{
+      showSample(trace.findIndex(r=>r[0]==="10.511"));
+      $("trace").showModal();
+    };
+    $("screens").append(view);
+    for(const [title,uri] of Object.entries(data.images))screenshot(title,uri);
+  }
+}
+function screenshot(title,uri){
+  const button=el("button",title+" ↗");
+  button.className="screenshot";
+  button.onclick=()=>{
+    $("shotTitle").textContent=title+"　·　回环测试";
+    $("shot").src=uri;
+    $("shot").alt=title;
+    $("preview").showModal();
+  };
+  $("screens").append(button);
+}
+function row(entry){
+  const [id,page,group,name,type,priority,phase,stage,coverage,action,why,result]=entry;
+  const details=el("details","");
+  const summary=el("summary","");
+  const title=el("span","");
+  title.append(el("strong",name),el("small",page+"  /  "+group));
+  const text=el("span",result||why,"answer");
+  text.append(el("small",(current===all?phase+" · "+priority+"　":"")+(result?stages.find(s=>s.key===phase).version+" 交付结果":action)));
+  summary.append(el("span",id,"code"),title,text);
+  const extra=el("div","","more");
+  addPair(extra,"XDown "+type,data.notes[id]);
+  addPair(extra,"实施阶段",phase+"　"+stage+"　"+priority);
+  addPair(extra,"1.0.1 基线",coverage+"　/　"+action);
+  if(result)addPair(extra,"原始计划",why);
+  details.append(summary,extra);
+  return details;
+}
+function filter(){
+  const priority=$("priority").value,page=$("page").value;
+  const parts=$("search").value.toLowerCase().split(/\s+/).filter(Boolean);
+  filtered=data.rows.filter(r=>{
+    if(current!==all&&r[6]!==current.key)return false;
+    if(priority&&priority!==r[5]||page&&page!==r[1])return false;
+    const text=(r.join(" ")+" "+data.notes[r[0]]).toLowerCase();
+    return parts.every(word=>text.includes(word));
+  });
+  $("total").textContent=filtered.length+" / "+current.count+" 条";
+  $("export").disabled=filtered.length===0;
+  $("empty").hidden=filtered.length!==0;
+  $("list").replaceChildren(...filtered.map(row));
+}
+function openStage(key){
+  const stage=stages.find(s=>s.key===key)||data.stages.findLast(s=>s.version)||data.stages[0];
+  for(const id of ["priority","search","page"])$(id).value="";
+  displayStage(stage);
+  filter();
+}
+function navigate(key){
+  if(location.hash!=="#"+key)history.pushState(null,"","#"+key);
+  openStage(key);
+  window.scrollTo(0,0);
+}
+window.addEventListener("popstate",()=>openStage(location.hash.slice(1)));
+$("stage").onchange=()=>navigate($("stage").value);
+$("priority").onchange=()=>{
+  if($("priority").value&&current!==all&&current.priority!==$("priority").value){
+    displayStage(all);
+    history.replaceState(null,"","#all");
+  }
+  filter();
+};
+$("page").onchange=filter;
+$("search").oninput=filter;
+$("reset").onclick=()=>navigate("all");
+document.addEventListener("keydown",e=>{
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k"&&!document.querySelector("dialog[open]")){
+    e.preventDefault();
+    $("search").focus();
+    $("search").select();
+  }
+});
+function download(csv,name){
+  const blob=new Blob([csv],{type:"text/csv;charset=utf-8"});
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(blob);
+  a.download=name;
+  a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),5000);
+}
+$("export").onclick=()=>{
+  const csv=[data.header,...filtered].map(r=>r.map(s=>'"'+s.replaceAll('"','""')+'"').join(",")).join("\r\n")+"\r\n";
+  download("\ufeff"+csv,"OFDown-"+current.key+"-"+filtered.length+".csv");
+};
+openStage(location.hash.slice(1));
+</script>
+</body>
+</html>

@@ -1,0 +1,670 @@
+//! OFDown's portable download engine. No Slint types cross this boundary.
+pub mod bridge;
+pub mod control;
+mod destinations;
+pub mod discovery;
+mod engine;
+#[cfg(windows)]
+#[path = "platform/windows.rs"]
+mod platform;
+#[cfg(unix)]
+#[path = "platform/unix.rs"]
+mod platform;
+#[cfg(windows)]
+mod volume;
+use platform::file_id;
+mod intake;
+mod limits;
+mod manager;
+mod publication;
+mod queue;
+pub mod sample;
+mod source;
+mod store;
+pub use source::{Protocol, parse_source, suggested_name};
+
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+pub use destinations::{DesktopOptions, SaveOptions, WindowClose};
+pub use intake::{Intake, category, extract_links};
+pub use manager::{Bulk, Command, Service, Snapshot};
+#[cfg(unix)]
+pub use platform::available;
+pub use queue::{QueueOptions, RateMode, RateOptions};
+pub use store::{History, HistoryFilter, PAGE_SIZE};
+#[cfg(windows)]
+pub use volume::available;
+pub type Result<T> = std::result::Result<T, String>;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BtFile {
+    pub index: usize,
+    pub path: String,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BtPreview {
+    pub info_hash: String,
+    pub name: String,
+    pub files: Vec<BtFile>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BtSelection {
+    pub info_hash: String,
+    pub files: Vec<usize>,
+}
+
+pub async fn preview_bt(root: &Path, raw: &str, public: bool) -> Result<BtPreview> {
+    #[cfg(feature = "bt")]
+    {
+        engine::bt::preview(root, raw, public).await
+    }
+    #[cfg(not(feature = "bt"))]
+    {
+        let _ = (root, raw, public);
+        Err("当前构建未包含 BT 引擎".into())
+    }
+}
+
+pub fn data_folder() -> PathBuf {
+    std::env::var_os("OFDOWN_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dirs::data_local_dir().unwrap_or_default().join("OFDown"))
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Settings {
+    pub global_kib: u32,
+    pub concurrent: u8,
+    pub range_limit: u8,
+    pub retries: u8,
+    pub single: bool,
+    pub categorize: bool,
+    pub notify: bool,
+    pub reveal: bool,
+    #[serde(skip_serializing_if = "is_default")]
+    pub queue: QueueOptions,
+    #[serde(skip_serializing_if = "is_default")]
+    pub rate_plan: RateOptions,
+    #[serde(skip_serializing_if = "is_default")]
+    pub desktop: DesktopOptions,
+}
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    value == &T::default()
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            global_kib: 0,
+            concurrent: 3,
+            range_limit: 4,
+            retries: 2,
+            single: false,
+            categorize: false,
+            notify: true,
+            reveal: false,
+            queue: QueueOptions::default(),
+            rate_plan: RateOptions::default(),
+            desktop: DesktopOptions::default(),
+        }
+    }
+}
+impl Settings {
+    pub fn active_download_limit(self) -> (u32, bool) {
+        use chrono::Timelike;
+        let minute = if self.rate_plan.mode == RateMode::Schedule {
+            let now = chrono::Local::now();
+            (now.hour() * 60 + now.minute()) as u16
+        } else {
+            0
+        };
+        let alternate = self.rate_plan.uses_alternate(minute);
+        let kib = if alternate {
+            self.rate_plan.alternate_kib
+        } else {
+            self.global_kib
+        };
+        (kib, alternate)
+    }
+
+    pub fn validate(self) -> Result<Self> {
+        self.queue.validate()?;
+        self.rate_plan.validate()?;
+        if self.desktop.recent_folders > 20 {
+            return Err("最近保存目录可保留 0–20 条".into());
+        }
+        if !(2..=32).contains(&self.range_limit) {
+            return Err("HTTP 分段上限应为 2 至 32 路。只用一路可选择单流".into());
+        }
+        if self.global_kib > 1_048_576 || !(1..=10).contains(&self.concurrent) || self.retries > 5 {
+            Err("限速范围 0–1048576 KiB/s，并行任务 1–10，重试次数 0–5".into())
+        } else {
+            Ok(self)
+        }
+    }
+}
+/// Parse a local civil time once. Reject ambiguous DST transitions.
+pub fn parse_schedule(text: &str) -> Result<i64> {
+    use chrono::TimeZone;
+    let local = chrono::NaiveDateTime::parse_from_str(text.trim(), "%Y-%m-%d %H:%M")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(text.trim(), "%Y-%m-%d %H:%M:%S"))
+        .map_err(|_| "请填写本地时间，格式为 YYYY-MM-DD HH:MM")?;
+    let at = chrono::Local
+        .from_local_datetime(&local)
+        .single()
+        .ok_or("该时间不存在或有歧义，请换一个时间")?
+        .timestamp();
+    if at <= chrono::Utc::now().timestamp() {
+        return Err("请选择未来的开始时间".into());
+    }
+    Ok(at)
+}
+
+pub fn batch_urls(text: &str) -> Result<Vec<String>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut urls = vec![];
+    for (idx, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let url = source::normalized(line)
+            .map_err(|_| format!("第 {} 行链接无效，请修改后再提交", idx + 1))?
+            .to_string();
+        if seen.insert(url.clone()) {
+            urls.push(url);
+        }
+        if urls.len() > 100 {
+            return Err("每批最多 100 条不同的链接".into());
+        }
+    }
+    if urls.is_empty() {
+        return Err("请输入下载链接，每行一条".into());
+    }
+    Ok(urls)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Phase {
+    Scheduled,
+    Queued,
+    RetryWait,
+    Connecting,
+    Running,
+    Pausing,
+    Paused,
+    Checking,
+    Publishing,
+    Problem,
+    Done,
+}
+impl Phase {
+    pub fn group(self) -> i32 {
+        match self {
+            Self::Paused => 2,
+            Self::Problem => 3,
+            Self::Done => 4,
+            _ => 1,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Scheduled => "定时等待",
+            Self::Queued => "排队中",
+            Self::RetryWait => "等待重试",
+            Self::Connecting => "连接中",
+            Self::Running => "下载中",
+            Self::Pausing => "正在暂停",
+            Self::Paused => "已暂停",
+            Self::Checking => "校验中",
+            Self::Publishing => "正在保存",
+            Self::Problem => "需处理",
+            Self::Done => "已完成",
+        }
+    }
+}
+
+/// Observable symptoms only. These cannot tell why a particular peer is idle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BtActivity {
+    #[default]
+    Searching,
+    Connecting,
+    Waiting,
+    Receiving,
+}
+impl BtActivity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Searching => "寻找节点",
+            Self::Connecting => "正在连接节点",
+            Self::Waiting => "已连接，等待数据",
+            Self::Receiving => "正在接收",
+        }
+    }
+}
+
+/// Runtime-only BT measurements. No peer addresses or transfer counters go to disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BtStats {
+    /// Bytes received in this run, excluding pieces rechecked from the previous run.
+    pub received_bytes: u64,
+    pub connected_peers: u32,
+    pub active_peers: u32,
+    pub connecting_peers: u32,
+    pub activity: BtActivity,
+    /// Time since the most recent payload, or since the live phase began.
+    pub idle_seconds: u32,
+    pub private: bool,
+    pub dht: bool,
+    pub local_discovery: bool,
+    pub original_trackers: u32,
+    pub extra_trackers: u32,
+    pub update_failed: bool,
+    /// Windowed receive rate sampled in two-second slots, newest on the right.
+    pub recent_bps: [u32; 30],
+    pub sample_count: u8,
+}
+
+impl BtStats {
+    pub fn last_payload(&self) -> String {
+        match (self.received_bytes, self.idle_seconds) {
+            (0, n) => format!("等待首笔数据 {n} 秒"),
+            (_, 0) => "刚刚收到数据".into(),
+            (_, n) => format!("上次接收在 {n} 秒前"),
+        }
+    }
+    pub fn sources(&self) -> String {
+        if self.private {
+            return "私有种子 · 仅使用原始来源".into();
+        }
+        let mut text = format!(
+            "Tracker 原有 {} · 补充 {} · DHT {} · 局域网 {}",
+            self.original_trackers,
+            self.extra_trackers,
+            if self.dht { "开" } else { "关" },
+            if self.local_discovery { "开" } else { "关" }
+        );
+        if self.update_failed {
+            text.push_str(" · 更新失败");
+        }
+        text
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Job {
+    #[serde(skip)]
+    order: i64,
+    #[serde(default)]
+    pub start_at: Option<i64>,
+    pub id: String,
+    pub name: String,
+    pub folder: PathBuf,
+    #[serde(default)]
+    categorized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_folder: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    finish_torrent_in: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub archive_notice: String,
+    pub host: String,
+    #[serde(default)]
+    pub protocol: Protocol,
+    /// Permission applies only to the specific magnet submitted in the form.
+    #[serde(default)]
+    pub public_magnet: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bt_files: Option<Vec<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bt_staging: Option<(u64, String)>,
+    // A private flag learned from authenticated metadata survives retries.
+    #[serde(default)]
+    private_magnet: bool,
+    #[serde(default)]
+    pub directory: bool,
+    #[serde(default)]
+    pub automatic_name: bool,
+    #[serde(default)]
+    pub units_done: u32,
+    #[serde(default)]
+    pub units_total: u32,
+    pub phase: Phase,
+    pub bytes: u64,
+    pub total: Option<u64>,
+    pub expected: String,
+    pub digest: String,
+    pub message: String,
+    #[serde(default)]
+    pub completed_at: Option<i64>,
+    #[serde(skip)]
+    pub rate: f64,
+    #[serde(skip)]
+    pub(crate) bt_can_yield: bool,
+    #[serde(skip)]
+    pub yielded: bool,
+    #[serde(skip)]
+    pub(crate) yield_count: u8,
+    #[serde(skip)]
+    pub bt: Option<BtStats>,
+    #[serde(skip)]
+    pub limit_kib: u32,
+    #[serde(default)]
+    pub attempts: u8,
+    #[serde(skip)]
+    pub remaining: u64,
+    #[serde(skip)]
+    retry_after: Option<u64>,
+    #[serde(default)]
+    pub single: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub range_limit: u8,
+    #[serde(default)]
+    pub peak: u8,
+    #[serde(skip)]
+    pub lanes: u8,
+    #[serde(skip)]
+    pub queue_position: usize,
+    #[serde(default)]
+    pub strategy: String,
+    // The address is stored encrypted for the current user.
+    #[serde(skip)]
+    key_dir: PathBuf,
+    source: Vec<u8>,
+    resource: String,
+    tag: Option<String>,
+    ranges: bool,
+    file_id: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    tree_digest: String,
+    eof: bool,
+}
+
+pub fn address(raw: &str) -> Result<Url> {
+    let s = raw.trim();
+    let invalid = "请输入一条有效的 HTTP 或 HTTPS 直链";
+    if s.len() > 16384
+        || s.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !s.to_ascii_lowercase().starts_with("https://")
+            && !s.to_ascii_lowercase().starts_with("http://")
+    {
+        return Err(invalid.into());
+    }
+    let mut url = Url::parse(s).map_err(|_| invalid)?;
+    if url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
+        return Err(invalid.into());
+    }
+    url.set_fragment(None);
+    Ok(url)
+}
+
+fn valid_name(s: &str) -> bool {
+    let stem = s.split('.').next().unwrap_or("").trim().to_uppercase();
+    !s.is_empty()
+        && s.encode_utf16().count() <= 255
+        && !s.ends_with([' ', '.'])
+        && !s.chars().any(|c| {
+            c.is_control() || "<>:\"/\\|?*".contains(c) || ('\u{202a}'..='\u{202e}').contains(&c)
+        })
+        && !matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        && !(stem.len() >= 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem[3..].chars().count() == 1
+            && stem.ends_with(|c: char| "0123456789¹²³".contains(c)))
+}
+
+fn candidate(dir: &Path, name: &str, used: impl Fn(&Path) -> bool) -> Result<String> {
+    let path = Path::new(name);
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = path
+        .extension()
+        .map(|x| format!(".{}", x.to_string_lossy()))
+        .unwrap_or_default();
+    for n in 0..10000 {
+        let file = if n == 0 {
+            name.to_owned()
+        } else {
+            format!("{stem} ({n}){ext}")
+        };
+        let p = dir.join(&file);
+        if !used(&p) && !p.try_exists().map_err(io)? {
+            if !valid_name(&file) {
+                return Err("文件名过长，请缩短后重试".into());
+            }
+            return Ok(file);
+        }
+    }
+    Err("无法分配文件名，请检查保存目录".into())
+}
+impl Job {
+    pub fn create(raw: &str, name: &str, dir: &Path, expected: &str) -> Result<Self> {
+        Self::prepare(raw, name, dir, expected, false, &data_folder(), |_| false)
+    }
+    fn prepare(
+        raw: &str,
+        name: &str,
+        dir: &Path,
+        expected: &str,
+        categorize: bool,
+        key_dir: &Path,
+        used: impl Fn(&Path) -> bool,
+    ) -> Result<Self> {
+        Self::prepare_with_layout(
+            raw,
+            name,
+            dir,
+            expected,
+            categorize.then_some(""),
+            key_dir,
+            used,
+        )
+    }
+    fn prepare_with_layout(
+        raw: &str,
+        name: &str,
+        dir: &Path,
+        expected: &str,
+        group: Option<&str>,
+        key_dir: &Path,
+        used: impl Fn(&Path) -> bool,
+    ) -> Result<Self> {
+        let (protocol, url) = parse_source(raw)?;
+        #[cfg(not(feature = "bt"))]
+        if protocol.p2p() {
+            return Err("当前构建未包含 BT 引擎".into());
+        }
+        let automatic_name = name.trim().is_empty() || name == suggested_name(raw);
+        let name = if name.trim().is_empty() {
+            suggested_name(raw)
+        } else {
+            name.trim().into()
+        };
+        if !valid_name(&name) || name.encode_utf16().count() > 240 {
+            return Err("文件名不可用，请去掉路径、保留名或特殊字符".into());
+        }
+        let expected = expected.trim().to_ascii_lowercase();
+        if !expected.is_empty()
+            && (expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err("SHA-256 必须是 64 位十六进制字符".into());
+        }
+        if !dir.is_absolute() || !dir.is_dir() {
+            return Err("请选择已存在的绝对目录".into());
+        }
+        #[cfg(windows)]
+        volume::check(dir)?;
+        let folder = if let Some(group) = group {
+            intake::category_folder(dir, &name, group)?
+        } else {
+            dir.to_path_buf()
+        };
+        Ok(Self {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            order: 0,
+            start_at: None,
+            host: url.host_str().unwrap_or(protocol.label()).into(),
+            protocol,
+            public_magnet: false,
+            bt_files: None,
+            bt_staging: None,
+            private_magnet: false,
+            directory: false,
+            automatic_name,
+            units_done: 0,
+            units_total: 0,
+            name: candidate(&folder, &name, used)?,
+            folder,
+            categorized: group.is_some(),
+            base_folder: group.map(|_| dir.to_owned()),
+            finish_torrent_in: None,
+            archive_notice: String::new(),
+            phase: Phase::Queued,
+            bytes: 0,
+            total: None,
+            expected,
+            message: String::new(),
+            completed_at: None,
+            rate: 0.,
+            bt_can_yield: false,
+            yielded: false,
+            yield_count: 0,
+            bt: None,
+            limit_kib: 0,
+            attempts: 0,
+            retry_after: None,
+            remaining: 0,
+            single: false,
+            range_limit: 0,
+            peak: 0,
+            lanes: 0,
+            queue_position: 0,
+            strategy: String::new(),
+            key_dir: key_dir.into(),
+            source: store::crypt(key_dir, url.as_str().as_bytes(), true)?,
+            tag: None,
+            resource: String::new(),
+            ranges: false,
+            digest: String::new(),
+            file_id: None,
+            tree_digest: String::new(),
+            eof: false,
+        })
+    }
+    fn schedule(&mut self, at: Option<i64>) {
+        if at.is_some() {
+            self.phase = Phase::Scheduled;
+            self.start_at = at;
+        }
+    }
+    pub fn target(&self) -> PathBuf {
+        self.folder.join(&self.name)
+    }
+    pub fn part(&self) -> PathBuf {
+        self.folder.join(format!(".ofdown-{}.part", self.id))
+    }
+    pub fn resumable(&self) -> bool {
+        match self.protocol {
+            Protocol::Http => self.tag.is_some() && self.ranges && self.total.is_some(),
+            Protocol::Hls | Protocol::Magnet | Protocol::Torrent => true,
+            Protocol::Ftp => true,
+        }
+    }
+    pub fn can_change_magnet_sources(&self) -> bool {
+        self.protocol == Protocol::Magnet
+            && !self.private_magnet
+            && !self.needs_restart()
+            && matches!(self.phase, Phase::Paused | Phase::Problem)
+    }
+    pub fn needs_restart(&self) -> bool {
+        if self.eof {
+            self.phase == Phase::Problem
+                && !self.expected.is_empty()
+                && self.digest != self.expected
+        } else {
+            self.bytes > 0
+                && !self.resumable()
+                && !(self.total == Some(self.bytes)
+                    && !self.expected.is_empty()
+                    && self.digest == self.expected)
+        }
+    }
+    pub fn restart_folder(&self, categorize: bool) -> &Path {
+        if categorize && self.categorized {
+            self.base_folder
+                .as_deref()
+                .or_else(|| self.folder.parent())
+                .unwrap_or(&self.folder)
+        } else {
+            &self.folder
+        }
+    }
+    /// Prefill a new form only after an explicit user action. Finished tasks have no source.
+    pub fn restart_source(&self) -> Result<String> {
+        if self.source.is_empty() {
+            return Err("原始链接已清除".into());
+        }
+        let raw = self.url()?;
+        match self.protocol {
+            Protocol::Hls
+                if !raw
+                    .to_lowercase()
+                    .split('?')
+                    .next()
+                    .unwrap_or_default()
+                    .ends_with(".m3u8") =>
+            {
+                Ok(format!("hls+{raw}"))
+            }
+            Protocol::Torrent => Url::parse(&raw)
+                .ok()
+                .and_then(|u| u.to_file_path().ok())
+                .map(|p| p.to_string_lossy().into_owned())
+                .ok_or_else(|| "无法读取种子文件路径".into()),
+            _ => Ok(raw),
+        }
+    }
+    fn url(&self) -> Result<String> {
+        String::from_utf8(store::crypt(&self.key_dir, &self.source, false)?)
+            .map_err(|_| "无法读取原链接，请新建下载".into())
+    }
+    fn complete(&mut self) {
+        self.phase = Phase::Done;
+        self.completed_at = Some(chrono::Utc::now().timestamp());
+        self.rate = 0.;
+        self.bt = None;
+        self.message.clear();
+        self.source.clear();
+        self.bt_files = None;
+        self.bt_staging = None;
+        self.tag = None;
+        self.resource.clear();
+        self.tree_digest.clear();
+        self.file_id = None;
+    }
+}
+
+fn hex(hash: Sha256) -> String {
+    format!("{:x}", hash.finalize())
+}
+fn io(e: std::io::Error) -> String {
+    if e.raw_os_error() == Some(112) {
+        "保存盘空间不足，请释放空间后重试".into()
+    } else {
+        format!("文件操作失败 · {e}")
+    }
+}

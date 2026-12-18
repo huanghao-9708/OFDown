@@ -1,0 +1,1382 @@
+use super::*;
+use crate::control::{Answer, Control, Status};
+use crate::discovery::Discovery;
+use crate::limits::{Bucket, Limits};
+use crate::queue::BtQueueSignal;
+use crate::store::Db;
+use std::time::{Duration, Instant};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, mpsc},
+    thread,
+};
+use tokio::sync::watch;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Bulk {
+    Pause,
+    Resume,
+    Retry,
+    Clear,
+}
+impl Bulk {
+    pub fn accepts(self, j: &Job) -> bool {
+        match self {
+            Self::Pause => {
+                matches!(
+                    j.phase,
+                    Phase::Scheduled
+                        | Phase::Queued
+                        | Phase::Connecting
+                        | Phase::Running
+                        | Phase::RetryWait
+                ) && !j.needs_restart()
+            }
+            Self::Resume => j.phase == Phase::Paused && !j.needs_restart(),
+            Self::Retry => j.phase == Phase::Problem && !j.needs_restart(),
+            Self::Clear => j.phase == Phase::Done,
+        }
+    }
+}
+pub enum Command {
+    Preferences(Settings, String),
+    Options(Settings, String, Box<Discovery>),
+    Profile(Settings, String, Option<Box<Discovery>>, Box<SaveOptions>),
+    PublicMagnet {
+        url: String,
+        name: String,
+        folder: PathBuf,
+        expected: String,
+    },
+    AddBt {
+        url: String,
+        name: String,
+        folder: PathBuf,
+        expected: String,
+        selection: BtSelection,
+        public: bool,
+        paused: bool,
+    },
+    History(HistoryFilter),
+    Bulk(Bulk, Vec<String>),
+    Scheduled {
+        at: i64,
+        task: Box<Command>,
+    },
+    Configure(Settings),
+    Limit(String, u32),
+    Batch {
+        urls: String,
+        folder: PathBuf,
+        single: bool,
+    },
+    Add {
+        single: bool,
+        url: String,
+        name: String,
+        folder: PathBuf,
+        expected: String,
+    },
+    AddHttp {
+        range_limit: u8,
+        url: String,
+        name: String,
+        folder: PathBuf,
+        expected: String,
+    },
+    Toggle(String),
+    Prioritize(String),
+    SetSingle(String, bool),
+    SetPublicMagnet(String, bool),
+    Remove(String),
+    Shutdown,
+}
+impl Command {
+    pub fn at(self, when: Option<i64>) -> Self {
+        if let Some(at) = when {
+            Self::Scheduled {
+                at,
+                task: Box::new(self),
+            }
+        } else {
+            self
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub proxy: String,
+    pub history: History,
+    pub settings: Settings,
+    pub destinations: Arc<SaveOptions>,
+    pub saved: bool,
+    pub jobs: Vec<Job>,
+    /// Incremental subscriptions get one changed row here instead of a full list.
+    pub changed: Option<Box<Job>>,
+    pub error: String,
+    pub created: Option<String>,
+    /// Newly settled job, only on completion or terminal failure. Never replayed.
+    pub finished: Option<Box<Job>>,
+}
+enum Event {
+    Control(Control, tokio::sync::oneshot::Sender<Answer>),
+    Tick,
+    Input(Command),
+    Progress(Box<Job>),
+    Finish(Box<Job>),
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Delivery {
+    Full,
+    Incremental,
+    Headless,
+}
+
+pub struct Service {
+    runtime: tokio::runtime::Handle,
+    root: PathBuf,
+    tx: mpsc::SyncSender<Event>,
+    thread: Option<thread::JoinHandle<()>>,
+    initial_settings: Settings,
+    initial_destinations: Arc<SaveOptions>,
+}
+impl Service {
+    pub fn start(root: PathBuf, report: impl Fn(Snapshot) + Send + 'static) -> Result<Self> {
+        Self::open(root, Delivery::Full, report)
+    }
+    pub fn incremental(root: PathBuf, report: impl Fn(Snapshot) + Send + 'static) -> Result<Self> {
+        Self::open(root, Delivery::Incremental, report)
+    }
+    pub fn headless(root: PathBuf) -> Result<Self> {
+        Self::open(root, Delivery::Headless, |_| {})
+    }
+    fn open(
+        root: PathBuf,
+        delivery: Delivery,
+        report: impl Fn(Snapshot) + Send + 'static,
+    ) -> Result<Self> {
+        #[cfg(unix)]
+        platform::private_folder(&root)?;
+        #[cfg(windows)]
+        fs::create_dir_all(&root).map_err(io)?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join("instance.lock"))
+            .map_err(io)?;
+        lock.try_lock()
+            .map_err(|_| "OFDown 已经在运行，请查看任务栏或托盘")?;
+        let db = Db::open(&root)?;
+        let mut jobs = db.load()?;
+        let (history, done) = if delivery == Delivery::Headless {
+            (History::default(), Vec::new())
+        } else {
+            db.history(HistoryFilter::default())?
+        };
+        jobs.extend(done);
+        jobs.sort_unstable_by_key(|j| std::cmp::Reverse(j.order));
+        let settings = db.settings()?;
+        let destinations = Arc::new(db.destinations()?);
+        let initial_destinations = destinations.clone();
+        let proxy = db.proxy()?;
+        // An idle window, a history query and a future schedule don't need
+        // an HTTP connection pool or the platform's TLS/proxy initialization.
+        let mut local = None;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(io)?;
+        // Progress is replaceable. A stalled view must not allow transfers to
+        // grow an unbounded queue or displace a durable terminal event.
+        let (tx, rx) = mpsc::sync_channel(256);
+        let events = tx.clone();
+        let runtime = rt.handle().clone();
+        let data_folder = root.clone();
+        // Each task owns its primary stream. Limit additional HTTP ranges
+        // across the entire queue without blocking a primary request.
+        let extra = crate::limits::RangeBudget::new(settings.range_limit);
+        let handle = thread::spawn(move || {
+            let _lock = lock;
+            let download_limit = settings.active_download_limit();
+            let mut state = Manager {
+                db,
+                jobs,
+                history,
+                proxy,
+                client: None,
+                extra,
+                queue: VecDeque::new(),
+                workers: HashMap::new(),
+                shutdown: false,
+                settings,
+                destinations,
+                global: Bucket::new(download_limit.0),
+                download_limit,
+                waiting: HashMap::new(),
+            };
+            if delivery != Delivery::Headless {
+                report(Snapshot {
+                    changed: None,
+                    settings,
+                    destinations: state.destinations.clone(),
+                    history: state.history.clone(),
+                    proxy: state.proxy.clone(),
+                    saved: false,
+                    jobs: state.jobs.clone(),
+                    error: String::new(),
+                    created: None,
+                    finished: None,
+                });
+            }
+            loop {
+                let event = if let Some(delay) = state.next_wake() {
+                    match rx.recv_timeout(delay) {
+                        Ok(e) => e,
+                        Err(mpsc::RecvTimeoutError::Timeout) => Event::Tick,
+                        Err(_) => break,
+                    }
+                } else if let Ok(e) = rx.recv() {
+                    e
+                } else {
+                    break;
+                };
+                let saved = matches!(
+                    event,
+                    Event::Input(
+                        Command::Configure(_)
+                            | Command::Preferences(..)
+                            | Command::Options(..)
+                            | Command::Profile(..)
+                            | Command::Limit(..)
+                    )
+                );
+                let progress = match &event {
+                    Event::Progress(j) if delivery == Delivery::Incremental => Some(j.id.clone()),
+                    _ => None,
+                };
+                let read_only = matches!(
+                    &event,
+                    Event::Control(Control::List { .. } | Control::Status(_), _)
+                ) && delivery == Delivery::Incremental;
+                let mut created = None;
+                let finished = match &event {
+                    Event::Finish(job) => Some(job.id.clone()),
+                    _ => None,
+                };
+                let mut error = match state.handle(event) {
+                    Ok(id) => {
+                        created = id;
+                        String::new()
+                    }
+                    Err(e) => e,
+                };
+                let finished = finished.and_then(|id| {
+                    state
+                        .jobs
+                        .iter()
+                        .find(|j| j.id == id && matches!(j.phase, Phase::Done | Phase::Problem))
+                        .cloned()
+                        .map(Box::new)
+                });
+                if finished
+                    .as_ref()
+                    .is_some_and(|job| job.phase == Phase::Done)
+                {
+                    if delivery == Delivery::Headless {
+                        state.jobs.retain(|j| j.phase != Phase::Done);
+                    } else if let Err(e) = state.history(state.history.filter.clone()) {
+                        error = e;
+                    }
+                }
+                let due = state.wake_due() | state.refresh_download_limit();
+                state.offer_yield();
+                if !due
+                    && !state.shutdown
+                    && error.is_empty()
+                    && state.queue_candidate(None).is_none()
+                {
+                    if read_only {
+                        continue;
+                    }
+                    if let Some(id) = progress {
+                        if let Some(job) = state.jobs.iter().find(|j| j.id == id) {
+                            report(Snapshot {
+                                changed: Some(Box::new(job.clone())),
+                                jobs: Vec::new(),
+                                settings: state.settings,
+                                destinations: state.destinations.clone(),
+                                saved: false,
+                                history: History::default(),
+                                proxy: String::new(),
+                                error: String::new(),
+                                created: None,
+                                finished: None,
+                            });
+                        }
+                        continue;
+                    }
+                }
+                while let Some(pos) = state.queue_candidate(None) {
+                    let id = state.queue.remove(pos).unwrap();
+                    let Some(job) = state.jobs.iter_mut().find(|j| j.id == id) else {
+                        continue;
+                    };
+                    let selected = if job.host == "demo.ofdown.invalid"
+                        && job.url().as_deref() == Ok(sample::URL)
+                    {
+                        cached_client(&mut local, "direct")
+                    } else {
+                        cached_client(&mut state.client, &state.proxy)
+                    };
+                    let client = match selected {
+                        Ok(client) => client,
+                        Err(e) => {
+                            job.phase = Phase::Problem;
+                            job.message = e.clone();
+                            error = state.db.save(job).err().unwrap_or(e);
+                            continue;
+                        }
+                    };
+                    let db = match Db::open(&root) {
+                        Ok(db) => db,
+                        Err(e) => {
+                            job.phase = Phase::Problem;
+                            job.message = e.clone();
+                            error = e;
+                            continue;
+                        }
+                    };
+                    job.phase = Phase::Connecting;
+                    job.queue_position = 0;
+                    let (stop, rx) = watch::channel(false);
+                    let (yield_signal, bt_queue) = watch::channel(BtQueueSignal {
+                        options: state.settings.queue,
+                        allow_yield: false,
+                    });
+                    let limits = Limits {
+                        local: Bucket::new(job.limit_kib),
+                        global: state.global.clone(),
+                        #[cfg(feature = "bt")]
+                        bt_queue: Some(bt_queue),
+                    };
+                    #[cfg(not(feature = "bt"))]
+                    drop(bt_queue);
+                    state.workers.insert(
+                        id,
+                        Worker {
+                            stop,
+                            bucket: limits.local.clone(),
+                            yield_signal,
+                            protocol: job.protocol,
+                            host: job.host.clone(),
+                            probing: job.protocol == Protocol::Magnet,
+                        },
+                    );
+                    let mut j = job.clone();
+                    let events = events.clone();
+                    let handle = rt.handle().clone();
+                    let budget = state.extra.clone();
+                    rt.spawn_blocking(move || {
+                        let result = run_worker(&mut j, &db, |j| {
+                            handle.block_on(engine::run(
+                                j,
+                                &db,
+                                &client,
+                                budget,
+                                limits,
+                                rx,
+                                |progress| {
+                                    let _ = events
+                                        .try_send(Event::Progress(Box::new(progress.clone())));
+                                },
+                            ))
+                        });
+                        j.rate = 0.;
+                        j.lanes = 0;
+                        j.bt = None;
+                        j.bt_can_yield = false;
+                        match result {
+                            Ok(()) if j.phase != Phase::Done => {
+                                j.phase = Phase::Paused;
+                                j.message.clear()
+                            }
+                            Err(e) if j.phase != Phase::Done => {
+                                j.phase = Phase::Problem;
+                                j.message = e
+                            }
+                            Err(e) => j.message = e,
+                            _ => {}
+                        }
+                        let _ = events.send(Event::Finish(Box::new(j)));
+                    });
+                }
+                if state.shutdown && state.workers.is_empty() {
+                    break;
+                }
+                if !state.shutdown {
+                    state.update_positions();
+                    if delivery == Delivery::Headless {
+                        continue;
+                    }
+                    report(Snapshot {
+                        changed: None,
+                        history: state.history.clone(),
+                        proxy: state.proxy.clone(),
+                        settings: state.settings,
+                        destinations: state.destinations.clone(),
+                        saved: saved && error.is_empty(),
+                        jobs: state.jobs.clone(),
+                        error,
+                        created,
+                        finished,
+                    })
+                }
+            }
+        });
+        Ok(Self {
+            runtime,
+            root: data_folder,
+            tx,
+            thread: Some(handle),
+            initial_settings: settings,
+            initial_destinations,
+        })
+    }
+    pub fn initial_settings(&self) -> Settings {
+        self.initial_settings
+    }
+    pub fn initial_destinations(&self) -> Arc<SaveOptions> {
+        self.initial_destinations.clone()
+    }
+    /// Receives one explicitly selected browser link at a time, until shutdown.
+    pub fn listen(
+        &self,
+        accept: impl Fn(String, tokio::sync::oneshot::Sender<bool>) + Send + Sync + 'static,
+    ) -> Result<()> {
+        let _guard = self.runtime.enter();
+        let tx = self.tx.clone();
+        bridge::listen(&self.root, accept, move |cmd, reply| {
+            let _ = tx.try_send(Event::Control(cmd, reply));
+        })
+        .map_err(io)
+    }
+    pub async fn control(&self, cmd: Control) -> Answer {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .try_send(Event::Control(cmd, tx))
+            .map_err(|_| "任务管理器忙或已退出")?;
+        rx.await.map_err(|_| "任务管理器已退出")?
+    }
+    pub fn discovery(&self) -> Result<Discovery> {
+        Db::open(&self.root)?.discovery()
+    }
+    pub fn preview_feed(
+        &self,
+        draft: Discovery,
+        reply: impl FnOnce(Result<Discovery>) + Send + 'static,
+    ) {
+        self.runtime.spawn(async move {
+            reply(draft.refresh().await);
+        });
+    }
+    pub fn preview_torrent(
+        &self,
+        raw: String,
+        public: bool,
+        reply: impl FnOnce(Result<BtPreview>) + Send + 'static,
+    ) -> tokio::task::AbortHandle {
+        let root = self.root.clone();
+        self.runtime
+            .spawn(async move { reply(preview_bt(&root, &raw, public).await) })
+            .abort_handle()
+    }
+    pub fn send(&self, cmd: Command) {
+        let _ = self.tx.send(Event::Input(cmd));
+    }
+    pub fn shutdown(&mut self) {
+        if let Some(t) = self.thread.take() {
+            self.send(Command::Shutdown);
+            let _ = t.join();
+        }
+    }
+}
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.shutdown()
+    }
+}
+
+// A panic in a protocol backend must not leave a permanent queue slot
+// or prevent shutdown. Only trust the last durable state after unwinding.
+fn run_worker(job: &mut Job, db: &Db, work: impl FnOnce(&mut Job) -> Result<()>) -> Result<()> {
+    let original = job.clone();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(job))) {
+        Ok(result) => result,
+        Err(_) => {
+            *job = if let Some(mut stored) = db.get(&original.id) {
+                stored.key_dir = original.key_dir;
+                stored.order = original.order;
+                stored.limit_kib = original.limit_kib;
+                stored
+            } else {
+                original
+            };
+            if job.phase == Phase::Done
+                || (job.phase == Phase::Publishing && publication::recover(job))
+            {
+                return Ok(());
+            }
+            Err("传输组件意外退出，已保留上次确认的进度".into())
+        }
+    }
+}
+
+fn cached_client(existing: &mut Option<reqwest::Client>, proxy: &str) -> Result<reqwest::Client> {
+    if let Some(client) = existing {
+        return Ok(client.clone());
+    }
+    let client = engine::client(proxy)?;
+    *existing = Some(client.clone());
+    Ok(client)
+}
+
+struct Manager {
+    history: History,
+    proxy: String,
+    client: Option<reqwest::Client>,
+    extra: crate::limits::RangeBudget,
+    settings: Settings,
+    destinations: Arc<SaveOptions>,
+    global: Bucket,
+    download_limit: (u32, bool),
+    waiting: HashMap<String, Instant>,
+    db: Db,
+    jobs: Vec<Job>,
+    queue: VecDeque<String>,
+    workers: HashMap<String, Worker>,
+    shutdown: bool,
+}
+
+struct Worker {
+    stop: watch::Sender<bool>,
+    bucket: Bucket,
+    yield_signal: watch::Sender<BtQueueSignal>,
+    protocol: Protocol,
+    host: String,
+    probing: bool,
+}
+
+#[cfg(test)]
+#[test]
+fn unexpected_worker_exit_restores_durable_progress() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("data");
+    fs::create_dir(&state).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let db = Db::open(&state).unwrap();
+    let mut job = Job::prepare(sample::URL, "f.bin", root.path(), "", false, &state, |_| {
+        false
+    })
+    .unwrap();
+    job.order = 13;
+    job.limit_kib = 128;
+    db.save(&job).unwrap();
+    let result = run_worker(&mut job, &db, |j| {
+        j.bytes = 567;
+        j.phase = Phase::Running;
+        db.save(j)?;
+        j.bytes = 2048;
+        j.phase = Phase::Done;
+        std::panic::resume_unwind(Box::new(()))
+    });
+    assert!(result.is_err());
+    assert_eq!(
+        (job.bytes, job.phase, job.order, job.limit_kib),
+        (567, Phase::Running, 13, 128)
+    );
+    assert_eq!(job.url().unwrap(), sample::URL);
+}
+
+#[cfg(all(test, feature = "bt"))]
+#[test]
+fn queue_limits_and_manual_priority_respect_cooldown() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let profile = root.join("profile");
+    #[cfg(unix)]
+    platform::private_folder(&profile).unwrap();
+    #[cfg(windows)]
+    fs::create_dir(&profile).unwrap();
+    let magnet = "magnet:?xt=urn:btih:0011223344556677889900112233445566778899";
+    let mut running =
+        Job::prepare(magnet, "running.bin", root, "", false, &profile, |_| false).unwrap();
+    let mut queued =
+        Job::prepare(magnet, "queued.bin", root, "", false, &profile, |_| false).unwrap();
+    let http = Job::prepare(sample::URL, "sample.bin", root, "", false, &profile, |_| {
+        false
+    })
+    .unwrap();
+    running.phase = Phase::Running;
+    let id = running.id.clone();
+    let other = queued.id.clone();
+    let normal = http.id.clone();
+    let mut db = Db::open(&profile).unwrap();
+    db.insert_batch(std::slice::from_mut(&mut queued)).unwrap();
+    let mut state = Manager {
+        history: History::default(),
+        proxy: String::new(),
+        client: None,
+        extra: crate::limits::RangeBudget::new(4),
+        settings: Settings::default(),
+        destinations: Arc::default(),
+        global: Bucket::new(0),
+        download_limit: (0, false),
+        waiting: HashMap::new(),
+        db,
+        jobs: vec![running, queued, http],
+        queue: VecDeque::from([other.clone(), normal.clone()]),
+        workers: HashMap::from([(
+            id.clone(),
+            Worker {
+                stop: watch::channel(false).0,
+                bucket: Bucket::new(0),
+                yield_signal: watch::channel(BtQueueSignal::default()).0,
+                protocol: Protocol::Magnet,
+                host: String::new(),
+                probing: false,
+            },
+        )]),
+        shutdown: false,
+    };
+    state.settings.queue.bt_jobs = 1;
+    assert_eq!(state.queue_candidate(None), Some(1));
+    assert_eq!(state.queue_candidate(Some(&id)), Some(0));
+    state.settings.queue.bt_jobs = 2;
+    state.settings.queue.magnet_probes = 1;
+    state.workers.get_mut(&id).unwrap().probing = true;
+    assert_eq!(state.queue_candidate(None), Some(1));
+    state.workers.get_mut(&id).unwrap().probing = false;
+    assert_eq!(state.queue_candidate(None), Some(0));
+
+    state.queue.pop_front();
+    state.jobs[1].phase = Phase::RetryWait;
+    state.jobs[1].yielded = true;
+    state
+        .waiting
+        .insert(other.clone(), Instant::now() + Duration::from_secs(60));
+    state
+        .handle(Event::Input(Command::Prioritize(other.clone())))
+        .unwrap();
+    assert_eq!(state.queue.front(), Some(&other));
+    assert!(!state.waiting.contains_key(&other));
+    assert!(!state.jobs[1].yielded);
+    state.handle(Event::Input(Command::Toggle(other))).unwrap();
+    assert_eq!(state.jobs[1].phase, Phase::Paused);
+    assert_eq!(state.queue.front(), Some(&normal));
+    assert!(!state.wake_due());
+}
+
+impl Manager {
+    fn prepare_archive(&self, job: &mut Job) {
+        if job.protocol == Protocol::Torrent {
+            job.finish_torrent_in
+                .clone_from(&self.destinations.torrent_on_finish);
+        }
+    }
+
+    fn archive_on_add(&self, _job: &mut Job) {
+        #[cfg(feature = "bt")]
+        if _job.protocol == Protocol::Torrent
+            && let Some(dir) = &self.destinations.torrent_on_add
+            && let Err(err) = engine::bt::archive_input(_job, dir)
+        {
+            _job.archive_notice = format!("添加时种子副本未保存 · {err}");
+            let _ = self.db.save(_job);
+        }
+    }
+
+    fn control(&mut self, cmd: Control) -> Answer {
+        let id = match cmd {
+            Control::List { offset, count } => {
+                let rows = self.db.list(offset, count)?;
+                return Ok(rows
+                    .iter()
+                    .map(|stored| {
+                        Status::from(
+                            self.jobs
+                                .iter()
+                                .find(|j| j.id == stored.id)
+                                .unwrap_or(stored),
+                        )
+                    })
+                    .collect());
+            }
+            Control::Add {
+                input,
+                folder,
+                name,
+                sha256,
+                single,
+                at,
+            } => self
+                .handle(Event::Input(
+                    Command::Add {
+                        url: input,
+                        folder,
+                        name,
+                        expected: sha256,
+                        single,
+                    }
+                    .at(at),
+                ))?
+                .ok_or("未创建任务")?,
+            Control::AddBt {
+                input,
+                folder,
+                name,
+                sha256,
+                selection,
+                public,
+                paused,
+                at,
+            } => self
+                .handle(Event::Input(
+                    Command::AddBt {
+                        url: input,
+                        folder,
+                        name,
+                        expected: sha256,
+                        selection,
+                        public,
+                        paused,
+                    }
+                    .at(at),
+                ))?
+                .ok_or("未创建任务")?,
+            Control::AddHttp {
+                input,
+                folder,
+                name,
+                sha256,
+                range_limit,
+                at,
+            } => self
+                .handle(Event::Input(
+                    Command::AddHttp {
+                        url: input,
+                        folder,
+                        name,
+                        expected: sha256,
+                        range_limit,
+                    }
+                    .at(at),
+                ))?
+                .ok_or("未创建任务")?,
+            Control::Status(id) => id,
+            Control::Prioritize(id) => {
+                self.handle(Event::Input(Command::Prioritize(id.clone())))?;
+                self.update_positions();
+                id
+            }
+            Control::Pause(ref id) | Control::Resume(ref id) => {
+                let j = self.jobs.iter().find(|j| j.id == *id).ok_or("未找到任务")?;
+                let pause = matches!(cmd, Control::Pause(_));
+                match (pause, j.phase) {
+                    (
+                        true,
+                        Phase::Running
+                        | Phase::Queued
+                        | Phase::Connecting
+                        | Phase::RetryWait
+                        | Phase::Scheduled,
+                    ) if !j.needs_restart() => (),
+                    (false, Phase::Paused | Phase::Problem) => (),
+                    _ => return Err("该状态无法安全执行此操作".into()),
+                }
+                self.handle(Event::Input(Command::Toggle(id.clone())))?;
+                id.clone()
+            }
+        };
+        self.jobs
+            .iter()
+            .find(|j| j.id == id)
+            .map(Status::from)
+            .or_else(|| self.db.get(&id).as_ref().map(Status::from))
+            .map(|s| vec![s])
+            .ok_or_else(|| "未找到任务".into())
+    }
+    fn history(&mut self, filter: HistoryFilter) -> Result<()> {
+        let (history, done) = self.db.history(filter)?;
+        self.history = history;
+        self.jobs
+            .retain(|j| j.phase != Phase::Done || self.workers.contains_key(&j.id));
+        self.jobs.extend(
+            done.into_iter()
+                .filter(|j| !self.workers.contains_key(&j.id)),
+        );
+        self.jobs
+            .sort_unstable_by_key(|j| std::cmp::Reverse(j.order));
+        Ok(())
+    }
+    fn update_positions(&mut self) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let positions: HashMap<_, _> = self
+            .queue
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i + 1))
+            .collect();
+        for j in &mut self.jobs {
+            j.queue_position = positions.get(j.id.as_str()).copied().unwrap_or_default();
+        }
+    }
+    fn queue_candidate(&self, freed: Option<&str>) -> Option<usize> {
+        if self.shutdown
+            || self.queue.is_empty()
+            || self
+                .workers
+                .len()
+                .saturating_sub(usize::from(freed.is_some()))
+                >= self.settings.concurrent as usize
+        {
+            return None;
+        }
+        let active = self
+            .workers
+            .iter()
+            .filter(|(id, _)| freed != Some(id.as_str()))
+            .map(|(_, worker)| worker)
+            .collect::<Vec<_>>();
+        let bt = active.iter().filter(|w| w.protocol.p2p()).count();
+        let probes = active.iter().filter(|w| w.probing).count();
+        let options = self.settings.queue;
+        self.queue.iter().position(|id| {
+            let Some(job) = self.jobs.iter().find(|j| j.id == *id) else {
+                return true;
+            };
+            if job.protocol.p2p() {
+                (options.bt_jobs == 0 || bt < options.bt_jobs as usize)
+                    && (job.protocol != Protocol::Magnet || probes < options.magnet_probes as usize)
+            } else {
+                active
+                    .iter()
+                    .filter(|w| !w.protocol.p2p() && w.host == job.host)
+                    .count()
+                    < 2
+            }
+        })
+    }
+    fn offer_yield(&self) {
+        let selected = if !self.shutdown
+            && self.settings.queue.yield_slow
+            && self.download_limit.0 == 0
+            && !self.queue.is_empty()
+            && self.queue_candidate(None).is_none()
+        {
+            self.jobs
+                .iter()
+                .rev()
+                .find(|j| {
+                    j.phase == Phase::Running
+                        && j.bt_can_yield
+                        && j.limit_kib == 0
+                        && self.workers.contains_key(&j.id)
+                        && self.queue_candidate(Some(&j.id)).is_some()
+                })
+                .map(|j| j.id.as_str())
+        } else {
+            None
+        };
+        for (id, worker) in &self.workers {
+            if worker.protocol.p2p() {
+                let signal = BtQueueSignal {
+                    options: self.settings.queue,
+                    allow_yield: selected == Some(id.as_str()),
+                };
+                worker.yield_signal.send_if_modified(|old| {
+                    if signal == *old {
+                        return false;
+                    }
+                    *old = signal;
+                    true
+                });
+            }
+        }
+    }
+    fn refresh_download_limit(&mut self) -> bool {
+        let active = self.settings.active_download_limit();
+        if active == self.download_limit {
+            return false;
+        }
+        if active.0 != self.download_limit.0 {
+            self.global.change(active.0);
+        }
+        self.download_limit = active;
+        true
+    }
+    fn next_wake(&self) -> Option<Duration> {
+        if self.shutdown {
+            return None;
+        }
+        let retry = self.waiting.values().min().map(|next| {
+            next.saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(1))
+        });
+        let scheduled = self.jobs.iter().filter_map(|j| j.start_at).min().map(|at| {
+            let seconds = (at - chrono::Utc::now().timestamp()).clamp(0, 30);
+            Duration::from_secs(seconds as u64)
+        });
+        let rate = (self.settings.rate_plan.mode == RateMode::Schedule).then(|| {
+            use chrono::Timelike;
+            Duration::from_secs(u64::from(60 - chrono::Local::now().second()))
+        });
+        retry.into_iter().chain(scheduled).chain(rate).min()
+    }
+    fn wake_due(&mut self) -> bool {
+        let mut changed = false;
+        let now = Instant::now();
+        let time = chrono::Utc::now().timestamp();
+        for job in self.jobs.iter_mut().rev() {
+            if !self.shutdown
+                && job.phase == Phase::Scheduled
+                && job.start_at.is_some_and(|at| at <= time)
+            {
+                job.phase = Phase::Queued;
+                job.start_at = None;
+                self.queue.push_back(job.id.clone());
+                changed = true;
+            }
+            if let Some(at) = self.waiting.get(&job.id) {
+                if *at <= now {
+                    self.waiting.remove(&job.id);
+                    job.phase = Phase::Queued;
+                    job.yielded = false;
+                    job.remaining = 0;
+                    job.message.clear();
+                    self.queue.push_back(job.id.clone());
+                    changed = true;
+                } else {
+                    let remaining = (*at - now).as_secs() + 1;
+                    changed |= job.remaining != remaining;
+                    job.remaining = remaining;
+                }
+            }
+        }
+        changed
+    }
+    fn handle(&mut self, event: Event) -> Result<Option<String>> {
+        let (event, start_at) = match event {
+            Event::Input(Command::Scheduled { at, task })
+                if matches!(
+                    *task,
+                    Command::Add { .. }
+                        | Command::AddHttp { .. }
+                        | Command::AddBt { .. }
+                        | Command::PublicMagnet { .. }
+                        | Command::Batch { .. }
+                ) =>
+            {
+                if at <= chrono::Utc::now().timestamp() {
+                    return Err("开始时间已过，请重新设置".into());
+                }
+                (Event::Input(*task), Some(at))
+            }
+            other => (other, None),
+        };
+        match event {
+            Event::Input(Command::Scheduled { .. }) => return Err("仅新任务可以设置时间".into()),
+            Event::Input(Command::History(filter)) => self.history(filter)?,
+            Event::Input(Command::Bulk(action, ids)) => {
+                let ids: std::collections::HashSet<_> = ids.into_iter().collect();
+                let eligible: Vec<_> = self
+                    .jobs
+                    .iter()
+                    .rev()
+                    .filter(|j| ids.contains(&j.id) && action.accepts(j))
+                    .map(|j| j.id.clone())
+                    .collect();
+                if action == Bulk::Clear {
+                    self.db.remove_history(&eligible)?;
+                    self.history(self.history.filter.clone())?;
+                } else {
+                    for id in eligible {
+                        self.handle(Event::Input(Command::Toggle(id)))?;
+                    }
+                }
+            }
+            Event::Control(cmd, reply) => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.control(cmd));
+                }
+            }
+            Event::Tick => {}
+            Event::Input(Command::Configure(settings)) => {
+                self.db.configure(settings, &self.proxy)?;
+                self.settings = settings;
+                self.extra.change(settings.range_limit);
+            }
+            Event::Input(
+                command @ (Command::Preferences(..) | Command::Options(..) | Command::Profile(..)),
+            ) => {
+                let (settings, proxy, bt, destinations) = match command {
+                    Command::Options(settings, proxy, bt) => (settings, proxy, Some(*bt), None),
+                    Command::Preferences(settings, proxy) => (settings, proxy, None, None),
+                    Command::Profile(settings, proxy, bt, paths) => {
+                        (settings, proxy, bt.map(|item| *item), Some(*paths))
+                    }
+                    _ => unreachable!(),
+                };
+                let proxy = proxy.trim();
+                let client = engine::client(proxy)?;
+                self.db
+                    .configure_profile(settings, proxy, bt, destinations.as_ref())?;
+                self.client = Some(client);
+                self.proxy = proxy.into();
+                self.settings = settings;
+                if let Some(paths) = destinations {
+                    self.destinations = Arc::new(paths);
+                }
+                self.extra.change(settings.range_limit);
+            }
+            Event::Input(Command::Limit(id, kib)) => {
+                if kib > 1_048_576 {
+                    return Err("限速不能超过 1048576 KiB/s".into());
+                }
+                let job = self
+                    .jobs
+                    .iter_mut()
+                    .find(|j| j.id == id)
+                    .ok_or("任务不存在")?;
+                if job.phase == Phase::Done {
+                    return Err("任务已完成".into());
+                }
+                self.db.set_limit(&id, kib)?;
+                job.limit_kib = kib;
+                if let Some(worker) = self.workers.get(&id) {
+                    worker.bucket.change(kib)
+                }
+            }
+            Event::Input(Command::Batch {
+                urls,
+                folder,
+                single,
+            }) => {
+                let mut jobs: Vec<Job> = Vec::new();
+                for url in batch_urls(&urls)? {
+                    let mut j = Job::prepare_with_layout(
+                        &url,
+                        "",
+                        &folder,
+                        if url == sample::URL { sample::HASH } else { "" },
+                        self.settings
+                            .categorize
+                            .then_some(self.destinations.category_group.as_str()),
+                        self.db.root(),
+                        |path| {
+                            self.jobs
+                                .iter()
+                                .chain(&jobs)
+                                .any(|other| other.phase != Phase::Done && other.target() == path)
+                        },
+                    )?;
+                    j.single = single;
+                    j.schedule(start_at);
+                    self.prepare_archive(&mut j);
+                    jobs.push(j);
+                }
+                self.db.insert_batch(&mut jobs)?;
+                for job in &mut jobs {
+                    self.archive_on_add(job);
+                }
+                let first = jobs.first().map(|j| j.id.clone());
+                if start_at.is_none() {
+                    self.queue.extend(jobs.iter().map(|j| j.id.clone()));
+                }
+                self.jobs.splice(0..0, jobs.into_iter().rev());
+                return Ok(first);
+            }
+            Event::Input(Command::Shutdown) => {
+                self.shutdown = true;
+                self.waiting.clear();
+                for worker in self.workers.values() {
+                    let _ = worker.stop.send(true);
+                }
+                for j in &mut self.jobs {
+                    if matches!(j.phase, Phase::Queued | Phase::RetryWait) {
+                        j.phase = Phase::Paused;
+                        self.db.save(j)?
+                    }
+                }
+            }
+            Event::Input(
+                command @ (Command::Add { .. }
+                | Command::AddHttp { .. }
+                | Command::AddBt { .. }
+                | Command::PublicMagnet { .. }),
+            ) => {
+                let range_limit = match &command {
+                    Command::AddHttp { range_limit, .. } if (2..=32).contains(range_limit) => {
+                        *range_limit
+                    }
+                    Command::AddHttp { .. } => return Err("任务分段上限必须是 2–32".into()),
+                    _ => 0,
+                };
+                let (single, url, name, folder, expected, public_magnet, paused, selection) =
+                    match command {
+                        Command::PublicMagnet {
+                            url,
+                            name,
+                            folder,
+                            expected,
+                        } => (false, url, name, folder, expected, true, false, None),
+                        Command::Add {
+                            single,
+                            url,
+                            name,
+                            folder,
+                            expected,
+                        } => (single, url, name, folder, expected, false, false, None),
+                        Command::AddHttp {
+                            url,
+                            name,
+                            folder,
+                            expected,
+                            ..
+                        } => (false, url, name, folder, expected, false, false, None),
+                        Command::AddBt {
+                            url,
+                            name,
+                            folder,
+                            expected,
+                            selection,
+                            public,
+                            paused,
+                        } => (
+                            false,
+                            url,
+                            name,
+                            folder,
+                            expected,
+                            public,
+                            paused,
+                            Some(selection),
+                        ),
+                        _ => unreachable!(),
+                    };
+                let mut j = Job::prepare_with_layout(
+                    &url,
+                    &name,
+                    &folder,
+                    &expected,
+                    self.settings
+                        .categorize
+                        .then_some(self.destinations.category_group.as_str()),
+                    self.db.root(),
+                    |p| {
+                        self.jobs
+                            .iter()
+                            .any(|other| other.phase != Phase::Done && other.target() == p)
+                    },
+                )?;
+                if public_magnet && j.protocol != Protocol::Magnet {
+                    return Err("仅公开磁力链接可使用此选项".into());
+                }
+                if range_limit != 0 && j.protocol != Protocol::Http {
+                    return Err("任务分段上限仅适用于 HTTP(S) 文件".into());
+                }
+                j.public_magnet = public_magnet;
+                j.single = single;
+                j.range_limit = range_limit;
+                if let Some(mut selection) = selection {
+                    if !j.protocol.p2p()
+                        || selection.info_hash.len() != 40
+                        || !selection.info_hash.bytes().all(|b| b.is_ascii_hexdigit())
+                        || selection.files.is_empty()
+                        || selection.files.len() > 20_000
+                        || selection.files.iter().any(|&id| id >= 20_000)
+                    {
+                        return Err("BT 文件选项无效，请重新读取种子清单".into());
+                    }
+                    selection.files.sort_unstable();
+                    selection.files.dedup();
+                    j.resource = selection.info_hash.to_ascii_lowercase();
+                    j.bt_files = Some(selection.files);
+                }
+                if paused {
+                    if start_at.is_some() {
+                        return Err("仅添加与定时开始不能同时使用".into());
+                    }
+                    j.phase = Phase::Paused;
+                }
+                j.schedule(start_at);
+                self.prepare_archive(&mut j);
+                self.db.insert_batch(std::slice::from_mut(&mut j))?;
+                self.archive_on_add(&mut j);
+                let id = j.id.clone();
+                self.jobs.insert(0, j);
+                if start_at.is_none() && !paused {
+                    self.queue.push_back(id.clone());
+                }
+                return Ok(Some(id));
+            }
+            Event::Input(Command::SetPublicMagnet(id, enabled)) => {
+                let job = self
+                    .jobs
+                    .iter_mut()
+                    .find(|j| j.id == id)
+                    .ok_or("任务不存在")?;
+                if !job.can_change_magnet_sources() || self.workers.contains_key(&id) {
+                    return Err("仅可修改已暂停或需处理的非私有磁力任务".into());
+                }
+                let mut updated = job.clone();
+                updated.public_magnet = enabled;
+                self.db.save(&updated)?;
+                *job = updated;
+            }
+            Event::Input(Command::SetSingle(id, single)) => {
+                if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id)
+                    && matches!(j.phase, Phase::Paused | Phase::Problem)
+                    && !self.workers.contains_key(&id)
+                {
+                    let mut updated = j.clone();
+                    updated.single = single;
+                    self.db.save(&updated)?;
+                    *j = updated;
+                }
+            }
+            Event::Input(Command::Prioritize(id)) => {
+                if let Some(pos) = self.queue.iter().position(|key| *key == id) {
+                    self.queue.remove(pos);
+                } else if let Some(job) = self
+                    .jobs
+                    .iter_mut()
+                    .find(|j| j.id == id && j.phase == Phase::RetryWait && j.yielded)
+                {
+                    self.waiting.remove(&id);
+                    job.phase = Phase::Queued;
+                    job.yielded = false;
+                    job.message.clear();
+                    job.remaining = 0;
+                } else {
+                    return Err("可优先启动排队或让位等待的任务".into());
+                }
+                self.queue.push_front(id);
+            }
+            Event::Input(Command::Toggle(id)) => {
+                let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) else {
+                    return Ok(None);
+                };
+                if let Some(worker) = self.workers.get(&id) {
+                    job.phase = Phase::Pausing;
+                    job.rate = 0.;
+                    job.bt = None;
+                    let _ = worker.stop.send(true);
+                } else if matches!(
+                    job.phase,
+                    Phase::Queued | Phase::RetryWait | Phase::Scheduled
+                ) {
+                    job.start_at = None;
+                    job.queue_position = 0;
+                    self.waiting.remove(&id);
+                    job.message.clear();
+                    self.queue.retain(|x| *x != id);
+                    job.phase = Phase::Paused;
+                    job.yielded = false;
+                    job.remaining = 0;
+                    self.db.save(job)?;
+                } else if matches!(job.phase, Phase::Paused | Phase::Problem) {
+                    if job.needs_restart() {
+                        return Err("此来源不支持安全续传。请新建下载，原任务会保留".into());
+                    }
+                    job.phase = Phase::Queued;
+                    job.attempts = 0;
+                    job.yield_count = 0;
+                    job.message.clear();
+                    self.db.save(job)?;
+                    self.queue.push_back(id);
+                }
+            }
+            Event::Input(Command::Remove(id)) => {
+                if self.workers.contains_key(&id) {
+                    return Err("请先暂停下载".into());
+                }
+                if let Some(job) = self.jobs.iter().find(|j| j.id == id) {
+                    let done = job.phase == Phase::Done;
+                    engine::clean(job)?;
+                    self.db.remove(&id)?;
+                    self.jobs.retain(|j| j.id != id);
+                    self.queue.retain(|x| *x != id);
+                    self.waiting.remove(&id);
+                    if done {
+                        self.history(self.history.filter.clone())?;
+                    }
+                }
+            }
+            Event::Progress(j) => {
+                if matches!(j.phase, Phase::Checking | Phase::Running)
+                    && let Some(worker) = self.workers.get_mut(&j.id)
+                {
+                    worker.probing = false;
+                }
+                if let Some(job) = self.jobs.iter_mut().find(|x| x.id == j.id)
+                    && job.phase != Phase::Pausing
+                {
+                    let limit = job.limit_kib;
+                    *job = *j;
+                    job.limit_kib = limit;
+                }
+            }
+            Event::Finish(j) => {
+                self.workers.remove(&j.id);
+                if let Some(job) = self.jobs.iter_mut().find(|x| x.id == j.id) {
+                    let limit = job.limit_kib;
+                    let pausing = job.phase == Phase::Pausing;
+                    *job = *j;
+                    job.limit_kib = limit;
+                    if job.yielded {
+                        if job.phase == Phase::Paused && !self.shutdown && !pausing {
+                            let delay = [5, 15, 30, 60][usize::from(job.yield_count.min(3))];
+                            job.yield_count = job.yield_count.saturating_add(1);
+                            job.phase = Phase::RetryWait;
+                            job.remaining = delay;
+                            job.message = "BT 传输已让出并发位置，分块进度已保存".into();
+                            self.waiting.insert(
+                                job.id.clone(),
+                                Instant::now() + Duration::from_secs(delay),
+                            );
+                        } else {
+                            job.yielded = false;
+                        }
+                    }
+                    if job.phase == Phase::Problem
+                        && let Some(minimum) = job.retry_after
+                        && !job.needs_restart()
+                        && !job.eof
+                    {
+                        if self.shutdown || pausing {
+                            job.phase = Phase::Paused;
+                        } else if job.attempts < self.settings.retries {
+                            let delay = [2, 5, 15, 30, 60][job.attempts as usize].max(minimum);
+                            job.attempts += 1;
+                            job.phase = Phase::RetryWait;
+                            self.waiting.insert(
+                                job.id.clone(),
+                                Instant::now() + Duration::from_secs(delay),
+                            );
+                        }
+                    }
+                    self.db.save(job)?;
+                }
+            }
+        }
+        Ok(None)
+    }
+}

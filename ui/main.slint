@@ -1,0 +1,955 @@
+import { ListView, ScrollView, AboutSlint, Palette } from "std-widgets.slint";
+
+export struct Task {
+    change-magnet: bool, public-magnet: bool,
+    transfer: string, manual: bool, limit: string, http: bool, when: string, kind: string, queued: bool, prioritize: bool,
+    key: string, name: string, host: string, place: string,
+    caption: string, size: string, speed: string, eta: string, state: string,
+    ratio: float, percent: string, group: int, action: string,
+    note: string, resume: string, check: string, icon: string, peers: string,
+}
+export struct Filter { name: string, icon: string, count: int }
+export struct TorrentRow { key: string, name: string, bytes: string, folder: bool, checked: bool }
+global Ink {
+    in-out property <bool> windows;
+    out property <string> font: windows ? "Microsoft YaHei UI" : "";
+    in-out property <bool> dark: false;
+    out property <color> bg: dark ? #151515 : #ffffff;
+    out property <color> fg: dark ? #fafafa : #111111;
+    out property <color> muted: dark ? #bcbcbc : #595959;
+    out property <color> line: dark ? #414141 : #dedede;
+    out property <color> soft: dark ? #262626 : #f3f3f3;
+}
+component Label inherits Text { x: 0; width: 100%; horizontal-alignment: left;
+    color: Ink.fg;
+    font-size: 14px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+component Hint inherits Label {
+    color: Ink.muted;
+    font-size: 12px;
+}
+component Glyph inherits Label {
+    font-family: Ink.windows ? "Segoe MDL2 Assets" : "";
+    font-size: 17px;
+    horizontal-alignment: center;
+}
+component FileMark inherits Rectangle {
+    in property <string> extension;
+    width:26px; height:30px;
+    Path {
+        x:1px; y:1px; width:24px; height:28px;
+        stroke:Ink.fg; stroke-width:1.2px;
+        commands:"M 0 0 L 16 0 L 24 8 L 24 28 L 0 28 Z M 16 0 L 16 8 L 24 8";
+    }
+    Label { y:10px; height:15px; horizontal-alignment:center; font-size:root.extension=="!" ? 14px : root.extension.character-count > 3 ? 8px : 9px;
+        font-weight:700; text:root.extension; }
+}
+component Btn inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary;
+    in property <bool> outline;
+    in property <bool> enabled: true;
+    in property <bool> symbol;
+    in property <bool> left-align;
+    callback clicked();
+    height: 38px; border-radius: 3px;
+    background: !enabled ? Ink.soft : hit.pressed ? Ink.muted : primary ? Ink.fg : hit.has-hover ? Ink.soft : transparent;
+    border-width: outline || keys.has-focus ? 1px : 0px;
+    border-color: keys.has-focus ? Ink.fg : Ink.line;
+    Label {
+        x: root.left-align ? 10px : 0px; width: parent.width - self.x;
+        text: root.label; color: !root.enabled ? Ink.muted : root.primary || hit.pressed ? Ink.bg : Ink.fg;
+        font-size: root.symbol ? 18px : 14px;
+        font-family: root.symbol && Ink.windows ? "Segoe MDL2 Assets" : Ink.font;
+        horizontal-alignment: root.left-align ? left : center; font-weight: root.primary ? 600 : 400;
+    }
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    hit := TouchArea { enabled: root.enabled; mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+component Field inherits Rectangle {
+    in-out property <string> value <=> input.text;
+    in property <string> hint;
+    in property <bool> enabled: true;
+    callback edited();
+    callback accepted();
+    out property <bool> editing: input.has-focus;
+    forward-focus: input;
+    height: 38px; border-radius: 3px;
+    border-width: 1px; border-color: input.has-focus ? Ink.fg : Ink.muted;
+    clip: true;
+    if root.value == "": Hint { x: 12px; width: parent.width - 20px; text: root.hint; font-size: 13px; }
+    input := TextInput {
+        x: 11px; width: parent.width - 22px; height: parent.height;
+        font-size: 14px; color: Ink.fg; selection-background-color: Ink.fg; selection-foreground-color: Ink.bg;
+        enabled: root.enabled; single-line: true; vertical-alignment: center;
+        edited => { root.edited(); }
+        accepted => { root.accepted(); }
+    }
+}
+component Fact inherits Rectangle {
+    in property <string> title;
+    in property <string> value;
+    height: 31px;
+    Hint { width: 66px; text: root.title; }
+    Label { x: 66px; width: parent.width - 66px; horizontal-alignment: right; font-size: 13px; text: root.value; }
+}
+component Rule inherits Rectangle { height: 1px; background: Ink.line; }
+component Preference inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled;
+    in-out property <bool> checked;
+    height: 42px;
+    Label { width: parent.width - 80px; text: root.label; }
+    Btn {
+        x: parent.width - 60px; width: 60px; height: 30px;
+        label: root.checked ? "开" : "关";
+        outline: true; primary: root.checked; enabled: root.enabled;
+        accessible-label: root.label + " " + self.label;
+        clicked => { root.checked = !root.checked; }
+    }
+}
+
+component TrackerList inherits Rectangle {
+    in-out property <string> value;
+    in property <string> hint;
+    in property <bool> readonly;
+    in property <bool> enabled: true;
+    border-width: 1px;
+    border-radius: 3px;
+    border-color: input.has-focus ? Ink.fg : root.readonly ? Ink.line : Ink.muted;
+    if root.value == "": Hint { x:11px; y:9px; width:parent.width - 22px; height:42px; wrap:word-wrap; vertical-alignment:top; text:root.hint; }
+    scroll := ScrollView {
+        x:10px; y:9px; width:parent.width - 20px; height:parent.height - 18px;
+        content-width:self.visible-width;
+        content-height:max(self.visible-height,input.preferred-height);
+        input := TextInput {
+            text <=> root.value;
+            single-line:false; read-only:root.readonly;
+            enabled:root.enabled; font-size:13px; wrap:char-wrap; vertical-alignment:top;
+            color:Ink.fg; page-height:scroll.visible-height;
+            selection-background-color:Ink.fg; selection-foreground-color:Ink.bg;
+            cursor-position-changed(p)=>{
+                if p.y + scroll.content-y < 0px {
+                    scroll.content-y = -p.y;
+                } else if p.y + scroll.content-y + 22px > scroll.visible-height {
+                    scroll.content-y = min(0px,scroll.visible-height - p.y - 22px);
+                }
+            }
+        }
+    }
+}
+
+component RateChart inherits Rectangle {
+    in property <[float]> samples;
+    in property <int> count;
+    clip:true;
+    Rule { y:0px; }
+    Rule { y:parent.height/2; }
+    Rule { y:parent.height - 1px; }
+    for sample[i] in root.samples: Rectangle {
+        x: i * (root.width - 6px) / 29 + 3px; y:0;
+        width:(root.width - 6px) / 29; height:root.height;
+        visible: i >= 30 - root.count;
+        if i<29: Path {
+            // All segments must use the same ordinate. Auto-fitting each
+            // segment separately would break the curve at every sample.
+            x:0; y:0; fit:preserve; stroke:Ink.fg; stroke-width:2px;
+            MoveTo { x:0; y:(root.height / 1px - 6) * (1 - sample) + 3; }
+            LineTo { x:(root.width / 1px - 6) / 29; y:(root.height / 1px - 6) * (1 - root.samples[min(29,i+1)]) + 3; }
+        }
+        if i==29: Rectangle {
+            width:6px; height:6px; border-radius:3px; background:Ink.fg;
+            x:-3px; y:(parent.height - 6px) * (1 - sample);
+        }
+    }
+}
+
+export component App inherits Window {
+    title: "OFDown  ·  " + root.version;
+    icon: @image-url("../browser/extension/icon.png");
+    in property <string> version;
+    in property <string> shortcut-key: "Ctrl";
+    in property <string> build-info;
+    in-out property <bool> windows <=> Ink.windows;
+    in-out property <bool> categorize;
+    in property <bool> windows-desktop;
+    in-out property <string> default-folder;
+    in-out property <string> archive-group;
+    in-out property <string> torrent-add-folder;
+    in-out property <string> torrent-done-folder;
+    in-out property <string> recent-limit;
+    in property <[string]> recent-folders;
+    in-out property <int> recent-return: 1;
+    in-out property <bool> double-pause;
+    in-out property <bool> double-reveal;
+    in-out property <bool> start-minimized;
+    in-out property <int> close-mode;
+    in-out property <bool> tray-always;
+    in-out property <bool> tray-hint;
+    in-out property <bool> prevent-sleep;
+    in-out property <string> login-status;
+    in-out property <string> association-status;
+    pure callback destination-preview(string, string, string) -> string;
+    in-out property <string> kind;
+    in-out property <bool> scheduled;
+    in-out property <string> start-time;
+    in-out property <int> proxy-mode;
+    in-out property <string> proxy;
+    in-out property <int> section;
+    in property <bool> bt-enabled;
+    in-out property <bool> public-magnet;
+    in-out property <int> dht-mode;
+    in-out property <bool> local-peers;
+    in-out property <string> manual-trackers;
+    in-out property <bool> subscribe;
+    in-out property <string> feed-url;
+    in-out property <string> feed-cache;
+    in-out property <string> feed-info;
+    in-out property <bool> refreshing;
+    in-out property <int> request-id;
+    in property <[TorrentRow]> torrent-rows;
+    in-out property <string> torrent-query;
+    in property <string> torrent-folder;
+    in property <string> torrent-name;
+    in property <string> torrent-summary;
+    in property <bool> torrent-ready;
+    in property <bool> torrent-visible;
+    in property <bool> torrent-loading;
+    in property <[float]> trend;
+    in property <int> trend-count;
+    in property <string> peak-rate;
+    in property <string> bt-diagnosis;
+    in property <string> bt-received;
+    in property <string> bt-sources;
+    in property <string> bt-counts;
+    in property <string> bt-guidance;
+    in-out property <int> history-page: 1;
+    in-out property <int> history-pages: 1;
+    in-out property <string> source-hint;
+    in-out property <string> protocol;
+    in-out property <int> pause-count;
+    in-out property <int> resume-count;
+    in-out property <int> retry-count;
+    in-out property <int> clear-count;
+    private property <bool> show-pager: root.history-pages > 1 && (root.selected-filter==0 || root.selected-filter==4);
+    private property <bool> has-search: root.query!="" || root.kind!="";
+    private property <bool> search-pending;
+    private property <bool> popup: root.modal>=6 && root.modal<=8;
+    private property <length> tools-x: root.width - root.inspector - root.gap;
+    public function scroll-to(index: int) {
+        if index<=0 { tasks.content-y=0; }
+        else if tasks.content-y + index*79px < 0px { tasks.content-y = -index*79px; }
+        else if tasks.content-y + (index+1)*79px > tasks.visible-height { tasks.content-y = min(0px,tasks.visible-height - (index+1)*79px); }
+    }
+    search-delay := Timer {
+        running:root.search-pending;interval:150ms;
+        triggered=>{root.search-pending=false;root.execute("filter","");}
+    }
+    changed modal=>{ if root.modal==0 { shortcuts.focus(); } }
+    
+    in-out property <bool> notify;
+    in-out property <bool> reveal;
+    in-out property <string> speed-limit;
+    in-out property <string> slots;
+    in-out property <string> range-limit;
+    in-out property <string> retries;
+    in-out property <string> bt-slots;
+    in-out property <string> probe-slots;
+    in-out property <bool> yield-slow;
+    in-out property <string> slow-seconds;
+    in-out property <string> slow-kib;
+    in-out property <int> rate-mode;
+    in-out property <string> alternate-kib;
+    in-out property <string> rate-from;
+    in-out property <string> rate-until;
+    in-out property <string> batch-text;
+    in-out property <string> global-caption;
+    in-out property <string> limit-name;
+    private property <length> menu-x;
+    private property <length> menu-y;
+    private property <string> menu-key;
+    changed current => {
+        if (root.modal==6 || root.modal==10) && root.current.key!=root.menu-key { root.modal=0; }
+        if root.modal==10 && root.current.peers=="" {root.modal=0;}
+    }
+    private property <bool> magnet-form: root.bt-enabled && root.protocol=="磁力链接";
+    private property <bool> edit-links: root.modal == 1 || root.modal == 4;
+    public function open-batch(){root.scheduled=false;root.modal=4;batch-input.focus();}
+    in-out property <bool> single: false;
+    preferred-width: 1230px; preferred-height: 744px;
+    min-width: 900px; min-height: 560px;
+    default-font-family: Ink.font;
+    background: Ink.bg;
+    in-out property <bool> dark <=> Ink.dark;
+    in property <[Task]> rows;
+    in property <[Filter]> filters;
+    in property <Task> current;
+    in-out property <int> selected-filter;
+    in-out property <bool> oldest;
+    in-out property <string> query;
+    in-out property <string> url;
+    in-out property <string> filename;
+    in-out property <string> folder;
+    in-out property <string> checksum;
+    in-out property <string> task-ranges;
+    in-out property <string> info;
+    in-out property <string> summary;
+    in-out property <string> disk;
+    in-out property <bool> busy;
+    in-out property <int> modal;
+    in-out property <string> warning;
+    in-out property <string> confirm-title;
+    in-out property <string> confirm-label;
+    in-out property <string> confirm-body;
+    callback execute(string,string); callback refresh();
+    private property <length> side: root.width < 1100px ? 148px : 182px;
+    private property <length> inspector: root.width < 1100px ? 244px : 298px;
+    private property <length> gap: root.width < 1100px ? 16px : 25px;
+    private property <length> compact: root.height < 676px ? 116px : 0px; private property <bool> free: root.modal == 0;
+    public function new-task(){
+        root.scheduled=false; root.public-magnet=false; root.modal=1; root.warning=""; root.busy=false;
+        link.focus();
+    }
+    public function focus-search(){ search.focus(); }
+    forward-focus: shortcuts;
+    shortcuts := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape && !root.busy {
+                if root.modal==11 { root.execute("torrent-back",""); }
+                else if root.modal==12 { root.modal=root.recent-return; }
+                else { root.modal=0; shortcuts.focus(); }
+                return accept;
+            }
+            if root.free && !search.editing && root.current.key!="" {
+                if e.text==Key.DownArrow { root.execute("next",""); return accept; }
+                if e.text==Key.UpArrow { root.execute("previous",""); return accept; }
+                if e.text==" " && root.current.action!="" { root.execute("act",root.current.key);return accept; }
+                if e.text==Key.Delete && root.current.group!=1 { root.execute("remove",root.current.key);return accept; }
+            }
+            if root.free && (e.modifiers.control || e.modifiers.meta) {
+                if e.text == "n" { root.execute("new",""); return accept; }
+                if e.text == "k" { search.focus(); return accept; }
+                if e.text == "v" { root.execute("paste",""); return accept; }
+            }
+            return reject;
+        }
+        Rectangle {
+            y: 0; height: 70px;
+            Rectangle {
+                x: 24px; y: 19px; width: 32px; height: 32px; background: Ink.fg;
+                Glyph { text: Ink.windows ? "\u{e896}" : "↓"; color: Ink.bg; font-size: 21px; }
+            }
+            Label { x: 66px; width: 150px; font-family: Ink.windows ? "Segoe UI" : ""; text: "OFDown"; font-size: 25px; font-weight: 800; }
+            TouchArea { x: 18px; width: 158px; y: 12px; height: 46px; enabled:root.free;
+                mouse-cursor:pointer; clicked=>{root.modal=9;} }
+            Btn { x: parent.width - 663px; y: 16px; width: 86px; label: "粘贴链接";
+                enabled: root.free; clicked => { root.execute("paste",""); } }
+            Btn { x: parent.width - 575px; y: 16px; width: 62px; label: "设置";
+                enabled: root.free; clicked => {root.execute("settings","");} }
+            Btn { x: parent.width - 505px; y: 16px; width: 66px; label: "批量"; outline:true;
+                enabled: root.free; clicked => {root.execute("batch","");} }
+            search := Field {
+                width: 228px; x: parent.width - 431px; y: 16px;
+                hint: "搜索文件名                      " + root.shortcut-key + " K"; value <=> root.query; enabled: root.free;
+                edited => { root.search-pending=true; search-delay.restart(); }
+                accepted=>{root.search-pending=false;root.execute("filter","");shortcuts.focus();}
+            }
+            Btn { x: parent.width - 191px; y: 16px; width: 40px; symbol: true; label: Ink.windows ? "\u{e793}" : "◐"; accessible-label:"切换明暗主题";
+                enabled: root.free; clicked => { root.dark = !root.dark; root.execute("theme",""); } }
+            Btn { x: parent.width - 137px; y: 16px; width: 113px; primary: true; label: "＋ 新建下载";
+                enabled: root.free; clicked => {root.execute("new","");} }
+            Rule { y: parent.height - 1px; background: Ink.fg; }
+        }
+        Rectangle {
+            y: 70px; height: parent.height - 110px; x: 0; width: root.side;
+            Hint { x: 24px; y: 27px; height: 20px; text:"任务管理"; }
+            for f[i] in root.filters: Rectangle {
+                x: 12px; y: 62px + i*(root.compact == 0px ? 46px : 43px); width: parent.width - 24px; height: 42px;
+                property <bool> chosen: root.selected-filter == i;
+                background: chosen ? Ink.fg : icon-hit.has-hover ? Ink.soft : transparent;
+                border-radius: 3px;
+                Glyph { x: root.width < 1100px ? 6px : 11px; width: 20px; text: f.icon; font-size: 15px; color: parent.chosen ? Ink.bg : Ink.fg; }
+                Label { x: root.width < 1100px ? 34px : 41px; width: 58px; text: f.name; color: parent.chosen ? Ink.bg : Ink.fg; }
+                Label { x: parent.width - 48px; width: 40px; font-size: root.width < 1100px ? 11px : 12px; horizontal-alignment: right;
+                    text: f.count>=10000 && root.width < 1100px ? floor(f.count / 10000) + "万" : "" + f.count; color: parent.chosen ? Ink.bg : Ink.fg; }
+                icon-hit := TouchArea { enabled: root.free; mouse-cursor: pointer;
+                    clicked => { root.selected-filter=i; root.execute("filter",""); } }
+            }
+            Btn { y: parent.height - 137px; x: 10px; width: parent.width - 20px; label: "本地试下载"; enabled: root.free; clicked => {root.execute("sample","");} } Hint { x: 20px; y: parent.height - 88px; width: parent.width - 36px; height: 24px; text: root.disk; }
+            Btn { x: 14px; width: parent.width - 28px; y: parent.height - 58px; label: "保存进度并退出"; enabled: root.free;
+                clicked => { root.execute("exit",""); } }
+            Rectangle { width: 1px; x: parent.width - 1px; background: Ink.line; }
+        }
+        Rectangle {
+            y: 70px; height: parent.height - 110px; x: root.side + root.gap;
+            width: parent.width - root.side - root.inspector - root.gap*2;
+            Label { x: 0; y: 23px; height: 40px; width: 200px; font-size: 26px; font-weight: 700;
+                text: root.filters[root.selected-filter].name; }
+            Hint { x: 115px; y: 27px; height: 17px; width:60px; text: root.filters[root.selected-filter].count; }
+            Btn { x:parent.width - 282px; width:86px; y:23px; label:root.kind==""?"类型  ∨":root.kind + "  ∨";enabled:root.free;
+                clicked=>{root.modal=7;} }
+            Btn { x:parent.width - 196px; width:96px; y:23px; label:"批量操作";enabled:root.free && root.rows.length>0;
+                clicked=>{root.modal=8;} }
+            Btn { x: parent.width - 100px; width: 100px; y: 23px; label: root.oldest ? "↑ 最早加入" : "↓ 最新加入"; enabled: root.free;
+                clicked => { root.oldest = !root.oldest; root.execute("filter",""); } }
+            Hint { x: 10px; y: 79px; height: 28px; text: "文件名称"; }
+            Hint { x: parent.width * 0.48; y: 79px; height: 28px; text: "进度"; }
+            Hint { x: parent.width - 146px; y: 79px; height: 28px; text: "状态"; }
+            Rule { y: 110px; background: Ink.fg; }
+            tasks := ListView {
+                y: 111px; height: parent.height - 111px - (root.show-pager ? 46px : 0px); width: parent.width;
+                for item in root.rows: Rectangle {
+                    width: 100%; height: 79px;
+                    background: item.key == root.current.key || choose.has-hover ? Ink.soft : Ink.bg;
+                    if item.key == root.current.key: Rectangle { x: 0; width: 3px; background: Ink.fg; }
+                    FileMark { x: 12px; y: 24px; extension:item.icon; }
+                    Label { x: 47px; width: parent.width * 0.48 - 56px; y: 15px; height: 25px; font-weight: 600; text: item.name; }
+                    Hint { x: 47px; width: parent.width * 0.48 - 56px; y: 41px; height: 22px; text: item.caption; }
+                    Label { x: parent.width * 0.48; y: 16px; height: 24px; font-size: 13px; text: item.percent; }
+                    Rectangle { x: parent.width * 0.48; y: 48px; width: parent.width * 0.52 - 166px; height: 3px; background: Ink.line;
+                        Rectangle { x: 0; width: parent.width * item.ratio; background: Ink.fg; } }
+                    Label { x: parent.width - 146px; width: 96px; y: item.eta == "" ? 26px : 16px; height: 25px;
+                        font-size: 13px; text: item.speed == "" ? item.state : item.speed; }
+                    Hint { x: parent.width - 146px; width: 96px; y: 41px; height: 21px; text: item.eta; }
+                    choose := TouchArea {
+                        enabled: root.free;
+                        clicked => { shortcuts.focus(); root.execute("select",item.key); }
+                        double-clicked => { root.execute("double-click",item.key); }
+                        pointer-event(e) => {
+                            if e.button == PointerEventButton.right && e.kind == PointerEventKind.down {
+                                root.menu-x=self.absolute-position.x + self.mouse-x - root.absolute-position.x;
+                                root.menu-y=self.absolute-position.y + self.mouse-y - root.absolute-position.y;
+                                root.menu-key=item.key;
+                                root.execute("select",item.key);
+                                root.modal=6;
+                            }
+                        }
+                    }
+                    Btn { x: parent.width - 51px; width: 46px; y: 20px; enabled: root.free && item.action != "";
+                        label: item.action; clicked => { root.execute("act",item.key); } }
+                    Rule { y: parent.height - 1px; }
+                }
+            }
+            if root.show-pager: Rectangle {
+                y: parent.height - 46px; height: 46px;
+                Rule { y:0; }
+                Hint { x:10px; width: parent.width - 206px; text:"已完成  ·  第 " + root.history-page + " / " + root.history-pages + " 页"; }
+                Btn { y:5px; x:parent.width - 168px; width:82px; label:"上一页";enabled:root.free && root.history-page>1;
+                    clicked=>{root.execute("page-prev","");} }
+                Btn { y:5px; x:parent.width - 82px; width:82px; label:"下一页";enabled:root.free && root.history-page < root.history-pages;
+                    clicked=>{root.execute("page-next","");} }
+            }
+            if root.rows.length == 0: Rectangle {
+                y: 111px; height: parent.height - 111px;
+                Glyph { y: parent.height*0.35 - 42px; height: 45px; font-size: 35px; text: Ink.windows ? "\u{e896}" : "↓"; }
+                Label { y: parent.height*0.35 + 18px; height: 30px; horizontal-alignment: center; font-size: 18px; font-weight: 600;
+                    text: root.has-search ? "没有匹配的文件" : root.selected-filter == 0 ? "从一个链接开始" : "这里还没有任务"; }
+                Hint { y: parent.height*0.35 + 58px; height: 23px; horizontal-alignment: center;
+                    text: root.has-search ? "换个关键词或文件类型试试" : "粘贴链接，或新建下载并选择种子文件"; }
+                Btn { y: parent.height*0.35 + 100px; width: 142px; x: (parent.width - self.width)/2; outline: true;
+                    enabled: root.free; label: root.has-search ? "清除筛选" : "粘贴链接";
+                    clicked => { if root.has-search { root.query=""; root.kind=""; root.execute("filter",""); } else {root.execute("paste","");} } }
+            }
+        }
+        Rectangle {
+            x: parent.width - root.inspector; y: 70px; height: parent.height - 110px; width: root.inspector;
+            Rectangle { x: 0; width: 1px; background: Ink.line; }
+            Rectangle {
+                x: 21px; width: parent.width - 42px;
+                Label { y: 26px; height: 24px; text: "任务详情"; font-size: 16px; font-weight: 600; }
+                if !root.current.change-magnet && (!root.current.http || (root.current.group != 2 && root.current.group != 3)): Hint { y: 26px; height: 24px; horizontal-alignment: right; text: root.current.transfer; }
+                if root.current.change-magnet: Btn {
+                    x: parent.width - 124px; y:22px; width:124px; height:32px;
+                    label:root.current.public-magnet?"提前找源 · 开":"提前找源 · 关";
+                    outline:true; enabled:root.free;
+                    clicked=>{root.execute("magnet-sources",root.current.key);}
+                }
+                if root.current.http && (root.current.group == 2 || root.current.group == 3): Btn {
+                    y: 22px; height: 32px; x: parent.width - 124px; width: 124px; outline: true;
+                    label: root.current.manual ? "单流 · 切换" : "自动分段 · 切换";
+                    enabled: root.free; clicked => { root.execute("switch-mode",root.current.key); }
+                }
+                if root.current.key == "": Hint { y: 73px; height: 23px; text: "选择任务查看详情"; }
+                if root.current.key != "": Rectangle {
+                    Label { y: 66px; height: 30px; text: root.current.name; font-size: 18px; font-weight: 600; }
+                    if root.compact == 0px: Hint { y: 97px; height: 20px; text: root.current.host; }
+                    if root.compact == 0px: Label { y: 123px; height: 68px; font-family: Ink.windows ? "Segoe UI" : ""; font-size: 49px; font-weight: 700; text: root.current.percent; }
+                    for idx in 50: Rectangle { visible: root.compact == 0px;
+                        y: 201px; x: parent.width/50*idx; height: 20px; width: parent.width/50 - 2px;
+                        background: idx < root.current.ratio * 50 ? Ink.fg : Ink.line;
+                    }
+                    Hint { y: 224px - root.compact; height: 25px; width: parent.width - 68px; text: root.current.size; }
+                    Label { y: 224px - root.compact; height: 25px; font-size: 12px; horizontal-alignment: right; text: root.current.state; }
+                    Rule { y: 259px - root.compact; }
+                    Fact { y: 269px - root.compact; title: root.current.group == 4 ? "文件类型" : "任务限速"; value: root.current.group == 4 ? root.current.kind : root.current.limit;
+                        TouchArea {enabled: root.free && root.current.group != 4; mouse-cursor:pointer;clicked=>{root.execute("limit",root.current.key);} }
+                    }
+                    Fact { y: 300px - root.compact; title:root.current.group==4 ? "完成时间" : root.current.queued ? "排队顺序" : root.current.when!="" ? "计划开始" : "剩余时间"; value:root.current.when!="" ? root.current.when : root.current.eta == "" ? "—" : root.current.eta; }
+                    Fact { y: 331px - root.compact;
+                        title: root.current.peers == "" ? "断点续传" : "BT 节点 ›";
+                        value: root.current.peers == "" ? root.current.resume : root.current.peers;
+                        if root.current.peers!="": TouchArea {
+                            enabled:root.free; mouse-cursor:pointer; accessible-role:button; accessible-label:"查看 BT 速度与节点详情";
+                            clicked=>{root.menu-key=root.current.key; root.modal=10;}
+                        }
+                    }
+                    Fact { y: 362px - root.compact; title: "保存位置"; value: root.current.place;
+                        TouchArea { enabled: root.free; mouse-cursor: pointer; clicked => { root.execute("folder",root.current.key); } } }
+                    Fact { y: 393px - root.compact; title: "SHA-256"; value: root.current.check;
+                        TouchArea { enabled: root.free; mouse-cursor: pointer; clicked => { root.execute("hash",root.current.key); } } }
+                    Hint { y: 429px - root.compact; height: min(79px,parent.height - 517px + root.compact); vertical-alignment: top; wrap: word-wrap; text: root.current.note; }
+                    Btn { y: min(517px,parent.height - 85px); width: 100%; primary: true; enabled: root.free && root.current.action != "";
+                        label: root.current.group == 4 ? "打开所在位置" : root.current.action;
+                        clicked => { root.execute("act",root.current.key); } }
+                    if root.current.group != 1: Btn { y: min(560px,parent.height - 43px); width: 100%; enabled: root.free;
+                        label: root.current.group == 4 ? "移除记录" : "取消下载"; clicked => { root.execute("remove",root.current.key); } }
+                }
+            }
+        }
+        Rectangle {
+            y: parent.height - 40px; height: 40px;
+            Rule { y: 0; }
+            Hint { x: 24px; width: 320px; text: root.summary; }
+            Btn { x: 264px; width: 196px; height: 34px; label: root.global-caption; enabled:root.free; clicked=>{root.execute("settings","");} }
+            Hint { x: 465px; width: parent.width - 488px; text: root.info; horizontal-alignment: right; }
+        }
+        if root.modal==7: Rectangle {
+            TouchArea { clicked=>{root.modal=0;} }
+            Rectangle {
+                x:root.tools-x - 282px; y:133px; width:148px; height:332px; background:Ink.bg; border-width:1px; border-color:Ink.fg;
+                for kind[i] in ["", "压缩包", "视频", "音频", "图片", "文档", "软件", "其他"]: Btn {
+                    x:6px; width:parent.width - 12px; y:7px + i*40px;
+                    label:i==0?"全部类型":kind; primary:kind==root.kind;
+                    clicked=>{root.kind=kind;root.modal=0;root.execute("filter","");}
+                }
+            }
+        }
+        if root.modal==8: Rectangle {
+            TouchArea { clicked=>{root.modal=0;} }
+            Rectangle {
+                x:root.tools-x - 249px; y:133px; width:222px; height:216px; background:Ink.bg; border-width:1px; border-color:Ink.fg;
+                Hint { x:16px; y:6px; height:32px; text:"仅处理当前列表内的任务"; }
+                Btn { x:7px; width:208px; y:40px; label:"暂停可恢复任务  ·  " + root.pause-count; enabled:root.pause-count>0;
+                    clicked=>{root.execute("bulk","pause");} }
+                Btn { x:7px; width:208px; y:80px; label:"继续下载  ·  " + root.resume-count; enabled:root.resume-count>0;
+                    clicked=>{root.execute("bulk","resume");} }
+                Btn { x:7px; width:208px; y:120px; label:"重试失败任务  ·  " + root.retry-count; enabled:root.retry-count>0;
+                    clicked=>{root.execute("bulk","retry");} }
+                Rule { y:163px; }
+                Btn { x:7px; width:208px; y:169px; label:"移除完成记录  ·  " + root.clear-count; enabled:root.clear-count>0;
+                    clicked=>{root.execute("bulk","clear");} }
+            }
+        }
+        if root.modal==6: Rectangle {
+            TouchArea { clicked=>{root.modal=0;} }
+            Rectangle {
+                width:196px; height:root.current.group==4 || root.current.prioritize ? 222px : 180px;
+                x: min(root.menu-x,root.width - self.width - 6px);
+                y: min(root.menu-y,root.height - self.height - 6px);
+                background:Ink.bg; border-color:Ink.fg; border-width:1px; border-radius:3px;
+                Btn { x:6px; width:184px; y:7px; label:root.current.action==""?"处理中":root.current.action;
+                    enabled:root.current.action!="";clicked=>{root.modal=0;root.execute("act",root.current.key);} }
+                Btn { x:6px; width:184px; y:49px; label:"打开保存目录";clicked=>{root.modal=0;root.execute("folder",root.current.key);} }
+                Btn { x:6px; width:184px; y:91px; label:root.current.group==4?"复制 SHA-256":"设置任务限速";
+                    clicked=>{root.modal=0;root.execute(root.current.group==4?"hash":"limit",root.current.key);} }
+                if root.current.prioritize: Btn { x:6px; width:184px; y:133px; label:"优先下载";
+                    clicked=>{root.modal=0;root.execute("priority",root.current.key);} }
+                if root.current.group==4: Btn { x:6px; width:184px; y:133px; label:"复制文件路径";
+                    clicked=>{root.modal=0;root.execute("path",root.current.key);} }
+                Btn { x:6px; width:184px; y:root.current.group==4 || root.current.prioritize ? 175px : 133px; enabled:root.current.group!=1; label:root.current.group==4?"移除记录":root.current.group==1?"暂停后可取消":"取消下载";
+                    clicked=>{root.modal=0;root.execute("remove",root.current.key);} }
+            }
+        }
+        Rectangle {
+            visible: !root.free && !root.popup; background: #00000055;
+            TouchArea {}
+            Rectangle {
+                width: root.modal==11 ? min(720px, root.width - 64px) : 516px;
+                height: root.modal==2 ? 231px : root.modal==5 ? 298px : root.modal==11 ? min(592px, root.height - 44px) : 490px;
+                x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+                background: Ink.bg; border-width: 1px; border-color: Ink.fg; border-radius: 4px;
+                Rectangle {
+                    x: 26px; width: parent.width - 52px;
+                    Label { y: 22px; height: 36px; font-size: 21px; font-weight: 600; text: root.modal==1 ? "新建下载" : root.modal==11?"选择文件":root.modal==12?"最近保存目录":root.modal==3?"设置":root.modal==10?"BT 节点详情":root.modal==4?"批量下载":root.modal==5?"任务限速":root.modal==9?"关于 OFDown":root.confirm-title; }
+                    if root.modal==11: Rectangle {
+                        Hint { y:59px; height:25px; text:root.torrent-loading?"正在读取种子元数据…":root.torrent-name; }
+                        Field { x:0; y:96px; width:parent.width - 229px; hint:"筛选文件名、路径或后缀"; value<=>root.torrent-query;
+                            enabled:!root.busy && root.torrent-name!=""; edited=>{root.execute("torrent-filter","");} }
+                        Btn { x:parent.width - 220px; y:96px; width:68px; label:"全选"; outline:true; enabled:root.torrent-visible && !root.busy;
+                            clicked=>{root.execute("torrent-all","");} }
+                        Btn { x:parent.width - 144px; y:96px; width:68px; label:"反选"; outline:true; enabled:root.torrent-visible && !root.busy;
+                            clicked=>{root.execute("torrent-invert","");} }
+                        Btn { x:parent.width - 68px; y:96px; width:68px; label:"清空"; outline:true; enabled:root.torrent-visible && !root.busy;
+                            clicked=>{root.execute("torrent-none","");} }
+                        Btn { x:0; y:143px; height:30px; width:62px; label:"上一级"; outline:true; enabled:root.torrent-folder!="" && !root.busy;
+                            clicked=>{root.execute("torrent-parent","");} }
+                        Hint { x:76px; y:145px; width:parent.width - 175px; height:26px; text:root.torrent-folder==""?"种子根目录":root.torrent-folder; }
+                        Hint { x:parent.width - 90px; y:145px; width:90px; height:26px; horizontal-alignment:right; text:"文件大小"; }
+                        Rule { y:180px; }
+                        if !root.torrent-visible && root.torrent-name!="": Hint { y:192px; height:34px; text:"没有匹配的文件"; }
+                        ListView {
+                            y:181px; height:parent.height - 304px; width:parent.width;
+                            for row in root.torrent-rows: Rectangle {
+                                height:39px;
+                                Btn { x:0; width:parent.width - 96px; height:38px;
+                                    left-align:true; label:(row.folder?"›    ":row.checked?"☑    ":"□    ") + row.name;
+                                    enabled:!root.busy;
+                                    clicked=>{root.execute(row.folder?"torrent-folder":"torrent-file",row.key);} }
+                                Hint { x:parent.width - 90px; width:90px; height:38px; horizontal-alignment:right; text:row.bytes; }
+                                Rule { y:38px; }
+                            }
+                        }
+                        Rule { y:parent.height - 123px; }
+                        Label { y:parent.height - 119px; height:27px; text:root.torrent-summary; }
+                        Hint { y:parent.height - 92px; height:24px;
+                            text:root.warning!=""?root.warning:"全选、反选与清空作用于当前目录和筛选结果。"; }
+                        Btn { x:0; y:parent.height - 62px; width:94px; label:"返回"; enabled:!root.busy;
+                            clicked=>{root.execute("torrent-back","");} }
+                        Btn { x:parent.width - 258px; y:parent.height - 62px; width:115px; label:"仅添加"; outline:true;
+                            enabled:root.torrent-ready && !root.busy && !root.scheduled; clicked=>{root.execute("torrent-add","");} }
+                        Btn { x:parent.width - 135px; y:parent.height - 62px; width:135px; primary:true;
+                            label:root.busy?"处理中":root.scheduled?"加入计划":"开始下载";
+                            enabled:root.torrent-ready && !root.busy; clicked=>{root.execute("torrent-start","");} }
+                    }
+                    Rectangle {
+                        visible: root.modal==4 || (root.modal==1 && root.protocol=="HTTP");
+                        Btn { x: parent.width - 158px; y: 24px; height: 32px; width: 94px;
+                            label: "自动分段"; outline: true; primary: !root.single;
+                            enabled: !root.busy; clicked => { root.single=false; } }
+                        Btn { x: parent.width - 60px; y: 24px; height: 32px; width: 60px;
+                            label: "单流"; outline: true; primary: root.single;
+                            enabled: !root.busy; clicked => { root.single=true; } }
+                    }
+                    Rectangle {
+                        visible:root.modal==1;
+                        if root.protocol!="HTTP": Label { y:24px; height:32px; horizontal-alignment:right; text:root.protocol; }
+                        Hint { y: 74px; height: 22px; text: "下载链接或本地种子文件"; }
+                        Btn { y:64px; height:34px; x:parent.width - 116px; width:116px; label:"选择种子文件…"; enabled:root.modal==1 && !root.busy;
+                            clicked=>{root.execute("torrent","");} }
+                        link := Field { y: 99px; value <=> root.url; hint: "HTTP(S)  /  匿名 FTP  /  M3U8  /  磁力链接"; enabled: root.modal==1 && !root.busy;
+                            edited => { root.execute("guess",""); } accepted => { root.execute("submit",""); } }
+                        Hint { y:root.magnet-form?141px:151px; height: 22px; text:root.magnet-form || root.protocol=="BT 种子"?"目标名称":"文件名"; }
+                        Hint { y:root.magnet-form?141px:151px; height:22px; x:70px; width:parent.width - 70px; horizontal-alignment:right; text:root.source-hint; }
+                        Field { y:root.magnet-form?164px:176px; value <=> root.filename; hint: "自动从链接提取"; enabled: root.modal==1 && !root.busy; }
+                        Hint { y:root.magnet-form?205px:228px; height: 22px; text:root.categorize?"保存位置 · 按文件类型归档":"保存位置"; }
+                        if root.recent-folders.length>0: Btn { x:parent.width - 71px; y:root.magnet-form?201px:224px; width:71px; height:27px; label:"最近…";
+                            outline:true; enabled:!root.busy; clicked=>{root.recent-return=1;root.modal=12;} }
+                        Field { x: 0; y:root.magnet-form?228px:253px; width: parent.width - 82px; value <=> root.folder; hint: "选择保存目录"; enabled: root.modal==1 && !root.busy; }
+                        Btn { x: parent.width - 74px; width: 74px; y:root.magnet-form?228px:253px; label: "浏览"; outline: true; enabled: root.modal==1 && !root.busy;
+                            clicked => { root.execute("browse",""); } }
+                        Hint { y:root.magnet-form?269px:305px; height: 22px; text: "预期 SHA-256（可选）"; }
+                        Field { x:0; y:root.magnet-form?292px:330px; width:root.protocol=="HTTP" && !root.single?parent.width - 147px:parent.width;
+                            value <=> root.checksum; hint:"填写 64 位校验值"; enabled:root.modal==1 && !root.busy; }
+                        if root.protocol=="HTTP" && !root.single: Hint {
+                            x:parent.width - 135px; width:135px; y:305px; height:22px; text:"本任务分段上限";
+                        }
+                        if root.protocol=="HTTP" && !root.single: Field {
+                            x:parent.width - 135px; width:135px; y:330px; value <=> root.task-ranges;
+                            hint:"跟随全局 · 2–32"; enabled:root.modal==1 && !root.busy;
+                            edited=>{root.warning="";}
+                        }
+                        if root.magnet-form: Preference {
+                            y:337px; label:"确认是公开磁链，允许提前用补充来源获取元数据"; checked <=> root.public-magnet; enabled:!root.busy;
+                        }
+                        Hint { y: 377px; height: 42px; wrap: word-wrap; text: root.warning != "" ? root.warning : root.scheduled ? "按本地时间开始，请保持 OFDown 运行。过期计划需手动继续。" : root.categorize?"归档到 " + root.destination-preview(root.folder, root.filename == "" ? root.url : root.filename, root.archive-group):"重名文件将自动编号，不会覆盖已有文件。"; }
+                    }
+                    Rectangle {
+                        visible: root.modal==4;
+                        Hint { y:70px; height:22px; text:"每行一个链接或种子路径，最多 100 个。BT 会向节点公开 IP。"; }
+                        Rectangle {
+                            y:99px; height:190px; width:100%; border-width:1px; border-radius:3px;
+                            border-color:batch-input.has-focus ? Ink.fg : Ink.muted;
+                            if root.batch-text=="": Hint { x:12px; y:10px; height:20px; text:"在这里粘贴多个链接"; }
+                            links-scroll := ScrollView {
+                                x:11px; y:10px; width:parent.width - 22px; height:parent.height - 20px;
+                                content-width:self.visible-width;
+                                content-height:max(self.visible-height,batch-input.preferred-height);
+                                batch-input := TextInput {
+                                    single-line:false; text <=> root.batch-text; vertical-alignment:top;
+                                    font-size:14px; enabled:root.modal==4 && !root.busy;
+                                    color: Ink.fg; wrap:char-wrap; page-height:links-scroll.visible-height;
+                                    selection-background-color:Ink.fg; selection-foreground-color:Ink.bg;
+                                    edited=>{root.execute("count","");}
+                                    cursor-position-changed(p)=>{
+                                        if p.y + links-scroll.content-y < 0px {
+                                            links-scroll.content-y = -p.y;
+                                        } else if p.y + links-scroll.content-y + 22px > links-scroll.visible-height {
+                                            links-scroll.content-y = min(0px, links-scroll.visible-height - p.y - 22px);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Hint { y:304px; height:22px; text:root.categorize ? "保存位置    /    按文件类型自动创建子文件夹" : "保存位置"; }
+                        if root.recent-folders.length>0: Btn { x:parent.width - 71px; y:300px; width:71px; height:27px; label:"最近…";
+                            outline:true; enabled:!root.busy; clicked=>{root.recent-return=4;root.modal=12;} }
+                        Field { x:0; y:330px; width:parent.width - 82px; value <=> root.folder; enabled:root.modal==4 && !root.busy; }
+                        Btn { x:parent.width - 74px; y:330px; width:74px; label:"浏览";outline:true; enabled:root.modal==4 && !root.busy;
+                            clicked=>{root.execute("browse","");} }
+                        Hint { y:379px; height:40px; wrap:word-wrap; text:root.warning!=""?root.warning:root.scheduled?"请保持 OFDown 运行，错过开始时间后需手动继续。":"同批自动去重，传输方式仅适用于 HTTP(S)。"; }
+                    }
+                    if root.modal==12: Rectangle {
+                        ListView { x:0; y:72px; width:parent.width; height:parent.height - 166px;
+                            for dir in root.recent-folders: Rectangle {
+                                height:42px;
+                                Btn { x:0; y:0; width:parent.width; height:39px; label:dir; accessible-label:dir; outline:true; left-align:true;
+                                    clicked=>{root.folder=dir;root.modal=root.recent-return;} }
+                            }
+                        }
+                        Btn { x:parent.width - 89px; y:parent.height - 62px; width:89px; label:"返回"; clicked=>{root.modal=root.recent-return;} }
+                    }
+                    if root.modal==3: Rectangle {
+                        for name[i] in ["下载","代理","BT 与磁力","在线列表"]: Btn {
+                            x:104px + 91px*i; y:24px; height:32px; width:87px;
+                            label:name; primary:root.section==i || (i==0 && root.section>=4); outline:true;
+                            enabled:!root.busy && !root.refreshing && (i<2 || root.bt-enabled);
+                            clicked=>{root.section=i;root.warning="";}
+                        }
+                    }
+                    if (root.modal==3 && root.section==0) || root.modal==5: Rectangle {
+                        Hint { y:70px; height:23px; width:root.modal==3?222px:parent.width; text:root.modal==3?"全局限速 · KiB/s，0 表示不限速":root.limit-name; }
+                        Field { x:0; y:98px; width:root.modal==3?222px:parent.width; value <=> root.speed-limit; hint:"0"; enabled:!root.busy; }
+                        if root.modal==3: Rectangle {
+                            Hint { x:242px; y:70px; height:23px; width:222px; text:"HTTP 分段上限 · 2–32 路"; }
+                            Field { x:242px; y:98px; width:222px; value <=> root.range-limit; enabled:!root.busy; }
+                            Hint { y:149px; height:24px; width:222px; text:"同时下载 · 1–10 个任务"; }
+                            Field { x:0; y:176px; width:222px; value <=> root.slots; enabled:!root.busy; }
+                            Hint { x:242px; y:149px; height:24px; width:222px; text:"网络错误自动重试 · 0–5 次"; }
+                            Field { x:242px; y:176px; width:222px; value <=> root.retries; enabled:!root.busy; }
+                            Rule { y:233px; }
+                            Preference { y:244px; label:"按文件类型保存到子文件夹"; checked <=> root.categorize; enabled:!root.busy; }
+                            Preference { y:286px; label:"下载完成或需处理时发送系统通知"; checked <=> root.notify; enabled:!root.busy; }
+                            Preference { y:328px; label:"下载完成后在文件夹中定位"; checked <=> root.reveal; enabled:!root.busy; }
+                        }
+                        Hint { y:root.modal==3?376px:148px; height:root.modal==3?42px:70px; wrap:word-wrap;
+                            width:root.modal==3 && root.warning==""?220px:parent.width;
+                            text:root.warning!=""?root.warning:root.modal==3?"":"单位 KiB/s，0 表示不限速。全局限速仍然有效。"; }
+                        if root.modal==3 && root.warning=="": Rectangle {
+                            Btn { x:0px; y:379px; width:106px; height:32px; label:"保存目录"; outline:true;
+                                enabled:!root.busy; clicked=>{root.section=6;} }
+                            Btn { x:116px; y:379px; width:106px; height:32px; label:"桌面行为"; outline:true;
+                                enabled:!root.busy; clicked=>{root.section=7;} }
+                            Btn { x:242px; y:379px; width:106px; height:32px; label:"BT 队列"; outline:true;
+                                enabled:root.bt-enabled && !root.busy; clicked=>{root.section=4;} }
+                            Btn { x:358px; y:379px; width:106px; height:32px; label:"备用限速"; outline:true;
+                                enabled:!root.busy; clicked=>{root.section=5;} }
+                        }
+                    }
+                    if root.modal==3 && root.section==6: Rectangle {
+                        Hint { x:0; y:70px; height:23px; text:"默认保存目录 · 留空使用最近目录"; }
+                        Field { x:0; y:98px; width:parent.width - 82px; value<=>root.default-folder; enabled:!root.busy; }
+                        Btn { x:parent.width - 74px; y:98px; width:74px; label:"浏览"; outline:true; enabled:!root.busy;
+                            clicked=>{root.execute("browse-pref","default");} }
+                        Hint { x:0; y:143px; width:222px; height:23px; text:"分类父文件夹 · 留空直接按类型分类"; }
+                        Field { x:0; y:170px; width:222px; value<=>root.archive-group; hint:"例如 归档"; enabled:!root.busy; }
+                        Hint { x:242px; y:143px; width:222px; height:23px; text:"最近目录数 · 0–20"; }
+                        Field { x:242px; y:170px; width:110px; value<=>root.recent-limit; enabled:!root.busy; }
+                        Btn { x:360px; y:170px; width:104px; label:"清空最近目录"; outline:true; enabled:!root.busy;
+                            clicked=>{root.execute("clear-recent","");} }
+                        Hint { x:0; y:215px; height:23px; text:"添加时复制本地种子 · 留空关闭"; }
+                        Field { x:0; y:242px; width:parent.width - 82px; value<=>root.torrent-add-folder; enabled:root.bt-enabled && !root.busy; }
+                        Btn { x:parent.width - 74px; y:242px; width:74px; label:"浏览"; outline:true; enabled:root.bt-enabled && !root.busy;
+                            clicked=>{root.execute("browse-pref","add");} }
+                        Hint { x:0; y:287px; height:23px; text:"完成后复制本地种子 · 留空关闭"; }
+                        Field { x:0; y:314px; width:parent.width - 82px; value<=>root.torrent-done-folder; enabled:root.bt-enabled && !root.busy; }
+                        Btn { x:parent.width - 74px; y:314px; width:74px; label:"浏览"; outline:true; enabled:root.bt-enabled && !root.busy;
+                            clicked=>{root.execute("browse-pref","done");} }
+                        Hint { y:376px; height:40px; text:root.warning!=""?root.warning:"目录和分类更改仅用于新任务。下载表单会预览归档目录。"; wrap:word-wrap; }
+                    }
+                    if root.modal==3 && root.section==7: Rectangle {
+                        Hint { y:70px; height:21px; text:"关闭窗口时"; }
+                        for mode[i] in ["有任务时转托盘","总是转托盘","保存并退出"]: Btn {
+                            x:156px*i; y:93px; width:150px; height:34px; outline:true; label:mode; primary:root.close-mode==i;
+                            enabled:root.windows-desktop && !root.busy; clicked=>{root.close-mode=i;}
+                        }
+                        Preference { y:132px; label:"双击下载中的任务可暂停 / 继续"; checked<=>root.double-pause; enabled:!root.busy; }
+                        Preference { y:168px; label:"双击已完成任务可在文件夹中定位"; checked<=>root.double-reveal; enabled:!root.busy; }
+                        Preference { y:204px; label:"启动时最小化"; checked<=>root.start-minimized; enabled:!root.busy; }
+                        Preference { y:240px; label:"始终显示 OFDown 托盘图标"; checked<=>root.tray-always; enabled:root.windows-desktop && !root.busy; }
+                        Preference { y:276px; label:"每次运行首次转入托盘时询问"; checked<=>root.tray-hint; enabled:root.windows-desktop && !root.busy; }
+                        Preference { y:312px; label:"下载活动期间防止系统自动睡眠"; checked<=>root.prevent-sleep; enabled:root.windows-desktop && !root.busy; }
+                        Hint { y:376px; width:root.windows-desktop && root.warning==""?340px:parent.width; height:40px; text:root.warning!=""?root.warning:root.windows-desktop?"手动退出有活动任务时会确认并保存进度。":"托盘与防休眠设置适用于 Windows。"; wrap:word-wrap; }
+                        if root.windows-desktop && root.warning=="": Btn { x:parent.width - 116px; y:379px; width:116px; height:32px; label:"系统连接"; outline:true; enabled:!root.busy;
+                            clicked=>{root.execute("system-status","");root.section=8;} }
+                    }
+                    if root.modal==3 && root.section==8: Rectangle {
+                        Label { y:73px; height:30px; text:"当前用户登录启动"; font-weight:600; }
+                        Hint { y:110px; height:26px; text:root.login-status; }
+                        Btn { x:0; y:145px; width:123px; label:"开启登录启动"; outline:true; enabled:!root.busy;
+                            clicked=>{root.execute("login-enable","");} }
+                        Btn { x:137px; y:145px; width:123px; label:"撤销登录启动"; outline:true; enabled:!root.busy;
+                            clicked=>{root.execute("login-disable","");} }
+                        Rule { y:207px; }
+                        Label { y:220px; height:30px; text:"种子与磁力系统关联"; font-weight:600; }
+                        Hint { y:258px; height:26px; text:root.association-status; }
+                        Btn { x:0; y:293px; width:123px; label:"注册候选应用"; outline:true; enabled:!root.busy && root.bt-enabled;
+                            clicked=>{root.execute("associate-enable","");} }
+                        Btn { x:137px; y:293px; width:104px; label:"撤销注册"; outline:true; enabled:!root.busy;
+                            clicked=>{root.execute("associate-disable","");} }
+                        Btn { x:255px; y:293px; width:144px; label:"Windows 默认应用"; outline:true; enabled:!root.busy;
+                            clicked=>{root.execute("default-apps","");} }
+                        Hint { y:376px; height:40px; text:root.warning!=""?root.warning:"由 Windows 选择默认应用。通过系统打开种子时，OFDown 会先显示确认表单。"; wrap:word-wrap; }
+                    }
+                    if root.modal==3 && root.section==4: Rectangle {
+                        Hint { x:0; y:70px; width:222px; height:24px; text:"同时运行 BT 任务 · 0 跟随总上限"; }
+                        Hint { x:242px; y:70px; width:222px; height:24px; text:"同时获取磁链元数据 · 1–10"; }
+                        Field { x:0; y:99px; width:222px; value<=>root.bt-slots; enabled:!root.busy; }
+                        Field { x:242px; y:99px; width:222px; value<=>root.probe-slots; enabled:!root.busy; }
+                        Rule { y:156px; }
+                        Preference { y:169px; label:"有其他任务排队时，慢速 BT 自动让位";
+                            checked<=>root.yield-slow; enabled:!root.busy; }
+                        Hint { x:0; y:229px; width:222px; height:24px; text:"持续时间 · 5–600 秒"; }
+                        Hint { x:242px; y:229px; width:222px; height:24px; text:"速度阈值 · KiB/s，0 为无数据"; }
+                        Field { x:0; y:258px; width:222px; value<=>root.slow-seconds; enabled:root.yield-slow && !root.busy; }
+                        Field { x:242px; y:258px; width:222px; value<=>root.slow-kib; enabled:root.yield-slow && !root.busy; }
+                        Hint { y:320px; height:48px; wrap:word-wrap; vertical-alignment:top;
+                            text:"让位后保存分块，稍后回到队尾。启用全局或任务限速时，暂停慢速判断。"; }
+                        Hint { y:376px; height:40px; wrap:word-wrap; text:root.warning; }
+                    }
+                    if root.modal==3 && root.section==5: Rectangle {
+                        Hint { y:70px; height:24px; text:"全局下载限速模式"; }
+                        for mode[i] in ["常规","备用","按时段"]: Btn {
+                            x:124px*i; y:99px; width:114px; outline:true; label:mode;
+                            primary:root.rate-mode==i; enabled:!root.busy;
+                            clicked=>{root.rate-mode=i;root.warning="";}
+                        }
+                        Hint { x:0; y:155px; height:24px; text:"备用限速 · KiB/s，0 表示不限速"; }
+                        Field { x:0; y:184px; width:222px; value<=>root.alternate-kib; enabled:!root.busy; }
+                        Hint { x:0; y:242px; width:222px; height:24px; text:"开始 · 本地时间"; }
+                        Hint { x:242px; y:242px; width:222px; height:24px; text:"结束 · 本地时间"; }
+                        Field { x:0; y:271px; width:222px; value<=>root.rate-from; hint:"HH:MM"; enabled:root.rate-mode==2 && !root.busy; }
+                        Field { x:242px; y:271px; width:222px; value<=>root.rate-until; hint:"HH:MM"; enabled:root.rate-mode==2 && !root.busy; }
+                        Hint { y:333px; height:36px; wrap:word-wrap; text:"时段可以跨午夜。任务自己的限速仍同时生效。"; }
+                        Hint { y:376px; height:40px; wrap:word-wrap; text:root.warning; }
+                    }
+                    if root.modal==3 && root.section==1: Rectangle {
+                        Hint { y:75px; height:24px; text:"HTTP(S) 和 HLS 的连接方式"; }
+                        for mode[i] in ["跟随系统","直连","手动代理"]: Btn {
+                            x:i*156px; width:150px; y:110px; label:mode; outline:true; primary:root.proxy-mode==i;
+                            enabled:!root.busy; clicked=>{root.proxy-mode=i;root.warning="";}
+                        }
+                        Hint { y:177px; height:26px; text:"代理地址"; }
+                        Field { y:207px; value <=> root.proxy; enabled:root.proxy-mode==2 && !root.busy;
+                            hint:root.proxy-mode==2?"http://127.0.0.1:8080":"选择手动代理后可输入"; }
+                        Hint { y:259px; height:62px; wrap:word-wrap; text:"支持 HTTP 和 HTTPS 代理。请勿在地址中填写账号或密码。\n保存后对新连接的任务生效，正在传输的任务需暂停后继续。"; }
+                        Rule { y:330px; }
+                        Label { y:341px; height:31px; text:"FTP、BT 和磁力链接直接联网。"; }
+                        Hint { y:376px; height:42px; wrap:word-wrap; text:root.warning!=""?root.warning:"本地试下载只连接本机，不经过代理。"; }
+                    }
+                    if root.modal==3 && root.section==2: Rectangle {
+                        Label { y:73px; height:32px; width:184px; text:"DHT 节点发现"; }
+                        for mode[i] in ["自动","公开任务","关闭"]: Btn {
+                            x:199px + i*90px; y:73px; height:32px; width:85px;
+                            primary:root.dht-mode==i; outline:true; label:mode; enabled:!root.busy;
+                            clicked=>{root.dht-mode=i;root.warning="";}
+                        }
+                        Hint { y:109px; height:42px; wrap:word-wrap;
+                            text:root.dht-mode==0 ? "缺少有效 Tracker 和直连节点时使用 DHT。私有种子除外。"
+                                : root.dht-mode==1 ? "公开任务同时使用 DHT。未知磁链在缺少原始来源时也会查询。"
+                                : "仅通过 Tracker、已有节点和允许的节点交换查找来源。"; }
+                        Preference { y:148px; label:"发现局域网内的公开节点"; checked <=> root.local-peers; enabled:!root.busy; }
+                        Hint { y:187px; height:25px; text:"PeX 节点交换由引擎自动协商。私有种子禁用额外发现。"; }
+                        Rule { y:223px; }
+                        Label { y:235px; height:26px; text:"补充 Tracker"; }
+                        Hint { y:235px; height:26px; horizontal-alignment:right; text:"每行一条，最多 32 条"; }
+                        TrackerList { y:269px; height:99px; value <=> root.manual-trackers; enabled:!root.busy;
+                            hint:"支持 HTTP、HTTPS 和带端口的 UDP 地址"; }
+                        Hint { y:376px; height:42px; wrap:word-wrap;
+                            text:root.warning!="" ? root.warning : "仅给公开任务补充来源。保存后对新建或恢复的任务生效。"; }
+                    }
+                    if root.modal==3 && root.section==3: Rectangle {
+                        Preference { y:66px; label:"为公开任务自动添加在线 Tracker"; checked <=> root.subscribe; enabled:!root.busy; }
+                        Hint { y:109px; height:30px; text:"请使用可信来源。列表会直接联网，公开任务启动时按需更新。"; }
+                        Field { x:0; y:151px; width:parent.width - 108px; value <=> root.feed-url; enabled:!root.busy && !root.refreshing;
+                            hint:"HTTPS 纯文本列表地址";
+                            edited=>{root.execute("feed-edit","");} }
+                        Btn { x:parent.width - 98px; y:151px; width:98px; outline:true;
+                            label:root.refreshing?"更新中":"立即更新";enabled:!root.busy && !root.refreshing;
+                            clicked=>{root.execute("feed-refresh","");} }
+                        Hint { y:201px; height:28px; text:root.feed-info; }
+                        TrackerList { y:240px; height:128px; value <=> root.feed-cache; readonly:true;
+                            hint:"还没有列表。更新后可先检查内容，点击保存后生效。"; }
+                        Hint { y:376px; height:42px; wrap:word-wrap;
+                            text:root.warning!="" ? root.warning : "24 小时内复用缓存，更新失败保留上次列表。最多 128 条。"; }
+                    }
+                    if root.modal==10: Rectangle {
+                        Hint { y:25px; height:34px; x:147px; width:parent.width - 147px; horizontal-alignment:right; text:root.current.name; }
+                        Rule { y:75px; }
+                        Label { y:87px; height:33px; font-weight:600; font-size:18px; text:root.current.speed==""?"0 B/s":root.current.speed; }
+                        Hint { y:87px; height:33px; horizontal-alignment:right; text:"近 60 秒    /    峰值 " + root.peak-rate; }
+                        RateChart { y:133px; height:92px; width:parent.width; samples:root.trend; count:root.trend-count; }
+                        Hint { y:230px; height:23px; text:"−60 秒"; }
+                        Hint { y:230px; height:23px; text:"现在"; horizontal-alignment:right; }
+                        Label { y:261px; height:27px; font-weight:600; text:root.bt-diagnosis; }
+                        Hint { y:290px; height:24px; text:root.bt-counts; }
+                        Hint { y:290px; height:24px; horizontal-alignment:right; text:root.bt-received; }
+                        Rule { y:326px; }
+                        Label { y:335px; height:30px; text:root.bt-sources; font-size:13px; }
+                        Hint { y:368px; height:48px; text:root.bt-guidance; wrap:word-wrap; vertical-alignment:top; }
+                    }
+                    if root.modal==9: Rectangle {
+                        Hint { y:25px; height:34px; text:root.version + "  ·  " + root.build-info; horizontal-alignment:right; }
+                        Rule { y:73px; }
+                        Label { y:88px; height:30px; text:"快捷操作"; font-weight:600; }
+                        Fact { y:128px; title:"新建"; value:root.shortcut-key + "  +  N"; }
+                        Fact { y:159px; title:"粘贴"; value:root.shortcut-key + "  +  V"; }
+                        Fact { y:190px; title:"搜索"; value:root.shortcut-key + "  +  K"; }
+                        Fact { y:221px; title:"选择任务"; value:"↑  ↓      空格执行主操作"; }
+                        Fact { y:252px; title:"移除"; value:"Delete      需确认"; }
+                        Rule { y:295px; }
+                        Rectangle {
+                            y:306px; x: (parent.width - self.width)/2; width:284px; height:112px;
+                            background: Palette.color-scheme==ColorScheme.dark ? #151515 : white;
+                            AboutSlint {}
+                        }
+                    }
+                    if root.modal==3: Btn {
+                        x:158px; width:61px; y:parent.height - 62px; label:"关于";
+                        enabled:!root.busy && !root.refreshing; clicked=>{root.modal=9;}
+                    }
+                    if root.modal==3 && root.section==0: Rectangle {
+                        Btn { x:0px; y:parent.height - 62px; width:88px; label:"自动分段";
+                            outline:true; primary:!root.single; enabled:!root.busy; clicked=>{root.single=false;} }
+                        Btn { x:92px; y:parent.height - 62px; width:60px; label:"单流";
+                            outline:true; primary:root.single; enabled:!root.busy; clicked=>{root.single=true;} }
+                    }
+                    if root.modal==10: Btn {
+                        x:0px; width:118px; y:parent.height - 62px; label:"找源设置"; outline:true;
+                        clicked=>{root.execute("settings",""); if root.modal==3 {root.section=2;} }
+                    }
+                    if root.edit-links && !root.scheduled: Btn {
+                        x:0; y:parent.height - 62px; width:104px; outline:true; label:"定时开始…";enabled:!root.busy;
+                        clicked=>{root.execute("schedule","");}
+                    }
+                    if root.edit-links && root.scheduled: Rectangle {
+                        x:0; y:parent.height - 62px; width:216px; height:38px;
+                        Field { x:0; width:174px; hint:"YYYY-MM-DD HH:MM";value <=> root.start-time;enabled:!root.busy; }
+                        Btn { x:178px; width:38px; label:"×";accessible-label:"取消定时";enabled:!root.busy;
+                            clicked=>{root.scheduled=false;root.warning="";} }
+                    }
+                    if root.modal == 2: Label { y: 61px; height: 90px; wrap: word-wrap; text: root.confirm-body; }
+                    if root.modal!=9 && root.modal!=10 && root.modal!=11 && root.modal!=12: Btn { x: parent.width - 235px; y: parent.height - 62px; width: 89px; label: "返回"; enabled: !root.free && !root.busy;
+                        clicked => {
+                            if root.modal==3 && root.section>=4 { root.section=0;root.warning=""; }
+                            else { root.modal=0; }
+                        } }
+                    if root.modal!=11 && root.modal!=12: Btn { x: parent.width - 135px; y: parent.height - 62px; width: 135px; primary: true; enabled: !root.free && !root.busy && !(root.modal==3 && root.refreshing);
+                        label:root.busy?"处理中":(root.modal==9 || root.modal==10)?"关闭":root.modal==1 && (root.magnet-form || root.protocol=="BT 种子")?"查看文件":root.edit-links?(root.scheduled?"加入计划":"开始下载"):root.modal==2?root.confirm-label:"保存设置";
+                        clicked => {if root.modal==9 || root.modal==10 {root.modal=0;}else{root.execute(root.edit-links?"submit":root.modal==2?"confirm":"save","");}} }
+                }
+            }
+        }
+    }
+}
+

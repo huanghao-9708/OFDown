@@ -1,0 +1,90 @@
+# OFDown 1.5.0
+
+原生、多协议、黑白两色的下载管理器。用同一份本地任务库管理 HTTP(S)、匿名 FTP、HLS 点播、BT v1 种子和磁力链接。可以只打开桌面窗口，也可以通过命令行或已有的 SSH 连接操作。
+
+[离线交付手册](doc/v1/review.html) · [产品文档](doc/v1/product.md) · [设计文档](doc/v1/design.md) · [技术文档](doc/v1/technical.md) · [使用指南](doc/v1/guide.md) · [验证报告](doc/v1/verification.md) · [性能采样](doc/v1/measurements.csv) · [BT 测速对照](doc/v1/bt-speed.csv)
+
+[分阶段路线图](doc/roadmap/README.md) · [检索全部 258 条设置](doc/roadmap/index.html) · [逐项对照表](doc/roadmap/backlog.csv) · [第一阶段验收](doc/roadmap/phase-1.md) · [第二阶段验收](doc/roadmap/phase-2.md) · [第三阶段验收](doc/roadmap/phase-3.md) · [第四阶段验收](doc/roadmap/phase-4.md) · [第五阶段验收](doc/roadmap/phase-5.md) · [停发与恢复采样](doc/roadmap/transfer.csv)
+
+![Windows 桌面版自动分段下载](doc/demo/active.png)
+
+## 直接运行
+
+- **Windows x64**　工作区已打包时可直接打开 `dist\OFDown-1.5.0-Windows-x64\OFDown.exe`。也可解压 `OFDown-1.5.0-Windows-x64.zip` 后启动，或选择按用户安装的 MSI。需要托盘启动时使用 `.\OFDown.exe --tray`。下载目标请选择本地 NTFS 盘。
+- **Linux x64**　解压 `OFDown-1.5.0-Linux-x64.tar.gz` 后运行 `./ofdown`。请准备中文字体、Fontconfig 和图形桌面。无桌面环境可选择 `OFDown-1.5.0-Linux-x64-CLI-musl.tar.gz` 中的静态命令行程序。
+- **macOS**　目前提供源代码和本机打包脚本。Apple Silicon 目标已通过交叉编译检查，尚未完成 macOS 实机链接和运行验收。
+
+第一次打开可按左下角「本地试下载」，选择可写目录，开始后试试暂停和继续。示例只使用本机回环网络。完成的文件为 16 MiB，SHA-256 应为 `341aacac661ccb210720bedaa9ead5d668fe5ea41a73532fc147c71e34040df1`。
+
+## 日常使用
+
+| 操作 | 用法 |
+|---|---|
+| 新建或批量 | Ctrl+N 新建，Ctrl+V 从文字提取链接，每批最多 100 个不同来源。种子可用文件选择器添加 |
+| 管理队列 | 定时、暂停、继续、优先下载、全局与单任务限速。HTTP 默认按需增加到 4 路，新建时可设置本任务分段上限或单流 |
+| 查看磁力和种子下载 | 速度按近 4 秒的接收量计算，进度按已校验分块计算。点击「BT 节点」查看[最近 60 秒的曲线](doc/demo/bt-active.png)和[停发时间](doc/demo/bt-waiting.png) |
+| 慢 BT 让位 | 「设置 → 下载 → BT 队列」可开启。取数停滞且有其他任务能接手时，会保存进度并释放并发位置 |
+| 备用限速 | 「设置 → 下载 → 备用限速」可使用常规速度、固定备用速度或按每天的本地时段切换 |
+| 种子选文件 | 单条 BT 任务提交前可浏览目录、按名称或后缀筛选、全选、反选和清空。选择「仅添加」可稍后开始 |
+| 补充来源 | 在[BT 与磁力](doc/demo/bt-settings.png)设置 DHT、局域网发现与手工 Tracker。可选择[在线列表](doc/demo/bt-subscription.png)。旧磁链暂停后可单独确认「提前找源」 |
+| 文件归档 | 可设固定默认目录、最近目录和分类父文件夹。按任务保存本地种子的添加时或完成后副本 |
+| 桌面行为 | 可设置双击动作和启动最小化。Windows 支持可撤销的登录启动、默认应用候选、托盘和下载防休眠 |
+| 搜索和筛选 | Ctrl+K 按名称搜索，组合状态、类别和排序。已完成历史分页显示 |
+| 校验与恢复 | 可填写可信 SHA-256。校验失败保留现场。已有同名文件自动避让。移除完成记录保留文件 |
+| 浏览器投递 | 在 Chrome、Edge、Firefox 中手动启用[浏览器连接](browser/README.md)，在扩展中设置接管后缀、排除域名、同源响应的最小大小和类型，匹配后预填桌面确认窗口 |
+
+FTP 限匿名被动模式。HLS 限未加密且已结束的可合并点播列表。BT 支持选择部分文件并保留目录结构。未启用文件分块上传。HTTP 代理适用于 HTTP(S) 和 HLS。详见[使用边界与恢复](doc/v1/guide.md)。
+
+[深色任务列表](doc/demo/mixed-dark.png) · [多协议任务](doc/demo/protocols.png) · [紧凑布局](doc/demo/compact.png) · [设置](doc/demo/settings.png) · [Linux 窗口](doc/demo/linux.png)
+
+## 命令行
+
+在解压目录使用 PowerShell。Linux 与 macOS 将 `.\ofdown-cli.exe` 换成 `./ofdown-cli`。
+
+```powershell
+.\ofdown-cli.exe --help
+.\ofdown-cli.exe --json download http://demo.ofdown.invalid/OFDown-Sample.bin --dir .
+.\ofdown-cli.exe --json list --count 10
+.\ofdown-cli.exe inspect .\example.torrent
+.\ofdown-cli.exe download .\example.torrent --files 0,2 --only-add
+.\ofdown-cli.exe serve
+```
+
+`serve` 在前台运行，按 Ctrl+C 保存并退出。桌面或服务运行期间，另一终端可以 `download --detach`、`status`、`pause`、`resume` 和 `prioritize`。远端已配置免交互 OpenSSH 时，使用 `ofdown-cli --remote user@nas --json list`。链接中有令牌时建议用 `download -` 从标准输入读取。
+
+配置目录由 `OFDOWN_HOME` 覆盖。启动多个入口时要使用同一目录。备份前先保存进度并退出，保留任务库、密钥和未完成文件。请勿让旧版本重新打开已升级的数据库。
+
+## 开发与打包
+
+使用 Rust 2024 工具链和本机 C 编译环境。测试使用 Rust 1.98.1、Slint 1.18.1，版本锁定在 `Cargo.lock`。Windows 使用 MSVC、Windows SDK，生成 MSI 另需 WiX 3.14。平台打包脚本需要 Python 3.10 或以上。
+
+```sh
+cargo run --locked --release
+cargo run --locked --release --no-default-features --features bt --bin ofdown-cli -- --help
+cargo fmt --check
+cargo clippy --locked --release --all-features --all-targets -- -D warnings
+cargo test --locked --release
+node --test tests/browser.cjs
+python -B tests/test_registration.py
+```
+
+Windows 执行 `.\scripts\smoke.ps1` 做独立桌面回归，`.\scripts\package.ps1` 生成 ZIP 与 MSI。仅构建便携版可加 `-PortableOnly`。Linux 和 macOS 执行 `sh scripts/package-unix.sh`，仅命令行可加 `--cli-only`。执行 `python -B scripts/source.py` 可生成本地源代码包。所有发行文件保存在 `dist/`。本机四个程序包齐备后执行 `python -B scripts/source.py --index`，会把手册和路线图导出为可独立打开的 `OFDown-1.5.0-Handbook.html`、`OFDown-1.5.0-Roadmap.html`。`SHA256SUMS.txt` 与 `OFDown-1.5.0-SHA256SUMS.txt` 列出四个程序包、源码包及两个离线页面的 SHA-256。
+
+要复核本机平台的发行包，可用 `python -B tests/test_archive.py 压缩包路径`。脚本会在独立临时目录检查文件清单，用本地样例验证中文路径、重名避让、摘要与重启后状态。加 `--http-connections` 可验证新版本单任务分段上限。跨平台检查文件时加 `--check-only`。
+
+通过 `python -B tests/test_bt_release.py dist/OFDown-1.5.0-Windows-x64` 可离线复现节点停发、恢复和成品校验。加上 `--previous dist/OFDown-1.4.0-Windows-x64` 可复测跨版本暂停续传。脚本只使用临时任务库，Linux 同样传入已解压的对应目录。
+
+离线手册已经包含截图，阅读时无需联网或安装前端依赖。重新生成时可在 Node.js 22.15+ 环境准备 `marked@18.4.1` 后运行 `node scripts/review.cjs`。安装 `playwright-core` 并指定 `OFDOWN_BROWSER` 为 Chromium 系浏览器路径后可运行 `node tests/review.cjs` 进行离线检查。
+
+运行 `python -B scripts/roadmap.py` 可从对照表、路线图、截图与停发采样重建离线页。使用 `python -B scripts/roadmap.py --check` 核对版本和全部条目，再用 `node tests/roadmap.cjs` 验证搜索、筛选、曲线和 CSV 导出。
+
+## 目录
+
+- `src/engine/` 包含分段、FTP、HLS、BT、恢复测试与自定义存储。
+- `src/manager.rs`、`src/store.rs`、`src/publication.rs` 管理任务、持久进度和发布恢复。
+- `src/bin/` 提供 CLI 和浏览器本机宿主，`browser/` 提供扩展与按用户连接脚本。
+- `ui/` 和 `src/desktop.rs` 实现原生桌面。`tests/` 与 `scripts/` 提供集成回归、资源采样和发行打包。
+- `doc/roadmap/` 记录阶段、逐项归属和验收。`doc/research/` 保存脱敏后的 XDown 设置清单。
+- `doc/v1/` 是当前实现文档。`doc/product.md` 是最初设想，`doc/v2/` 保留早期设计方案。
+
+桌面界面使用 [Slint](https://slint.dev/)。当前为本地验收构建，未做发行签名或扩展商店发布。第三方清单见各程序包的 `THIRD-PARTY.txt`。

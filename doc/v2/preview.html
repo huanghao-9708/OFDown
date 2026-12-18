@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OFDown · 黑白交互样稿</title>
+<style>
+*{box-sizing:border-box}body{--bg:#fff;--fg:#111;--mid:#595959;--line:#dedede;--soft:#f3f3f3;--bar:#ddd;margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 "Segoe UI","Microsoft YaHei UI",sans-serif;font-variant-numeric:tabular-nums}
+body.dark{--bg:#151515;--fg:#fafafa;--mid:#bcbcbc;--line:#414141;--soft:#262626;--bar:#494949;color-scheme:dark}
+button,input{font:inherit;background:none;color:inherit;border:0;min-width:0}button{cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:34px;padding:0 9px;border-radius:3px}button:hover{background:var(--soft)}button:focus-visible,input:focus-visible{outline:2px solid var(--fg);outline-offset:2px}button:disabled{opacity:.45;cursor:default}
+svg{width:18px;height:18px;flex-shrink:0;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;display:block}
+.primary,button.primary:hover{background:var(--fg);color:var(--bg);font-weight:600;padding:0 16px;height:38px}.primary:hover{opacity:.83}.outline{border:1px solid var(--line)}header,footer,.flex,.top,.tools,.name,.line,.section{display:flex;align-items:center}header,footer{padding:0 26px;gap:18px}header{height:72px;border-bottom:1px solid var(--fg)}.brand{font:800 24px Arial;letter-spacing:-1.3px;display:flex;gap:10px;align-items:center}.brand svg{background:var(--fg);color:var(--bg);padding:4px;width:32px;height:32px;stroke-width:2.5;stroke-linecap:square;stroke-linejoin:miter}
+.spacer{flex:1}.search{display:flex;align-items:center;gap:8px;width:230px;color:var(--mid);border:1px solid var(--line);padding:0 10px;height:38px;border-radius:3px}.search input{width:100%;color:var(--fg);outline:none}.search:focus-within{border-color:var(--fg)}kbd,.micro{font:11px Consolas,monospace;letter-spacing:.07em;color:var(--mid);white-space:nowrap}
+main{display:grid;grid-template-columns:200px minmax(0,1fr) 304px;min-height:calc(100vh - 112px)}nav,aside{display:flex;flex-direction:column}nav{border-right:1px solid var(--line);padding:28px 14px 22px}nav .micro{margin:3px 12px 15px}nav button{justify-content:flex-start;gap:12px;width:100%;height:42px;margin-bottom:3px;padding:0 12px}nav button span{margin-left:auto;font:13px Consolas,monospace}nav button[aria-pressed=true]{color:var(--bg);background:var(--fg)}.disk{margin:42px 12px 4px;font-size:12px;color:var(--mid)}.line{justify-content:space-between;gap:6px}.track{height:4px;background:var(--bar);margin:10px 0}.track i{display:block;height:100%;background:var(--fg)}
+section{padding:27px 30px;min-width:0}.top{justify-content:space-between;margin-bottom:26px}h1{font-size:26px;line-height:36px;letter-spacing:-.04em;margin:0}h1 sup{font:13px Consolas,monospace;color:var(--mid);margin-left:9px;vertical-align:top}.tools{gap:7px}.tools button{font-size:13px;color:var(--mid)}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 25% 92px 34px;align-items:center;gap:16px;padding:0 10px}.cols{font-size:12px;color:var(--mid);border-bottom:1px solid var(--fg);height:36px}.row{position:relative;min-height:83px;border-bottom:1px solid var(--line)}.row.selected{background:var(--soft);box-shadow:inset 3px 0 var(--fg)}.row:hover{background:var(--soft)}.row .name{justify-content:start;gap:12px;text-align:left;min-width:0;padding:0;border:0}.name:after{position:absolute;inset:0;content:""}.name svg{width:26px;height:30px;stroke-width:1.45}.name span{min-width:0}.name b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:14px;letter-spacing:-.1px;font-weight:600}.sub{display:block;color:var(--mid);font-size:12px;margin-top:5px}.progress{font:13px Consolas,monospace}.progress .track{margin:7px 0 3px;height:3px}.state{font-size:13px}.state b{font-size:13px;font-weight:500}.act{position:relative;width:34px}.act:hover{outline:1px solid var(--fg)}.alert{display:inline-flex;align-items:center;gap:5px;font-weight:600}.alert svg{width:15px}
+aside{border-left:1px solid var(--line);padding:28px 24px;min-width:0}.section{justify-content:space-between;margin-bottom:22px}.section strong{font-size:15px}.filetitle{font:600 19px/1.4 "Segoe UI","Microsoft YaHei",sans-serif;letter-spacing:-.5px;overflow-wrap:anywhere;margin:0 0 3px}.big{font:600 54px/1.1 Arial;letter-spacing:-3px;margin:22px 0 10px}.big small{font-size:27px;letter-spacing:-1px;margin-left:4px}.ticks{height:22px;background:repeating-linear-gradient(to right,var(--bar) 0 calc(2% - 2px),transparent calc(2% - 2px) 2%);position:relative;margin-bottom:9px}.ticks i{display:block;height:100%;background:repeating-linear-gradient(to right,var(--fg) 0 calc(2% - 2px),transparent calc(2% - 2px) 2%)}.muted{color:var(--mid);font-size:12px}
+dl{margin:24px 0 18px;border-top:1px solid var(--line);padding-top:12px;font-size:13px}dl div{display:flex;justify-content:space-between;gap:12px;align-items:baseline;padding:7px 0}dt{color:var(--mid);flex-shrink:0}dd{margin:0;text-align:right;overflow-wrap:anywhere}.note{font-size:13px;background:var(--soft);padding:12px;margin:0 0 16px}.actions{display:flex;gap:6px}.actions button:first-child{flex:1}.quiet{color:var(--mid);margin:10px auto;font-size:12px}
+footer{height:40px;border-top:1px solid var(--line);font-size:12px;color:var(--mid)}footer .flex{gap:6px}footer svg{width:14px}dialog{width:min(460px,94vw);padding:26px;background:var(--bg);color:var(--fg);border:1px solid var(--fg);border-radius:4px}dialog::backdrop{background:#0005}dialog h2{margin:0;font-size:20px}dialog label{display:block;margin:15px 0;font-size:13px}dialog input{display:block;border:1px solid var(--line);width:100%;padding:9px;margin-top:6px}dialog p{overflow-wrap:anywhere}dialog .actions{margin-top:20px}dialog .actions button:first-child{flex:0 0 auto;margin-left:auto}summary{cursor:pointer}.empty{text-align:center;padding:80px 0}.empty button{margin:auto}
+@media(min-width:1500px){main{grid-template-columns:224px 1fr 338px}section{padding-inline:40px}}
+@media(max-width:1199px){main{grid-template-columns:164px minmax(0,1fr) 264px}aside{padding-inline:16px}section{padding-inline:18px}.grid{gap:8px;grid-template-columns:minmax(0,1fr) 21% 80px 34px}.name svg{display:none}}
+@media(max-width:1039px){main{grid-template-columns:168px minmax(0,1fr)}aside{display:none}aside.open{display:flex;position:fixed;inset:0 0 0 auto;width:min(320px,100%);background:var(--bg);z-index:3;overflow:auto;box-shadow:-100vw 0 0 100vw #0004}.name svg{display:block}}
+@media(min-width:1040px){#close{display:none}}
+@media(max-width:720px){header{padding:12px;gap:6px;flex-wrap:wrap;height:auto}.search{order:5;width:100%}.brand{font-size:21px}main{display:block;min-height:calc(100vh - 202px)}nav{display:block;padding:8px 12px;border:0}nav .micro,.disk,nav svg,footer .extra,kbd,.name svg{display:none}#filters{display:flex;overflow:auto}nav button{font-size:12px;white-space:nowrap;padding:0 8px;gap:4px;height:32px;width:auto}section{padding:8px 12px}.grid{grid-template-columns:minmax(0,1fr) 76px 34px;padding:0 6px}.progress{display:none}.top{margin-bottom:8px}h1{font-size:21px}footer{padding:0 12px;gap:7px;font-size:11px}.row{min-height:72px}}
+</style>
+<header><div class="brand"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-6-6 6 6 6-6M4 20h16"/></svg>OFDown</div><div class="spacer"></div><label class="search"><span data-i="search"></span><input type="search" id="query" placeholder="搜索文件名" aria-label="搜索文件名"><kbd>Ctrl K</kbd></label><button id="theme" aria-label="切换黑白主题" title="切换黑白主题"></button><button class="primary" id="add"><span data-i="plus"></span>新建下载</button></header>
+<main>
+<nav aria-label="任务状态"><div class="micro">任务管理</div><div id="filters"></div><div class="spacer"></div><div class="disk"><div class="line"><strong>本地磁盘 D:</strong><span data-i="drive"></span></div><div class="track"><i style="width:62%"></i></div>可用 194 GB / 512 GB</div></nav>
+<section><div class="top"><h1 id="heading"></h1><div class="tools"><button id="sort"><span data-i="sort"></span>最新加入</button></div></div><div class="grid cols"><span>文件名称</span><span class="progress">进度</span><span>状态</span><span></span></div><div id="rows"></div></section>
+<aside id="detail" aria-label="任务详情"></aside>
+</main>
+<footer><span class="flex" id="speed"></span><span id="count"></span><div class="spacer"></div><span class="extra">交互样稿 · 模拟数据，不会联网或写入文件</span><button id="reset">重置样稿</button></footer>
+<dialog id="modal"></dialog>
+<script>
+const $=s=>document.getElementById(s), paths={
+all:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',down:'M12 3v13m-6-6 6 6 6-6M4 20h16',pause:'M8 5v14m8-14v14',play:'M6 4v16l13-8z',check:'M4 12l5 5L20 6',warn:'M12 3 2 20h20zM12 9v4m0 3v.3',plus:'M4 12h16M12 4v16',search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6',theme:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 3v18M12 6h5m-5 3h8m-8 3h9m-9 3h8m-8 3h5',sort:'M3 5h12M3 10h8M3 15h4M18 8v13m-4-4 4 4 4-4',drive:'M5 4h14l3 11v5H2v-5zM2 14h20M6 17h1',folder:'M2 19V5h8l2 3h10v11z',x:'M5 5l14 14M5 19 19 5',retry:'M4 11a8 8 0 1 1 1 6M4 4v7h7',file:'M5 2h9l5 5v15H5zM14 2v6h5',disc:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M14.5 12a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0M6 12a6 6 0 0 1 6-6',box:'M3 7l9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5M12 12v10M8 4l9 5',film:'M2 5h20v14H2zM10 9l5 3-5 3z',doc:'M5 2h14v20H5zM8 7h8M8 11h8M8 15h5',code:'M8 6l-6 6 6 6m8-12 6 6-6 6m-3-14-2 16'};
+function icon(n){return '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="'+paths[n]+'"/></svg>'}
+document.querySelectorAll('[data-i]').forEach(x=>x.innerHTML=icon(x.dataset.i));$('theme').innerHTML=icon('theme')
+const groups=['全部任务','进行中','已暂停','需处理','已完成'], symbols=['all','down','pause','warn','check'], actions=['','暂停','继续','重试','打开所在位置'], glyph=['','pause','play','retry','folder']
+const samples=[
+['ubuntu-24.04-desktop.iso','disc',1,68,6000,42.8,'releases.ubuntu.com'],
+['Studio_Assets_04.zip','box',1,35,2400,18.4,'assets.example.org'],
+['Alpine — 4K.mov','film',2,54,8500,12.2,'film.example.org'],
+['NotoSansCJK.zip','box',3,82,400,5.2,'fonts.example.org'],
+['rust-1.82.0-x86_64.msi','code',4,100,210,9,'static.rust-lang.org'],
+['Grid Systems.pdf','doc',4,100,18,2,'books.example.org'],
+['Field Recordings.wav','file',4,100,320,3,'audio.example.org']]
+let data,filter,selected,reverse,next,queue;function schedule(){queue=queue.filter(t=>data.includes(t)&&t.s===1);while(queue.length&&data.filter(t=>t.s===1&&!queue.includes(t)).length<3)queue.shift()}function waiting(t){return queue.includes(t)?'排队第 '+(queue.indexOf(t)+1)+' 位':''}
+const esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
+function reset(){data=samples.map(([name,type,s,p,size,v,host],id)=>({id,name,type,s,p,size,v,host}));queue=[];filter=0;selected=0;reverse=false;next=10;$('query').value='';$('detail').classList.remove('open');render()}
+function size(m){return m>=1000?Number((m/1000).toFixed(2))+' GB':Math.round(m)+' MB'}
+const bytes=t=>size(t.size*t.p/100),rate=t=>t.v.toFixed(1)+' MB/s',eta=t=>{let s=Math.ceil(t.size*(1-t.p/100)/t.v);return (s>=60?Math.floor(s/60)+' 分 ':'')+s%60+' 秒'}
+function render(){
+schedule();let q=$('query').value.trim().toLowerCase(),list=data.filter(t=>t.name.toLowerCase().includes(q)),visible=list.filter(t=>!filter||t.s===filter)
+if(reverse)visible.reverse()
+if(!visible.some(t=>t.id===selected)){selected=visible[0]?.id;$('detail').classList.remove('open')}
+$('filters').innerHTML=groups.map((g,i)=>'<button aria-pressed="'+(filter===i)+'" onclick="change('+i+')">'+icon(symbols[i])+g+'<span>'+list.filter(t=>!i||t.s===i).length+'</span></button>').join('')
+$('heading').innerHTML=groups[filter]+'<sup>'+visible.length+'</sup>'
+$('sort').innerHTML=icon('sort')+(reverse?'最早加入':'最新加入')
+$('rows').innerHTML=visible.map(t=>'<div class="grid row '+(selected===t.id?'selected':'')+'"><button class="name" onclick="choose('+t.id+')" aria-pressed="'+(selected===t.id)+'">'+icon(t.type)+'<span><b title="'+esc(t.name)+'">'+esc(t.name)+'</b><small class="sub">'+(t.s===4?'':bytes(t)+' / ')+size(t.size)+'</small></span></button><div class="progress">'+t.p+'%<div class="track"><i style="width:'+t.p+'%"></i></div></div><div class="state">'+(waiting(t)?waiting(t):t.s===1?'<b>'+rate(t)+'</b><span class="sub">剩余 '+eta(t)+'</span>':t.s===3?'<span class="alert">'+icon('warn')+'需处理</span>':groups[t.s])+'</div><button class="act" aria-label="'+actions[t.s]+' '+esc(t.name)+'" title="'+actions[t.s]+'" onclick="act('+t.id+')">'+icon(glyph[t.s])+'</button></div>').join('')||'<div class="empty">'+(q?'没有匹配文件<br><button onclick="clearQuery()">清除搜索</button>':'暂无任务<br><button onclick="create()">新建下载</button>')+'</div>'
+let t=visible.find(x=>x.id===selected),busy=data.filter(t=>t.s===1&&!waiting(t))
+$('count').textContent=busy.length+' 个任务正在传输';$('speed').innerHTML=icon('down')+busy.reduce((n,t)=>n+t.v,0).toFixed(1)+' MB/s'
+$('detail').innerHTML='<div class="section"><strong>任务详情</strong><button id="close" aria-label="关闭详情" onclick="closePanel()">'+icon('x')+'</button></div>'+(t?'<h2 class="filetitle">'+esc(t.name)+'</h2><span class="muted">'+esc(t.host)+'</span><div class="big">'+t.p+'<small>%</small></div><div class="ticks"><i style="clip-path:inset(0 '+(100-t.p)+'% 0 0)"></i></div><div class="line muted"><span>'+bytes(t)+' / '+size(t.size)+'</span><span>'+(waiting(t)||groups[t.s])+'</span></div><dl>'+[['下载速度',t.s===1&&!waiting(t)?rate(t):'—'],['剩余时间',t.s===1&&!waiting(t)?eta(t):'—'],['断点续传',t.s===4?'—':t.s===3?'待重新确认':'支持'],['保存位置','D:&#92;Downloads'],['SHA-256',t.hash?'待校验':'未提供校验值']].map(([a,b])=>'<div><dt>'+a+'</dt><dd>'+b+'</dd></div>').join('')+'</dl>'+(t.s===3?'<p class="note">来源暂时无法访问。已保留 '+bytes(t)+'，重试时会先核对文件是否一致。</p>':'')+'<div class="actions"><button class="primary" onclick="act('+t.id+')">'+icon(glyph[t.s])+actions[t.s]+'</button></div><button class="quiet" onclick="removeTask('+t.id+')">'+(t.s===4?'移除记录':'取消下载')+'</button>':'<span class="muted">选择任务查看详情</span>')
+}
+function closePanel(){$('detail').classList.remove('open')}
+function change(i){filter=i;closePanel();render();$('filters').children[i].focus()}
+function choose(id){selected=id;render();$('detail').classList.add('open');if(innerWidth<1040)$('close').focus();else document.querySelector('.selected .name')?.focus()}
+function clearQuery(){$('query').value='';render()}
+function confirmBox(title,msg,label,cb){$('modal').innerHTML='<h2>'+title+'</h2><p>'+esc(msg)+'</p><div class="actions"><button onclick="modal.close()">返回</button><button id="yes" class="primary">'+label+'</button></div>';$('yes').onclick=()=>{$('modal').close();cb?.()};$('modal').showModal()}
+function act(id){let t=data.find(x=>x.id===id)
+if(t.s===4)return confirmBox('打开所在位置','样稿仅展示目标路径。D:/Downloads/'+t.name,'知道了')
+if(t.s!==1)queue.push(t)
+t.s=t.s===1?2:1;selected=id;render()}
+function removeTask(id){let t=data.find(x=>x.id===id);confirmBox(t.s===4?'移除记录？':'取消下载？',t.name+(t.s===4?' 的文件仍保存在磁盘上。':' 将清理 '+bytes(t)+' 的临时数据。'),t.s===4?'移除记录':'取消下载',()=>{data=data.filter(x=>x!==t);render()})}
+function create(value=''){
+$('modal').innerHTML='<form id="form" novalidate><h2>新建下载</h2><label>下载链接<input type="url" required autocomplete="off" autofocus id="url" placeholder="https://example.org/file.zip"></label><label>保存位置<input readonly value="D:&#92;Downloads"></label><details><summary>更多选项</summary><label>预期 SHA-256<input id="hash" placeholder="可选，64 位十六进制"></label></details><p class="muted">仅演示界面，请使用示例链接。大小与进度为模拟数据。</p><p id="error" role="alert"></p><div class="actions"><button type="button" onclick="modal.close()">取消</button><button class="primary">开始下载</button></div></form>'
+$('url').value=value.replace(/[\r\n]+/g,' ');$('modal').showModal()
+$('form').onsubmit=e=>{e.preventDefault();let u;try{u=new URL($('url').value);if(!['http:','https:'].includes(u.protocol)||u.username||u.password)throw 0}catch{return $('error').textContent='请填写一条 HTTP 或 HTTPS 直链。'}
+let hash=$('hash').value;if(hash&&!/^[0-9a-f]{64}$/i.test(hash))return $('error').textContent='请检查 SHA-256，应为 64 位十六进制。'
+if($('url').value.match(/\s/))return $('error').textContent='一次只支持一条直链。'
+let name=u.pathname.split('/').pop()||'download',base=name,i=1;while(data.some(t=>t.name===name))name=base+' ('+(i++)+')'
+selected=next++;data.unshift({id:selected,name,type:'file',s:1,p:0,size:1200,v:9.6,host:u.hostname,hash});queue.push(data[0]);filter=0;reverse=false;closePanel();clearQuery();$('modal').close()}
+}
+$('theme').onclick=()=>document.body.classList.toggle('dark');$('reset').onclick=reset;$('add').onclick=()=>create();$('query').oninput=render;$('sort').onclick=()=>{reverse=!reverse;render()}
+document.addEventListener('keydown',e=>{if($('modal').open)return;if(e.key==='Escape')closePanel();if(e.ctrlKey&&e.key.toLowerCase()==='k'){e.preventDefault();$('query').focus()}if(e.ctrlKey&&e.key.toLowerCase()==='n'){e.preventDefault();create()}})
+document.addEventListener('paste',e=>{if(!$('modal').open&&e.target.tagName!=='INPUT'){e.preventDefault();create(e.clipboardData.getData('text').trim())}})
+reset()
+</script></html>

@@ -1,0 +1,1514 @@
+mod discovery;
+mod preferences;
+mod torrent;
+mod transfer_settings;
+#[cfg(windows)]
+mod windows_integration;
+use crate::{App, Filter, Task, completion};
+use ofdown::{
+    Bulk, History, HistoryFilter, Protocol, SaveOptions, Settings, WindowClose, batch_urls,
+    parse_source,
+};
+use ofdown::{Command, Job, Phase, Service, Snapshot, sample, suggested_name};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use std::{
+    cell::RefCell,
+    fs,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::{Arc, Mutex},
+};
+#[cfg(windows)]
+use tray_icon::{
+    MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    menu::{Menu, MenuEvent, MenuItem},
+};
+
+fn size(n: u64) -> String {
+    if n < 1000 {
+        format!("{n} B")
+    } else if n < 1_000_000 {
+        format!("{:.1} KB", n as f64 / 1000.)
+    } else if n < 1_000_000_000 {
+        format!("{:.2} MB", n as f64 / 1e6)
+    } else {
+        format!("{:.2} GB", n as f64 / 1e9)
+    }
+}
+fn dir_space(path: &Path) -> String {
+    match ofdown::available(path) {
+        Ok(n) => {
+            let drive = path.to_string_lossy();
+            let drive = drive.get(..2).filter(|s| s.ends_with(':')).unwrap_or("");
+            format!("{drive} 可用 {}", size(n))
+        }
+        Err(_) => "检查保存目录".into(),
+    }
+}
+fn local_time(epoch: Option<i64>, fmt: &str) -> String {
+    epoch
+        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        .map(|t| t.with_timezone(&chrono::Local).format(fmt).to_string())
+        .unwrap_or_default()
+}
+
+fn source_hint(ui: &App, raw: &str) {
+    let (label, hint) = match parse_source(raw).map(|(kind, _)| kind).unwrap_or_default() {
+        Protocol::Torrent => ("BT 种子", "会直连其他节点并公开 IP，留空可使用种子内名称"),
+        Protocol::Magnet => ("磁力链接", "会直连其他节点并公开 IP，留空可使用种子内名称"),
+        Protocol::Ftp => ("匿名 FTP", "明文直连，建议提供可信的 SHA-256"),
+        Protocol::Hls => ("HLS 点播", "支持未加密的点播列表，不支持直播或独立音轨"),
+        Protocol::Http => ("HTTP", ""),
+    };
+    ui.set_protocol(label.into());
+    ui.set_source_hint(hint.into());
+}
+
+fn task(j: &Job) -> Task {
+    let done = j.phase == Phase::Done;
+    let units = j.total.is_none() && j.units_total > 0;
+    let ratio = if done {
+        1.
+    } else if units {
+        j.units_done as f32 / j.units_total as f32
+    } else {
+        j.total
+            .filter(|t| *t != 0)
+            .map_or(0., |n| j.bytes as f32 / n as f32)
+    };
+    let percent = if done || j.total.is_some() || units {
+        format!("{}%", (ratio * 100.) as i32)
+    } else {
+        "—".into()
+    };
+    let speed = if j.rate > 0. {
+        format!("{}/s", size(j.rate as u64))
+    } else {
+        String::new()
+    };
+    let bt = j.bt.filter(|_| j.phase == Phase::Running);
+    let state = match bt {
+        Some(p) if p.activity == ofdown::BtActivity::Connecting && j.rate <= 0. => "连接节点",
+        Some(p) if j.rate <= 0. && p.connected_peers == 0 => "寻找节点",
+        Some(_) if j.rate <= 0. => "等待数据",
+        _ if j.yielded && j.phase == Phase::RetryWait => "让位等待",
+        _ => j.phase.label(),
+    };
+    let eta = if j.queue_position > 0 {
+        format!("队列第 {} 位", j.queue_position)
+    } else if j.yielded && j.phase == Phase::RetryWait {
+        format!("{} 秒后重新排队", j.remaining)
+    } else if let Some(at) = j.start_at {
+        if local_time(Some(at), "%Y") == chrono::Local::now().format("%Y").to_string() {
+            local_time(Some(at), "%m-%d %H:%M")
+        } else {
+            local_time(Some(at), "%Y-%m-%d")
+        }
+    } else if let Some(n) = j.total
+        && j.rate > 0.
+    {
+        let secs = (n.saturating_sub(j.bytes) as f64 / j.rate).ceil() as u64;
+        if secs >= 3600 {
+            format!("剩余 {} 小时", secs / 3600)
+        } else if secs >= 60 {
+            format!("剩余 {} 分", secs / 60)
+        } else {
+            format!("剩余 {secs} 秒")
+        }
+    } else {
+        String::new()
+    };
+    let bytes = if units && !done {
+        format!("{} · {}/{} 段", size(j.bytes), j.units_done, j.units_total)
+    } else if let Some(total) = j.total
+        && !done
+    {
+        format!("{} / {}", size(j.bytes), size(total))
+    } else {
+        size(j.bytes)
+    };
+    let action = match j.phase {
+        Phase::Done => "定位",
+        Phase::Problem | Phase::Paused if j.needs_restart() => "新建",
+        Phase::Problem => "重试",
+        Phase::Paused => "继续",
+        Phase::Checking | Phase::Publishing | Phase::Pausing => "",
+        _ => "暂停",
+    };
+    let resume = if done {
+        "—"
+    } else if j.needs_restart() {
+        "需要新建"
+    } else if j.resumable() {
+        "支持"
+    } else if j.bytes == 0 {
+        "待确认"
+    } else {
+        "不可安全续传"
+    };
+    let check = if j.expected.is_empty() {
+        if done {
+            "复制摘要"
+        } else {
+            "未提供校验值"
+        }
+    } else if done {
+        "已通过 · 复制"
+    } else if j.phase == Phase::Problem && j.message.contains("SHA-256") {
+        "不匹配 · 复制"
+    } else {
+        "待校验"
+    };
+    let mut note = if j.phase == Phase::RetryWait && j.yielded {
+        format!(
+            "{}。可从任务菜单优先下载，或暂停以取消自动恢复。",
+            j.message
+        )
+    } else if j.phase == Phase::RetryWait {
+        format!(
+            "{} 秒后进行第 {} 次重试。{}",
+            j.remaining, j.attempts, j.message
+        )
+    } else if !j.message.is_empty() {
+        j.message.clone()
+    } else if j.needs_restart() {
+        "来源不支持安全续传，中断后需要新建下载。".into()
+    } else if done && j.directory {
+        "目录已保存。SHA-256 对应种子中的完整字节流，含填充数据。".into()
+    } else if done {
+        "点击保存位置可打开目录，点击 SHA-256 可复制结果。".into()
+    } else if j.phase == Phase::Scheduled {
+        "到时自动开始。暂停将取消定时，退出时会保留计划。".into()
+    } else if let Some(p) = bt {
+        if j.rate > 0. {
+            "进度按已校验分块计算。点击 BT 节点查看接收曲线。".into()
+        } else {
+            format!(
+                "{}，{}。点击 BT 节点查看详情。",
+                p.activity.label(),
+                p.last_payload()
+            )
+        }
+    } else if j.protocol.p2p() && j.phase == Phase::Paused {
+        "继续时会重新核对已保存的分块。".into()
+    } else if j.protocol != Protocol::Http {
+        match j.protocol {
+            _ if !j.strategy.is_empty() => j.strategy.clone(),
+            Protocol::Ftp => "匿名 FTP · 续传时核对服务器和本地文件。".into(),
+            Protocol::Hls => "按已完成的媒体段显示进度，中断后重取未完整的段。".into(),
+            _ => "正在连接 BT 节点，下载过程中会校验每个分块。".into(),
+        }
+    } else if j.phase == Phase::Paused {
+        "可在右上角切换传输方式。继续时会重新核对已保存的文件。".into()
+    } else if j.phase == Phase::Running && !j.single {
+        match j.strategy.as_str() {
+            "" => "正在测量单流速度".into(),
+            "智能分段" => "各段按顺序写入，进度只统计已写入文件的数据。".into(),
+            text => text.into(),
+        }
+    } else {
+        String::new()
+    };
+    if !j.archive_notice.is_empty() {
+        if !note.is_empty() {
+            note.push('\n');
+        }
+        note.push_str(&j.archive_notice);
+    }
+    let kind = if j.directory {
+        "文件夹"
+    } else {
+        ofdown::category(&j.name)
+    };
+    let scheme = match j.protocol {
+        Protocol::Magnet => "磁力",
+        Protocol::Torrent => "BT",
+        p => p.label(),
+    };
+    let icon = if j.phase == Phase::Problem {
+        "!".into()
+    } else if j.directory {
+        "DIR".into()
+    } else {
+        Path::new(&j.name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .filter(|ext| {
+                !ext.is_empty() && ext.len() <= 4 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+            .map(|s| s.to_ascii_uppercase())
+            .unwrap_or_else(|| {
+                if j.protocol.p2p() {
+                    "BT".into()
+                } else {
+                    "↓".into()
+                }
+            })
+    };
+    let caption = if j.total.is_none() && j.bytes == 0 && !done {
+        format!("{scheme}  ·  {kind}")
+    } else if j.protocol == Protocol::Http {
+        bytes.clone()
+    } else {
+        format!("{scheme}  ·  {bytes}")
+    };
+    Task {
+        caption: caption.into(),
+        peers: bt
+            .map(|p| format!("{} 活跃 · {} 已连接", p.active_peers, p.connected_peers))
+            .unwrap_or_default()
+            .into(),
+        kind: kind.into(),
+        queued: j.phase == Phase::Queued,
+        prioritize: j.phase == Phase::Queued || (j.phase == Phase::RetryWait && j.yielded),
+        http: j.protocol == Protocol::Http,
+        change_magnet: j.can_change_magnet_sources(),
+        public_magnet: j.public_magnet,
+        when: local_time(j.start_at.or(j.completed_at), "%Y-%m-%d %H:%M").into(),
+        limit: if j.limit_kib == 0 {
+            "不限速 · 设置".into()
+        } else {
+            format!("{} KiB/s", j.limit_kib).into()
+        },
+        manual: j.single,
+        transfer: if j.protocol != Protocol::Http {
+            j.protocol.label().into()
+        } else if done && j.peak > 1 {
+            format!("分段 · 峰值 {} 路", j.peak)
+        } else if j.lanes > 1 {
+            format!("智能分段 · {} 路", j.lanes)
+        } else if j.single {
+            "手动单流".into()
+        } else if j.lanes == 1 {
+            "自动 · 单流".into()
+        } else if j.peak > 1 {
+            format!("自动 · 峰值 {} 路", j.peak)
+        } else {
+            "自动".into()
+        }
+        .into(),
+        key: j.id.clone().into(),
+        name: j.name.clone().into(),
+        host: if bt.is_some() && !speed.is_empty() {
+            format!("接收速度  ·  {speed}").into()
+        } else if j.host == "demo.ofdown.invalid" {
+            "本地示例 · 16 MiB".into()
+        } else {
+            j.host.clone().into()
+        },
+        place: j.folder.to_string_lossy().as_ref().into(),
+        size: bytes.into(),
+        speed: speed.into(),
+        eta: eta.into(),
+        state: state.into(),
+        ratio,
+        percent: percent.into(),
+        group: j.phase.group(),
+        action: action.into(),
+        note: note.into(),
+        resume: resume.into(),
+        check: check.into(),
+        icon: icon.into(),
+    }
+}
+
+enum Pending {
+    Bulk(Bulk, Vec<String>),
+    Remove(String),
+    Pause(String),
+    PublicMagnet(String),
+    Exit,
+    Hide,
+}
+#[derive(Default)]
+struct View {
+    proxy: String,
+    discovery: discovery::Draft,
+    torrent: torrent::Draft,
+    history: History,
+    visible: Vec<String>,
+    rows: Rc<VecModel<Task>>,
+    settings: Settings,
+    destinations: Arc<SaveOptions>,
+    recent: preferences::RecentFolders,
+    awake: preferences::Awake,
+    limit_id: String,
+    jobs: Vec<Job>,
+    selected: String,
+    pending: Option<Pending>,
+    last_guess: String,
+    hide_seen: bool,
+    actions: completion::Actions,
+}
+impl View {
+    fn active(&self) -> bool {
+        self.jobs.iter().any(|j| j.phase.group() == 1)
+    }
+    // A progress message changes exactly one row. Rebuild the list only
+    // when the filter, file identity, or available bulk operations can change.
+    fn progress(&mut self, ui: &App, mut next: Job, redraw: bool) -> bool {
+        let Some(old) = self.jobs.iter_mut().find(|j| j.id == next.id) else {
+            return redraw;
+        };
+        let rebuild = redraw
+            || old.phase.group() != next.phase.group()
+            || old.name != next.name
+            || Bulk::Pause.accepts(old) != Bulk::Pause.accepts(&next);
+        std::mem::swap(old, &mut next);
+        if rebuild {
+            return true;
+        }
+        if let Some(index) = self.visible.iter().position(|key| *key == old.id) {
+            let row = task(old);
+            if self.selected == old.id {
+                ui.set_current(row.clone());
+                discovery::details(ui, Some(old));
+            }
+            self.rows.set_row_data(index, row);
+        }
+        false
+    }
+    fn summary(&self, ui: &App) {
+        let mut rate = 0.;
+        let mut active = 0;
+        for j in &self.jobs {
+            if j.phase == Phase::Running {
+                rate += j.rate;
+                active += 1;
+            }
+        }
+        ui.set_summary(
+            format!(
+                "↓  {}/s        {} 个任务正在传输",
+                size(rate as u64),
+                active
+            )
+            .into(),
+        );
+    }
+    fn render(&mut self, ui: &App) {
+        let (kib, alternate) = self.settings.active_download_limit();
+        let label = if alternate { "备用" } else { "全局" };
+        ui.set_global_caption(if kib == 0 {
+            format!("{label}不限速").into()
+        } else {
+            format!("{label} {kib} KiB/s").into()
+        });
+        let q = ui.get_query().trim().to_lowercase();
+        let kind = ui.get_kind();
+        let mut counts = [0; 5];
+        let mut actions = [0; 4];
+        let mut rows = vec![];
+        for j in &self.jobs {
+            if (!kind.is_empty() && ofdown::category(&j.name) != kind.as_str())
+                || !j.name.to_lowercase().contains(&q)
+            {
+                continue;
+            }
+            let g = j.phase.group();
+            counts[0] += 1;
+            counts[g as usize] += 1;
+            if ui.get_selected_filter() == 0 || ui.get_selected_filter() == g {
+                for (count, action) in
+                    actions
+                        .iter_mut()
+                        .zip([Bulk::Pause, Bulk::Resume, Bulk::Retry, Bulk::Clear])
+                {
+                    if action.accepts(j) {
+                        *count += 1;
+                    }
+                }
+                rows.push(task(j))
+            }
+        }
+        if self.history.filter.query == q && self.history.filter.kind == kind.as_str() {
+            let total = self.history.total.min(i32::MAX as usize) as i32;
+            counts[0] += total - counts[4];
+            counts[4] = total;
+        }
+        ui.set_history_page((self.history.filter.page + 1) as i32);
+        ui.set_history_pages(self.history.pages() as i32);
+        ui.set_pause_count(actions[0]);
+        ui.set_resume_count(actions[1]);
+        ui.set_retry_count(actions[2]);
+        ui.set_clear_count(actions[3]);
+        if ui.get_oldest() {
+            rows.reverse()
+        }
+        let old_index = self
+            .visible
+            .iter()
+            .position(|key| *key == self.selected)
+            .unwrap_or(0);
+        self.visible = rows.iter().map(|t| t.key.to_string()).collect();
+        let selected = rows
+            .iter()
+            .find(|t| t.key.as_str() == self.selected)
+            .or_else(|| rows.get(old_index.min(rows.len().saturating_sub(1))))
+            .cloned()
+            .unwrap_or_default();
+        self.selected = selected.key.to_string();
+        ui.set_current(selected);
+        discovery::details(ui, self.jobs.iter().find(|j| j.id == self.selected));
+        self.rows.set_vec(rows);
+        let filters: Vec<_> = ["全部任务", "进行中", "已暂停", "需处理", "已完成"]
+            .into_iter()
+            .zip(["\u{e80a}", "\u{e896}", "\u{e769}", "\u{e7ba}", "\u{e73e}"])
+            .enumerate()
+            .map(|(i, (name, icon))| Filter {
+                name: name.into(),
+                icon: if cfg!(windows) {
+                    icon
+                } else {
+                    ["▦", "↓", "Ⅱ", "!", "✓"][i]
+                }
+                .into(),
+                count: counts[i],
+            })
+            .collect();
+        ui.set_filters(ModelRc::from(filters.as_slice()));
+        self.summary(ui);
+    }
+    fn ask(&mut self, ui: &App, pending: Pending, title: &str, body: String, label: &str) {
+        self.pending = Some(pending);
+        ui.set_confirm_title(title.into());
+        ui.set_confirm_body(body.into());
+        ui.set_confirm_label(label.into());
+        ui.set_modal(2);
+    }
+    fn request_exit(&mut self, ui: &App) {
+        if self.active() {
+            let n = self
+                .jobs
+                .iter()
+                .filter(|j| j.phase.group() == 1 && j.needs_restart())
+                .count();
+            self.ask(
+                ui,
+                Pending::Exit,
+                "保存进度并退出？",
+                format!(
+                    "传输将暂停，其中 {n} 个暂不支持续传。定时计划会保留，错过的计划需手动继续。"
+                ),
+                "保存并退出",
+            )
+        } else {
+            let _ = slint::quit_event_loop();
+        }
+    }
+    fn new_form(&mut self, ui: &App, url: String) {
+        self.torrent.close(ui);
+        self.form_folder(ui);
+        source_hint(ui, &url);
+        self.last_guess = suggested_name(&url);
+        ui.set_url(url.into());
+        ui.set_filename(self.last_guess.clone().into());
+        ui.set_checksum("".into());
+        ui.set_single(self.settings.single);
+        ui.set_task_ranges("".into());
+        ui.invoke_new_task();
+    }
+    fn form_folder(&self, ui: &App) {
+        ui.set_categorize(self.settings.categorize);
+        ui.set_archive_group(self.destinations.category_group.clone().into());
+        ui.set_folder(
+            self.recent
+                .initial(&self.destinations)
+                .to_string_lossy()
+                .as_ref()
+                .into(),
+        );
+    }
+    fn paste(&mut self, ui: &App, text: &str) {
+        let input = match ofdown::extract_links(text) {
+            Ok(input) => input,
+            Err(err) => {
+                self.new_form(ui, String::new());
+                ui.set_warning(err.into());
+                return;
+            }
+        };
+        let mut hint = format!("识别到 {} 条链接", input.urls.len());
+        if input.duplicates > 0 {
+            hint.push_str(&format!("，去重 {} 条", input.duplicates));
+        }
+        if input.invalid > 0 {
+            hint.push_str(&format!("，跳过无效链接 {} 条", input.invalid));
+        }
+        hint.push_str("。请核对后再下载。");
+        if input.urls.len() == 1 {
+            self.new_form(ui, input.urls.into_iter().next().unwrap());
+        } else {
+            ui.set_single(self.settings.single);
+            self.form_folder(ui);
+            ui.set_busy(false);
+            ui.set_batch_text(input.urls.join("\n").into());
+            ui.invoke_open_batch();
+        }
+        ui.set_warning(hint.into());
+    }
+    fn action(&mut self, ui: &App, service: &Service, root: &Path, cmd: &str, id: &str) {
+        match cmd {
+            "feed-edit" => self.discovery.edit(ui),
+            "feed-refresh" => self.discovery.refresh(ui, service),
+            #[cfg(windows)]
+            "system-status" | "login-enable" | "login-disable" | "associate-enable"
+            | "associate-disable" | "default-apps" => {
+                windows_integration::action(ui, cmd);
+            }
+            "settings" => {
+                if cfg!(feature = "bt")
+                    && let Err(e) = self.discovery.open(ui, service)
+                {
+                    ui.set_info(e.into());
+                    return;
+                }
+                ui.set_section(0);
+                ui.set_proxy_mode(match self.proxy.as_str() {
+                    "" => 0,
+                    "direct" => 1,
+                    _ => 2,
+                });
+                ui.set_proxy(if ui.get_proxy_mode() == 2 {
+                    self.proxy.clone().into()
+                } else {
+                    "".into()
+                });
+                ui.set_categorize(self.settings.categorize);
+                ui.set_notify(self.settings.notify);
+                ui.set_reveal(self.settings.reveal);
+                ui.set_slots(self.settings.concurrent.to_string().into());
+                ui.set_range_limit(self.settings.range_limit.to_string().into());
+                ui.set_speed_limit(self.settings.global_kib.to_string().into());
+                ui.set_retries(self.settings.retries.to_string().into());
+                transfer_settings::load(ui, self.settings);
+                preferences::load(ui, self.settings.desktop, &self.destinations);
+                ui.set_single(self.settings.single);
+                ui.set_warning("".into());
+                ui.set_busy(false);
+                ui.set_modal(3);
+            }
+            "limit" => {
+                let Some(j) = self.jobs.iter().find(|j| j.id == id) else {
+                    return;
+                };
+                self.limit_id = j.id.clone();
+                ui.set_speed_limit(j.limit_kib.to_string().into());
+                ui.set_limit_name(j.name.clone().into());
+                ui.set_warning("".into());
+                ui.set_busy(false);
+                ui.set_modal(5);
+            }
+            "save" if !ui.get_busy() => {
+                let Ok(kib) = ui.get_speed_limit().trim().parse::<u32>() else {
+                    ui.set_section(0);
+                    ui.set_warning("请输入非负整数，0 表示不限速".into());
+                    return;
+                };
+                if ui.get_modal() == 3 {
+                    let (queue, rate_plan) = match transfer_settings::queue(ui, self.settings.queue)
+                        .and_then(|queue| {
+                            transfer_settings::rate(ui, self.settings.rate_plan)
+                                .map(|rate| (queue, rate))
+                        }) {
+                        Ok(prefs) => prefs,
+                        Err(e) => {
+                            ui.set_warning(e.into());
+                            return;
+                        }
+                    };
+                    let (desktop, destinations) = match preferences::read(ui, &self.destinations) {
+                        Ok(values) => values,
+                        Err(e) => {
+                            ui.set_warning(e.into());
+                            return;
+                        }
+                    };
+                    let settings = Settings {
+                        categorize: ui.get_categorize(),
+                        notify: ui.get_notify(),
+                        reveal: ui.get_reveal(),
+                        global_kib: kib,
+                        single: ui.get_single(),
+                        concurrent: ui.get_slots().trim().parse().unwrap_or(0),
+                        range_limit: ui.get_range_limit().trim().parse().unwrap_or(0),
+                        retries: ui.get_retries().trim().parse().unwrap_or(255),
+                        queue,
+                        rate_plan,
+                        desktop,
+                    };
+                    if let Err(e) = settings.validate() {
+                        ui.set_section(0);
+                        ui.set_warning(e.into());
+                        return;
+                    }
+                    let proxy = match ui.get_proxy_mode() {
+                        0 => String::new(),
+                        1 => "direct".into(),
+                        _ => {
+                            let raw = ui.get_proxy().trim().to_owned();
+                            if raw.is_empty() || raw == "direct" {
+                                ui.set_section(1);
+                                ui.set_warning("请填写手动代理地址".into());
+                                return;
+                            }
+                            raw
+                        }
+                    };
+                    let discovery = if cfg!(feature = "bt") {
+                        if ui.get_refreshing() {
+                            return;
+                        }
+                        match self.discovery.read(ui) {
+                            Ok(p) => Some(Box::new(p)),
+                            Err(e) => {
+                                ui.set_warning(e.into());
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    ui.set_busy(true);
+                    service.send(Command::Profile(
+                        settings,
+                        proxy,
+                        discovery,
+                        Box::new(destinations),
+                    ));
+                } else if ui.get_modal() == 5 {
+                    ui.set_busy(true);
+                    service.send(Command::Limit(self.limit_id.clone(), kib));
+                }
+            }
+            "batch" => {
+                self.form_folder(ui);
+                ui.set_single(self.settings.single);
+                ui.set_busy(false);
+                ui.set_batch_text("".into());
+                ui.set_warning("".into());
+                ui.invoke_open_batch();
+            }
+            "clear-recent" => {
+                let text = match self.recent.clear(root) {
+                    Ok(()) => "最近目录已清空".to_owned(),
+                    Err(err) => err,
+                };
+                self.recent.show(ui);
+                ui.set_warning(text.into());
+            }
+            "count" => ui.set_warning(batch_hint(&ui.get_batch_text()).into()),
+            "new" => self.new_form(ui, String::new()),
+            "browser" | "system-open" if ui.get_modal() == 0 && !ui.get_busy() => {
+                self.new_form(ui, id.into());
+                ui.set_warning(
+                    if cmd == "browser" {
+                        "来自浏览器 · 请核对下载地址。未带入登录信息。"
+                    } else {
+                        "来自系统关联 · 请核对种子来源和保存目录。"
+                    }
+                    .into(),
+                );
+            }
+            "sample" => {
+                self.new_form(ui, sample::URL.into());
+                ui.set_checksum(sample::HASH.into());
+                ui.set_warning("本地生成 16 MiB 文件，可切换自动分段和单流对比。".into());
+            }
+            "paste" => match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
+                Ok(text) => self.paste(ui, &text),
+                Err(_) => ui.set_info("无法读取剪贴板文本，请先复制下载链接".into()),
+            },
+            #[cfg(feature = "smoke")]
+            "paste-test" => self.paste(ui, id),
+            "schedule" => {
+                ui.set_scheduled(true);
+                let time = chrono::Local::now() + chrono::Duration::hours(1);
+                ui.set_start_time(time.format("%Y-%m-%d %H:%M").to_string().into());
+                ui.set_warning("按本地时间开始，请保持 OFDown 运行。错过时间后需手动继续。".into());
+            }
+            "guess" => {
+                ui.set_public_magnet(false);
+                source_hint(ui, &ui.get_url());
+                ui.set_warning("".into());
+                if ui.get_url() != sample::URL && ui.get_checksum() == sample::HASH {
+                    ui.set_warning("".into());
+                    ui.set_checksum("".into());
+                }
+                let guess = suggested_name(&ui.get_url());
+                if ui.get_filename().is_empty() || ui.get_filename().as_str() == self.last_guess {
+                    ui.set_filename(guess.clone().into())
+                }
+                self.last_guess = guess;
+            }
+            "torrent-back" if !ui.get_busy() => {
+                self.torrent.close(ui);
+                ui.set_warning("".into());
+                ui.set_modal(1);
+            }
+            "torrent-filter" | "torrent-parent" | "torrent-folder" | "torrent-file"
+            | "torrent-all" | "torrent-none" | "torrent-invert"
+                if !ui.get_busy() =>
+            {
+                self.torrent.action(ui, cmd, id);
+            }
+            "submit" | "torrent-start" | "torrent-add" if !ui.get_busy() => {
+                if cmd == "submit"
+                    && ui.get_modal() == 1
+                    && parse_source(&ui.get_url()).is_ok_and(|(kind, _)| kind.p2p())
+                {
+                    self.torrent.open(ui, service);
+                    return;
+                }
+                let at = if ui.get_scheduled() {
+                    match ofdown::parse_schedule(&ui.get_start_time()) {
+                        Ok(at) => Some(at),
+                        Err(e) => {
+                            ui.set_warning(e.into());
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                ui.set_busy(true);
+                if ui.get_modal() == 4 {
+                    service.send(
+                        Command::Batch {
+                            urls: ui.get_batch_text().to_string(),
+                            folder: PathBuf::from(ui.get_folder().trim()),
+                            single: ui.get_single(),
+                        }
+                        .at(at),
+                    );
+                    return;
+                }
+                let url = ui.get_url().to_string();
+                let name = ui.get_filename().to_string();
+                let folder = PathBuf::from(ui.get_folder().trim());
+                let expected = ui.get_checksum().to_string();
+                let command = if ui.get_modal() == 11 {
+                    let Some(selection) = self.torrent.selection() else {
+                        ui.set_busy(false);
+                        return;
+                    };
+                    Command::AddBt {
+                        url,
+                        name,
+                        folder,
+                        expected,
+                        selection,
+                        public: ui.get_public_magnet(),
+                        paused: cmd == "torrent-add",
+                    }
+                } else if ui.get_public_magnet() && ui.get_protocol() == "磁力链接" {
+                    Command::PublicMagnet {
+                        url,
+                        name,
+                        folder,
+                        expected,
+                    }
+                } else if ui.get_protocol() == "HTTP"
+                    && !ui.get_single()
+                    && !ui.get_task_ranges().trim().is_empty()
+                {
+                    let raw = ui.get_task_ranges();
+                    let Ok(range_limit @ 2..=32) = raw.trim().parse::<u8>() else {
+                        ui.set_busy(false);
+                        ui.set_warning("分段上限需为 2–32，留空则跟随全局设置。".into());
+                        return;
+                    };
+                    Command::AddHttp {
+                        range_limit,
+                        url,
+                        name,
+                        folder,
+                        expected,
+                    }
+                } else {
+                    Command::Add {
+                        single: ui.get_single(),
+                        url,
+                        name,
+                        folder,
+                        expected,
+                    }
+                };
+                service.send(command.at(at));
+            }
+            "select" => {
+                self.selected = id.to_string();
+                self.render(ui);
+            }
+            "previous" | "next" => {
+                if let Some(index) = self.visible.iter().position(|key| *key == self.selected) {
+                    let next = if cmd == "previous" {
+                        index.saturating_sub(1)
+                    } else {
+                        (index + 1).min(self.visible.len() - 1)
+                    };
+                    self.selected = self.visible[next].clone();
+                    self.render(ui);
+                    ui.invoke_scroll_to(next as i32);
+                }
+            }
+            "filter" | "page-next" | "page-prev" => {
+                let page = match cmd {
+                    "page-next" => (self.history.filter.page + 1).min(self.history.pages() - 1),
+                    "page-prev" => self.history.filter.page.saturating_sub(1),
+                    _ => 0,
+                };
+                let wanted = HistoryFilter {
+                    query: ui.get_query().trim().to_lowercase(),
+                    kind: ui.get_kind().to_string(),
+                    oldest: ui.get_oldest(),
+                    page,
+                };
+                self.selected.clear();
+                service.send(Command::History(wanted));
+                self.render(ui);
+                ui.invoke_scroll_to(0);
+            }
+            "bulk" => {
+                let (action, title, label, detail) = match id {
+                    "pause" => (
+                        Bulk::Pause,
+                        "暂停所选范围的任务？",
+                        "暂停",
+                        "定时会取消，临时文件会保留。",
+                    ),
+                    "resume" => (
+                        Bulk::Resume,
+                        "继续所选范围的任务？",
+                        "继续",
+                        "将按队列顺序连接下载来源。",
+                    ),
+                    "retry" => (
+                        Bulk::Retry,
+                        "重试所选范围的任务？",
+                        "重试",
+                        "将重新连接下载来源并核对本地进度。",
+                    ),
+                    "clear" => (
+                        Bulk::Clear,
+                        "移除完成记录？",
+                        "移除记录",
+                        "磁盘上的文件和其他页的记录会保留。",
+                    ),
+                    _ => return,
+                };
+                let visible: std::collections::HashSet<_> = self.visible.iter().collect();
+                let ids: Vec<_> = self
+                    .jobs
+                    .iter()
+                    .filter(|j| visible.contains(&j.id) && action.accepts(j))
+                    .map(|j| j.id.clone())
+                    .collect();
+                if ids.is_empty() {
+                    ui.set_modal(0);
+                    return;
+                }
+                let count = ids.len();
+                self.ask(
+                    ui,
+                    Pending::Bulk(action, ids),
+                    title,
+                    format!("本次只处理当前列表中的 {count} 项。{detail}"),
+                    label,
+                );
+            }
+            "theme" => {
+                let _ = fs::write(
+                    root.join("theme"),
+                    if ui.get_dark() { "dark" } else { "light" },
+                );
+            }
+            "exit" => self.request_exit(ui),
+            "double-click" => {
+                let Some(job) = self.jobs.iter().find(|j| j.id == id) else {
+                    return;
+                };
+                let preferences = self.settings.desktop;
+                if (job.phase == Phase::Done && preferences.done_double_reveal)
+                    || (matches!(
+                        job.phase,
+                        Phase::Paused | Phase::Running | Phase::Connecting
+                    ) && preferences.active_double_pause
+                        && !job.needs_restart())
+                {
+                    self.action(ui, service, root, "act", id);
+                }
+            }
+            "confirm" => {
+                ui.set_modal(0);
+                match self.pending.take() {
+                    Some(Pending::Bulk(action, ids)) => service.send(Command::Bulk(action, ids)),
+                    Some(Pending::Remove(key)) => service.send(Command::Remove(key)),
+                    Some(Pending::Pause(key)) => service.send(Command::Toggle(key)),
+                    Some(Pending::PublicMagnet(key)) => {
+                        service.send(Command::SetPublicMagnet(key, true))
+                    }
+                    Some(Pending::Exit) => {
+                        let _ = slint::quit_event_loop();
+                    }
+                    Some(Pending::Hide) => {
+                        self.hide_seen = true;
+                        let _ = ui.hide();
+                    }
+                    None => {}
+                }
+            }
+            _ => {
+                let Some(j) = self.jobs.iter().find(|j| j.id == id).cloned() else {
+                    return;
+                };
+                match cmd {
+                    "priority" => service.send(Command::Prioritize(j.id)),
+                    "switch-mode" => service.send(Command::SetSingle(j.id, !j.single)),
+                    "magnet-sources" if j.can_change_magnet_sources() => {
+                        if j.public_magnet {
+                            service.send(Command::SetPublicMagnet(j.id, false));
+                        } else {
+                            self.ask(ui,Pending::PublicMagnet(j.id),"确认这是公开磁链？",
+                                "继续下载时，允许在获取元数据前将信息哈希发给已配置的补充来源。私有资源请保持关闭。此选择只影响当前任务。".into(),
+                                "允许提前找源");
+                        }
+                    }
+                    "act" if j.phase == Phase::Done => {
+                        if let Err(e) = completion::reveal(&j.target()) {
+                            ui.set_info(e.into());
+                        }
+                    }
+                    "path" if j.phase == Phase::Done => {
+                        let copied = arboard::Clipboard::new()
+                            .and_then(|mut cb| {
+                                cb.set_text(j.target().to_string_lossy().into_owned())
+                            })
+                            .is_ok();
+                        ui.set_info(
+                            if copied {
+                                "已复制文件路径"
+                            } else {
+                                "无法写入剪贴板"
+                            }
+                            .into(),
+                        );
+                    }
+                    "folder" => {
+                        if let Err(e) = completion::open_folder(&j.folder) {
+                            ui.set_info(e.into());
+                        }
+                    }
+                    "hash"
+                        if !j.digest.is_empty()
+                            && (j.phase == Phase::Done || j.message.contains("SHA-256")) =>
+                    {
+                        let ok = arboard::Clipboard::new()
+                            .and_then(|mut c| c.set_text(&j.digest))
+                            .is_ok();
+                        ui.set_info(
+                            if ok {
+                                "已复制实际 SHA-256"
+                            } else {
+                                "无法写入剪贴板"
+                            }
+                            .into(),
+                        );
+                    }
+                    "act" if j.needs_restart() && j.phase == Phase::Running => self.ask(
+                        ui,
+                        Pending::Pause(j.id),
+                        "暂停后可能要重新下载",
+                        format!(
+                            "此来源无法安全续传。暂停后已下载的 {} 会保留，但无法直接接续。",
+                            size(j.bytes)
+                        ),
+                        "仍然暂停",
+                    ),
+                    "act" if j.needs_restart() => {
+                        let raw = j.restart_source().unwrap_or_default();
+                        self.new_form(ui, raw);
+                        ui.set_folder(
+                            j.restart_folder(self.settings.categorize)
+                                .to_string_lossy()
+                                .as_ref()
+                                .into(),
+                        );
+                        ui.set_checksum(j.expected.into());
+                        ui.set_filename(j.name.into());
+                        ui.set_single(j.single);
+                        if j.range_limit != 0 {
+                            ui.set_task_ranges(j.range_limit.to_string().into());
+                        }
+                        ui.set_warning("新任务将从头开始。原任务和已下载的部分会保留。".into());
+                    }
+                    "act" => {
+                        self.selected = j.id.clone();
+                        service.send(Command::Toggle(j.id));
+                    }
+                    "remove" if j.phase == Phase::Done => self.ask(
+                        ui,
+                        Pending::Remove(j.id),
+                        "移除记录？",
+                        format!("{} 会保留在磁盘上。", j.name),
+                        "移除记录",
+                    ),
+                    "remove" => self.ask(
+                        ui,
+                        Pending::Remove(j.id),
+                        "取消下载？",
+                        format!("将移除 {} 并清理 {} 的临时数据。", j.name, size(j.bytes)),
+                        "取消下载",
+                    ),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn batch_hint(text: &str) -> String {
+    match batch_urls(text) {
+        Err(e) => e,
+        Ok(urls) => format!(
+            "将创建 {} 个任务，已忽略 {} 条重复链接",
+            urls.len(),
+            text.lines().filter(|l| !l.trim().is_empty()).count() - urls.len()
+        ),
+    }
+}
+#[cfg(unix)]
+fn tray(_: &App) -> Option<completion::TrayIcon> {
+    None
+}
+
+#[cfg(windows)]
+fn tray(ui: &App) -> Option<TrayIcon> {
+    let show = MenuItem::new("打开 OFDown", true, None);
+    let exit = MenuItem::new("保存进度并退出", true, None);
+    let menu = Menu::with_items(&[&show, &exit]).ok()?;
+    let mut pixels = Vec::new();
+    for y in 0..32i32 {
+        for x in 0..32i32 {
+            let white = (14..=17).contains(&x) && (5..=20).contains(&y)
+                || (7..=24).contains(&x) && (19..=22).contains(&(y + (x - 16).abs()))
+                || (6..=25).contains(&x) && (25..=27).contains(&y);
+            let c = if white { 255 } else { 15 };
+            pixels.extend([c, c, c, 255]);
+        }
+    }
+    let tray = TrayIconBuilder::new()
+        .with_tooltip("OFDown")
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_icon(tray_icon::Icon::from_rgba(pixels, 32, 32).ok()?)
+        .build()
+        .ok()?;
+    let exit_id = exit.id().clone();
+    let weak = ui.as_weak();
+    MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        let quit = e.id == exit_id;
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            let _ = ui.show();
+            ui.window().set_minimized(false);
+            if quit {
+                ui.invoke_execute("exit".into(), "".into());
+            }
+        });
+    }));
+    let weak = ui.as_weak();
+    TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+        if matches!(
+            e,
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+        ) {
+            let _ = weak.upgrade_in_event_loop(|ui| {
+                let _ = ui.show();
+                ui.window().set_minimized(false);
+            });
+        }
+    }));
+    Some(tray)
+}
+
+pub fn run() -> Result<(), String> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let open = if args.first().is_some_and(|arg| arg == "--open") {
+        let source = args
+            .get(1)
+            .and_then(|arg| arg.to_str())
+            .filter(|_| args.len() == 2)
+            .filter(|arg| parse_source(arg).is_ok_and(|(protocol, _)| protocol.p2p()))
+            .ok_or("请选择本地 .torrent 文件或有效的 BT v1 磁力链接")?;
+        Some(source.to_owned())
+    } else {
+        None
+    };
+    let login = args.first().is_some_and(|arg| arg == "--login");
+    let root = ofdown::data_folder();
+    let ui = App::new().map_err(|e| e.to_string())?;
+    ui.set_windows(cfg!(windows));
+    ui.set_windows_desktop(cfg!(windows));
+    ui.set_bt_enabled(cfg!(feature = "bt"));
+    ui.set_version(env!("CARGO_PKG_VERSION").into());
+    let shortcut = if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Ctrl"
+    };
+    ui.set_shortcut_key(shortcut.into());
+    ui.set_build_info(format!("{} {}", std::env::consts::OS, std::env::consts::ARCH).into());
+    let mailbox = Arc::new(Mutex::new(Vec::<Snapshot>::new()));
+    let queue = mailbox.clone();
+    let weak = ui.as_weak();
+    let started = Service::incremental(root.clone(), move |snap| {
+        let mut q = queue.lock().unwrap();
+        let notify = q.is_empty();
+        if let Some(row) = &snap.changed {
+            if let Some(prior) = q
+                .iter_mut()
+                .rev()
+                .take_while(|s| s.changed.is_some())
+                .find(|s| s.changed.as_ref().is_some_and(|j| j.id == row.id))
+            {
+                *prior = snap;
+                return;
+            }
+            if q.len() >= 128 {
+                return;
+            }
+        } else {
+            // A complete snapshot subsumes pending rows. Retain acknowledgements
+            // and fresh notifications while a native file chooser is open.
+            q.retain(|s| {
+                s.saved || !s.error.is_empty() || s.created.is_some() || s.finished.is_some()
+            });
+            if q.len() >= 128 {
+                let pos = q.iter().position(|s| s.finished.is_some()).unwrap_or(0);
+                q.remove(pos);
+            }
+        }
+        q.push(snap);
+        drop(q);
+        if notify {
+            let _ = weak.upgrade_in_event_loop(|ui| ui.invoke_refresh());
+        }
+    });
+    let service = match started {
+        Ok(service) => Rc::new(service),
+        Err(err) => {
+            if login && err.contains("已经在运行") {
+                return Ok(());
+            }
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            let delivered = if let Some(open) = open.as_deref() {
+                rt.block_on(ofdown::bridge::open_bt(&root, open))
+            } else {
+                rt.block_on(ofdown::bridge::activate(&root))
+            };
+            if delivered {
+                return Ok(());
+            }
+            if open.is_some() && err.contains("已经在运行") {
+                return Err(
+                    "OFDown 正在处理另一项操作。请关闭弹窗后重新打开该种子或磁力链接。".into(),
+                );
+            }
+            return Err(err);
+        }
+    };
+    let initial = service.initial_settings();
+    let destinations = service.initial_destinations();
+    let recent = preferences::RecentFolders::load(&root, initial.desktop.recent_folders);
+    let folder = recent.initial(&destinations);
+    ui.set_folder(folder.to_string_lossy().as_ref().into());
+    ui.set_disk(dir_space(folder).into());
+    recent.show(&ui);
+    ui.set_dark(fs::read_to_string(root.join("theme")).as_deref().ok() == Some("dark"));
+    ui.set_info(format!("{shortcut} + N   新建下载      ·      {shortcut} + V   粘贴链接").into());
+    ui.on_destination_preview(|base, name, group| {
+        let guess = suggested_name(&name);
+        let options = SaveOptions {
+            category_group: group.to_string(),
+            ..Default::default()
+        };
+        options
+            .preview(
+                Path::new(base.trim()),
+                if guess.is_empty() { &name } else { &guess },
+                true,
+            )
+            .to_string_lossy()
+            .as_ref()
+            .into()
+    });
+    // A window opened just to inspect history does not need a tray menu.
+    // Once created it must stay alive even after the last hidden job finishes.
+    let tray_icon = Rc::new(std::cell::OnceCell::new());
+    let close_tray = tray_icon.clone();
+    // Only start hidden if the user explicitly requested it and there is
+    // already a native menu through which the window can be restored.
+    let start_in_tray = cfg!(windows)
+        && args.first().is_some_and(|arg| arg == "--tray")
+        && tray_icon.get_or_init(|| tray(&ui)).is_some();
+    let view = Rc::new(RefCell::new(View {
+        settings: initial,
+        destinations,
+        recent,
+        ..View::default()
+    }));
+    ui.set_rows(ModelRc::from(view.borrow().rows.clone()));
+    view.borrow_mut().render(&ui);
+    let state = view.clone();
+    let weak = ui.as_weak();
+    let base = root.clone();
+    let history_service = service.clone();
+    ui.on_refresh(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let mut v = state.borrow_mut();
+        let messages = std::mem::take(&mut *mailbox.lock().unwrap());
+        let mut redraw = false;
+        for snap in messages {
+            if let Some(changed) = snap.changed {
+                redraw = v.progress(&ui, *changed, redraw);
+                continue;
+            }
+            redraw = true;
+            let previous = v.settings;
+            v.settings = snap.settings;
+            v.destinations = snap.destinations;
+            v.proxy = snap.proxy;
+            v.history = snap.history;
+            if v.settings.desktop.tray_always
+                || v.settings.desktop.close == WindowClose::AlwaysTray
+                || snap.finished.is_some()
+                || snap.jobs.iter().any(|j| j.phase.group() == 1)
+            {
+                tray_icon.get_or_init(|| tray(&ui));
+            }
+            let prevent_sleep = snap.settings.desktop.prevent_sleep
+                && snap.jobs.iter().any(|j| {
+                    matches!(
+                        j.phase,
+                        Phase::Connecting | Phase::Running | Phase::Checking | Phase::Publishing
+                    )
+                });
+            if !v.awake.update(prevent_sleep) && snap.saved {
+                ui.set_info("系统未授予防休眠请求".into());
+            }
+            let icon = tray_icon.get().and_then(Option::as_ref);
+            if snap.saved && matches!(ui.get_modal(), 3 | 5) {
+                ui.set_busy(false);
+                ui.set_modal(0);
+                ui.set_info("设置已保存".into());
+            }
+            if previous.desktop.recent_folders != v.settings.desktop.recent_folders {
+                let limit = v.settings.desktop.recent_folders;
+                if let Err(e) = v.recent.trim(&base, limit) {
+                    ui.set_info(e.into());
+                }
+                v.recent.show(&ui);
+            }
+            if !snap.error.is_empty() {
+                if matches!(ui.get_modal(), 1 | 3 | 4 | 5 | 11) {
+                    if ui.get_modal() == 3 && snap.error.contains("代理") {
+                        ui.set_section(1);
+                    }
+                    ui.set_warning(snap.error.clone().into());
+                    ui.set_busy(false);
+                } else {
+                    ui.set_info(snap.error.into());
+                }
+            }
+            if let Some(id) = snap.created {
+                v.selected = id.clone();
+                ui.set_busy(false);
+                ui.set_modal(0);
+                ui.set_selected_filter(0);
+                ui.set_query("".into());
+                ui.set_kind("".into());
+                ui.set_oldest(false);
+                ui.invoke_scroll_to(0);
+                if v.history.filter != HistoryFilter::default() {
+                    history_service.send(Command::History(HistoryFilter::default()));
+                }
+                ui.set_url("".into());
+                ui.set_batch_text("".into());
+                ui.set_info(
+                    if ui.get_scheduled() {
+                        "任务已加入计划，请保持 OFDown 运行"
+                    } else if icon.is_some() && v.settings.desktop.close != WindowClose::Exit {
+                        "关闭窗口可将进行中的任务转入托盘"
+                    } else {
+                        "退出前会保存可恢复的进度"
+                    }
+                    .into(),
+                );
+                let limit = v.settings.desktop.recent_folders;
+                let folder = ui.get_folder();
+                if let Err(e) = v.recent.remember(&base, Path::new(folder.trim()), limit) {
+                    ui.set_info(e.into());
+                }
+                v.recent.show(&ui);
+                ui.set_disk(dir_space(Path::new(folder.trim())).into());
+                if let Some(job) = snap
+                    .jobs
+                    .iter()
+                    .find(|j| j.id == id && !j.archive_notice.is_empty())
+                {
+                    ui.set_info(job.archive_notice.clone().into());
+                }
+            }
+            v.actions.update(
+                &ui,
+                icon,
+                snap.settings,
+                &snap.jobs,
+                snap.finished.as_deref(),
+            );
+            v.jobs = snap.jobs;
+        }
+        if redraw {
+            v.render(&ui);
+        } else {
+            v.summary(&ui);
+        }
+    });
+    let state = view.clone();
+    let weak = ui.as_weak();
+    let svc = service.clone();
+    ui.on_execute(move |cmd: SharedString, id: SharedString| {
+        if let Some(ui) = weak.upgrade() {
+            // Native folder pickers may pump progress events while the dialog is open.
+            if cmd == "torrent" {
+                if let Some(torrent) = rfd::FileDialog::new()
+                    .add_filter("BT 种子", &["torrent"])
+                    .pick_file()
+                {
+                    ui.set_url(torrent.to_string_lossy().as_ref().into());
+                    ui.set_filename("".into());
+                    ui.set_checksum("".into());
+                    ui.invoke_execute("guess".into(), "".into());
+                }
+                return;
+            }
+            if cmd == "browse" {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_directory(ui.get_folder().as_str())
+                    .pick_folder()
+                {
+                    ui.set_folder(dir.to_string_lossy().as_ref().into());
+                }
+                return;
+            }
+            if cmd == "browse-pref" {
+                let value = match id.as_str() {
+                    "default" => ui.get_default_folder(),
+                    "add" => ui.get_torrent_add_folder(),
+                    "done" => ui.get_torrent_done_folder(),
+                    _ => return,
+                };
+                let start = if value.is_empty() {
+                    ui.get_folder()
+                } else {
+                    value
+                };
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_directory(start.as_str())
+                    .pick_folder()
+                {
+                    let path: SharedString = dir.to_string_lossy().as_ref().into();
+                    match id.as_str() {
+                        "default" => ui.set_default_folder(path),
+                        "add" => ui.set_torrent_add_folder(path),
+                        "done" => ui.set_torrent_done_folder(path),
+                        _ => {}
+                    }
+                }
+                return;
+            }
+            state.borrow_mut().action(&ui, &svc, &root, &cmd, &id)
+        }
+    });
+    let weak = ui.as_weak();
+    if service
+        .listen(move |url, reply| {
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                if reply.is_closed() {
+                    return;
+                }
+                if url.is_empty() {
+                    let visible = ui.show().is_ok();
+                    ui.window().set_minimized(false);
+                    let _ = reply.send(visible);
+                    return;
+                }
+                if ui.get_modal() != 0 || ui.get_busy() || ui.show().is_err() {
+                    let _ = reply.send(false);
+                    return;
+                }
+                ui.window().set_minimized(false);
+                let cmd = if parse_source(&url).is_ok_and(|(protocol, _)| protocol.p2p()) {
+                    "system-open"
+                } else {
+                    "browser"
+                };
+                ui.invoke_execute(cmd.into(), url.into());
+                let _ = reply.send(ui.get_modal() == 1);
+            });
+        })
+        .is_err()
+    {
+        ui.set_info("浏览器连接不可用，仍可粘贴链接".into());
+    }
+    if !start_in_tray {
+        ui.show().map_err(|e| e.to_string())?;
+        if let Some(source) = open {
+            ui.invoke_execute("system-open".into(), source.into());
+        } else if initial.desktop.start_minimized {
+            ui.window().set_minimized(true);
+        }
+    }
+    let weak = ui.as_weak();
+    ui.window().on_close_requested(move || {
+        if let Some(ui) = weak.upgrade() {
+            let mut v = view.borrow_mut();
+            if ui.get_modal() != 0 {
+                if !ui.get_busy() {
+                    ui.set_modal(0);
+                }
+            } else if cfg!(windows)
+                && (v.settings.desktop.close == WindowClose::AlwaysTray
+                    || (v.settings.desktop.close == WindowClose::ActiveTray && v.active()))
+                && close_tray.get_or_init(|| tray(&ui)).is_some()
+            {
+                if v.hide_seen || !v.settings.desktop.tray_hint {
+                    return slint::CloseRequestResponse::HideWindow;
+                }
+                v.ask(
+                    &ui,
+                    Pending::Hide,
+                    "转到系统托盘？",
+                    "下载将在后台继续。点击托盘中的 OFDown 图标可重新打开窗口。".into(),
+                    "后台下载",
+                );
+            } else {
+                v.request_exit(&ui)
+            }
+        }
+        slint::CloseRequestResponse::KeepWindowShown
+    });
+    #[cfg(feature = "smoke")]
+    crate::smoke::start(&ui);
+    slint::run_event_loop_until_quit().map_err(|e| e.to_string())?;
+    drop(ui);
+    drop(service);
+    Ok(())
+}

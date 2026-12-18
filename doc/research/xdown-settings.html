@@ -1,0 +1,2868 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; object-src 'none'; form-action 'none'; base-uri 'none'">
+<title>XDown 设置清单 · Windows 2.0.9.5</title>
+<style>*{box-sizing:border-box}
+:root{--fg:#181818;--bg:white;--muted:#5c5c5c;--soft:#f4f4f3;--edge:#dededb;--mono:ui-monospace,"Cascadia Mono",Consolas,monospace;--pad:clamp(18px,4vw,68px);color-scheme:light}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.65 "Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif;font-variant-numeric:tabular-nums}
+button,input,select{font:inherit;line-height:1.4;color:inherit;background:var(--bg);border:1px solid #c6c6c3;border-radius:3px;padding:9px 12px;min-width:0}
+button,select{cursor:pointer}
+button:hover,select:hover{background:var(--soft);border-color:var(--fg)}
+button:disabled{cursor:default;opacity:.52}
+button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible,summary:focus-visible{outline:2px solid #111;outline-offset:3px}
+button.solid,.side button.current,.picks button.on{color:var(--bg);background:var(--fg);border-color:var(--fg)}
+button.solid:hover{background:#404040}
+h1,h2,h3,h4,p{margin:0}
+h1{font-size:clamp(32px,3.15vw,50px);line-height:1.25;letter-spacing:-.04em;font-weight:680}
+h1 span{margin-right:.26em;letter-spacing:-.055em;font-weight:750}
+h2{font-size:26px;line-height:1.4;letter-spacing:-.03em;overflow-wrap:anywhere}
+h3{font-size:15px;font-weight:650}
+small,.muted{color:var(--muted)}
+a{color:inherit;text-underline-offset:4px}
+a:hover{color:var(--muted)}
+.frame{max-width:1660px;margin:auto;padding:0 var(--pad)}
+.top,.hero,.actions,.topline,.pageHead,.tools,.picks,.tail{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.top,.hero,.topline,.tail{justify-content:space-between}
+.top{padding:20px 0 17px;border-bottom:1px solid var(--edge);font-size:13px}
+.tag,.meta,.pageNo,.index,.rowid,.count,.statNum,.side b{font-family:var(--mono);font-weight:400}
+.tag{font-size:13px;letter-spacing:.075em;display:flex;align-items:center;gap:11px;font-weight:600}
+.logo{display:inline-grid;grid-template-columns:repeat(3,4px);gap:3px}
+.logo i{width:4px;height:4px;background:var(--fg)}
+.logo i:nth-child(3),.logo i:nth-child(5){background:none;border:1px solid var(--fg)}
+.meta{font-size:12px;color:var(--muted)}
+.hero{padding:32px 0 27px;align-items:flex-end;gap:18px}
+.hero p{font-size:14px;line-height:1.7;color:var(--muted);padding-top:10px}
+.hero p strong{color:var(--fg);font-weight:600}
+.actions button,.actions a{font-size:14px;white-space:nowrap}
+.actions{gap:8px}
+.actions a{padding:4px 10px}
+.actions svg{width:16px;height:16px;vertical-align:-3px;margin-right:.48em}
+.layout{display:grid;grid-template-columns:218px minmax(0,1fr);gap:clamp(22px,3vw,56px);border-top:2px solid var(--fg)}
+.side{position:sticky;top:0;align-self:start;padding-top:19px;max-height:100vh;overflow:auto;scrollbar-width:thin;min-width:0}
+.side button{font-size:15px;display:grid;grid-template-columns:32px 1fr auto;align-items:center;width:100%;border:0;border-radius:2px;text-align:left;padding:12px 13px;line-height:1.35;gap:0}
+.side button:focus-visible{outline-offset:-2px}
+.side b,.count,.side .navtop{font-size:12px;color:var(--muted)}
+.side button.current b,.side .current .count{color:#ededed}
+.side .navtop{display:flex;justify-content:space-between;padding:1px 13px 10px}
+.side .about{font-size:12px;color:var(--muted);margin-top:16px;padding:14px 10px;border-top:1px solid var(--edge);line-height:1.95}
+.side .extra{border-top:1px solid var(--edge);margin-top:5px;padding-top:5px}
+.side .toc{display:grid;gap:2px}
+.content{min-width:0}
+#control{z-index:3;position:sticky;top:0;background:var(--bg);padding:18px 0 13px;border-bottom:1px solid var(--edge)}
+.tools{flex-wrap:nowrap;gap:9px;font-size:14px}
+.tools select{width:139px;height:43px;max-width:26%}
+.search{position:relative;flex:1;min-width:0}
+.search svg{position:absolute;width:19px;height:19px;left:13px;top:12px}
+.search input{width:100%;padding:10px 62px 10px 41px;height:43px}
+.search:focus-within kbd{display:none}
+.search kbd{position:absolute;right:12px;top:10px;pointer-events:none;padding:1px 5px;background:var(--soft);border:1px solid var(--edge);font:11px/1.45 var(--mono);color:var(--muted);border-radius:2px}
+.search input:not(:placeholder-shown){padding-right:10px}
+.search input:not(:placeholder-shown)+kbd{display:none}
+#clear{font-size:13px;border:0;white-space:nowrap;text-decoration:underline;text-underline-offset:4px;padding:7px}
+.picks{gap:6px;font-size:13px;margin-top:11px}
+.picks button{padding:4px 10px;font-size:12px;border-color:var(--edge);border-radius:2px}
+.picks .muted{margin-right:5px}
+#tally{font-size:13px;white-space:nowrap;margin-left:auto;color:var(--muted)}
+#tally b{font-size:14px;font-family:var(--mono);color:var(--fg)}
+#items{min-height:250px}
+.chapter{padding-top:24px;margin-bottom:29px}
+.chapter+.chapter{border-top:2px solid var(--fg)}
+.pageNo{font-size:26px;line-height:1;color:#717171;letter-spacing:-.05em}
+.blurb{font-size:14px;color:var(--muted);margin:6px 0 19px}
+.ref{font-size:12px;display:inline-block;margin-right:7px;white-space:nowrap}
+.pageHead{gap:15px}
+.pageHead small{margin-left:auto;font-size:13px}
+table{width:100%;border-collapse:collapse;table-layout:fixed;text-align:left}
+th,td{vertical-align:top;overflow-wrap:anywhere;padding:12px 11px;border-bottom:1px solid var(--edge)}
+thead th{font-size:12px;font-weight:500;color:var(--muted);border-top:1px solid var(--fg);border-bottom:1px solid var(--edge);padding-block:9px}
+.col1{width:29%}.col2{width:10%}.col3{width:20%}
+.group th{padding:8px 11px;background:var(--soft);font-size:14px;font-weight:650;border-bottom:1px solid var(--edge)}
+.group .sub{display:inline;margin-left:9px;color:var(--muted);font:11px var(--mono)}
+.data{font-size:14px;line-height:1.65}
+.data:hover,.data:target{background:#fafaf7}
+.data th{text-align:left;font-weight:600}
+.label{display:grid;grid-template-columns:45px 1fr;gap:5px}
+.rowid{font-size:12px;color:#646464;padding-top:2px}
+.kind{font-size:13px;color:var(--muted);white-space:nowrap}
+.val{font-size:14px}
+.desc{color:#40403d}
+.flag{display:inline-block;line-height:1.6;font-size:12px;font-weight:500;min-width:32px;border-radius:2px;padding:0 7px;text-align:center;border:1px solid var(--edge)}
+.flag.y{color:white;border-color:var(--fg);background:var(--fg)}
+.flag.n{color:#414141;border-color:#aaa}
+.flag.g{margin-right:7px;color:#5c5c5a;background:var(--soft);font-size:11px;font-weight:400;white-space:nowrap;vertical-align:1px;padding-inline:5px}
+.empty{padding:50px 5px 36px;text-align:center}
+.empty p{font-size:14px;color:var(--muted);margin:7px 0 18px}
+mark{background:#eee9ce;color:inherit}
+.append{padding:25px 0 36px;border-top:2px solid var(--fg)}
+.append h3{font-size:18px;margin:28px 0 10px}
+.append p{color:var(--muted);font-size:14px;margin:10px 0}
+.append table{font-size:14px}
+.append td,.append th{padding:8px 12px}
+.append td:first-child,.append th:first-child{width:34%}
+.append pre{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;background:var(--soft);padding:18px}
+code,.append pre{font:14px/1.7 var(--mono)}
+#append[hidden],#control[hidden],.mobileOnly,[hidden]{display:none}
+.tail{font-size:13px;color:var(--muted);border-top:1px solid var(--fg);padding:22px 0 28px}
+.tail button{border:0;padding:4px}
+@media(max-width:1140px){
+ :root{--pad:25px}.layout{grid-template-columns:182px minmax(0,1fr);gap:22px}
+ .side button{grid-template-columns:27px 1fr auto;padding:11px 10px}
+ .tools select{width:119px;padding-inline:7px}
+ th,td{padding:11px 8px}
+ .rowid{display:block;font-size:11px;padding-top:0}
+ .label{display:block}.picks button{padding-inline:7px}
+ .hero{padding-block:23px}.hero p{max-width:570px}
+}
+@media(max-width:930px){
+ .layout{display:block}.side{position:static;display:block;padding:10px 0 0;max-height:none}
+ .side .about,.side .navtop{display:none}
+ .side .toc{display:flex;flex-wrap:wrap;gap:6px}
+ .side button{display:block;width:auto;padding:7px 10px;border:1px solid var(--edge);font-size:13px}
+ .side .extra{display:contents}
+ .side b,.side .count{display:none}
+ .picks .muted{display:none}
+ #control{padding:12px 0}
+ .top{padding:13px 0}.hero .actions a{padding-left:0}
+ .hero{gap:12px}.hero p{max-width:none}
+ .tools select{width:126px}
+ .label{display:grid}.rowid{padding-top:2px}
+ .chapter{padding-top:18px}
+}
+@media(max-width:700px){
+ :root{--pad:16px}
+ h1{font-size:32px}h2{font-size:23px}
+ .hero{padding:19px 0 15px}.hero p{font-size:13px;margin-top:0}
+ .actions{gap:8px}.actions button{font-size:13px;padding:7px 10px}
+ .tag{font-size:12px}.meta{font-size:11px}
+ .tools{display:grid;grid-template-columns:1fr 1fr 50px;gap:7px}
+ .search{grid-column:1/-1}
+ .tools select{max-width:100%;width:100%;font-size:13px;height:36px;padding:6px}
+ #control{padding:10px 0}
+ .picks{gap:4px;margin-top:7px}
+ .picks button{font-size:12px;padding:4px 6px}
+ .side button{padding:6px 10px}
+ .side .toc{gap:5px}
+ .pageHead{gap:10px}.pageNo{font-size:24px}
+ .blurb{font-size:13px;margin:7px 0 13px}
+ .chapter table,.chapter tbody,.chapter .group,.chapter .group th{display:block}
+ .chapter colgroup,.chapter thead{display:none}
+ .data{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 10px;border-bottom:1px solid var(--edge);padding:13px 6px}
+ .data th,.data td{padding:0;border:0;min-width:0}
+ .data .val,.data .desc{grid-column:1/-1}
+ .val:before{content:"本机显示　";font-size:12px;color:var(--muted)}
+ .data .desc{font-size:13px}
+ .label{display:flex;gap:10px}.rowid{flex:none}
+ .group th{margin-top:4px}
+ .append td:first-child,.append th:first-child{width:40%}
+ .append td,.append th{padding:8px 5px;font-size:13px}
+ .append code{font-size:12px}
+ .append th{background:var(--soft)}
+ .tail{font-size:12px}
+ .search kbd{display:none}.search input{padding-right:10px;font-size:16px}
+ .search input::placeholder{font-size:13px}
+}
+@media(max-height:590px),(max-width:450px){#control{position:static}}
+@media print{
+ :root{--pad:0;--fg:#000;--muted:#333}
+ *{print-color-adjust:exact}
+ .top,.layout,.frame,body,.hero,.content{display:block;width:100%;max-width:none;padding:0}
+ .top{padding-bottom:8px}.hero{padding:10px 0 14px}
+ .side,#control,.actions,.tail,.ref{display:none!important}
+ .chapter,.append{break-before:page;border:0;padding-top:0;margin:0}
+ #items>.chapter:first-of-type{break-before:auto;padding-top:14px}
+ #items{min-height:0}
+ .chapter table{display:table}.chapter tbody{display:table-row-group}
+ .chapter .group,.chapter .data{display:table-row;break-inside:avoid}
+ .chapter .group{break-after:avoid}
+ .chapter .group th,.data th,.data td{display:table-cell;padding:5px 6px;border-bottom:1px solid var(--edge);font-size:10px}
+ .chapter colgroup{display:table-column-group}.chapter thead{display:table-header-group}
+ .val:before{display:none}.data .desc,.data .kind,.label,.flag,.flag.g,.rowid{font-size:10px}
+ .label{display:block}
+ h2,h3,.pageHead,.blurb{break-after:avoid}a{color:#000;text-decoration:none}
+ .append table,.append code,.append pre,.append p{font-size:11px}
+ mark{background:none}
+ .meta{font-size:10px}.flag.y{color:#000;background:none}
+ h1{font-size:25px}h2,.pageNo{font-size:18px}
+}</style>
+</head>
+<body>
+<div class="frame" id="top">
+<header>
+<div class="top">
+  <div class="tag"><span class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span>OFDOWN &nbsp;/&nbsp; 产品调研</div>
+  <div class="meta">WINDOWS　2.0.9.5　 /　 2026.12.16</div>
+</div>
+<div class="hero">
+ <div><h1><span>XDown</span>设置清单</h1>
+ <p><strong>9 个页面　·　258 条记录</strong>　按本机「选项」顺序整理。数值取自当前界面，出厂默认值可能不同。</p></div>
+ <div class="actions">
+ <button type="button" id="print">打印</button>
+ <button type="button" id="csv" class="solid"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M10 2v11M5 8l5 5 5-5M2 14v4h16v-4"/></svg>导出当前结果 CSV</button>
+ </div>
+</div></header>
+<div class="layout">
+ <aside class="side" aria-label="按设置页筛选">
+ <div class="navtop"><span>设置页面</span><span>条目</span></div>
+ <nav class="toc" id="toc" aria-label="设置页面"></nav>
+ <p class="about">开关、数值、路径和操作入口分别列出。灰显表示查看时不可编辑。个人信息已省略。<br><a href="#appendix">查看统计口径与来源</a></p>
+ </aside>
+ <main class="content" id="content">
+ <div id="control">
+   <div class="tools">
+   <div class="search"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="8.6" cy="8.5" r="6.1"/><path d="M13 13l5 5"/></svg>
+   <input id="q" type="search" autocomplete="off" placeholder="搜索名称、用途、值或编号" aria-label="搜索设置"><kbd>Ctrl K</kbd></div>
+   <select aria-label="筛选类型" id="kind"><option value="">全部类型</option></select>
+   <select aria-label="筛选状态" id="status"><option value="">全部状态</option></select>
+   <button id="clear" type="button" title="重置所有筛选条件">重置</button>
+   </div>
+   <div class="picks"><span class="muted">跨页查找</span><button data-t="0">磁力与节点</button><button data-t="1">代理</button><button data-t="2">并发</button><button data-t="3">保存路径</button><button data-t="4">速度</button><span id="tally" aria-live="polite"></span></div>
+ </div>
+ <div id="items"></div>
+ <section id="append" class="append" aria-label="附录与来源"></section>
+ </main>
+</div>
+<noscript>请在浏览器启用本地 JavaScript，或直接查看同目录下的 xdown-settings.md。</noscript>
+<footer class="tail"><span>本地核对　·　简体中文　·　XDown 2.0.9.5</span><button id="goTop">返回顶部 ↑</button></footer>
+</div>
+<script type="application/json" id="records">{
+ "pages": [
+  {
+   "num": 1,
+   "name": "行为",
+   "summary": "界面、双击操作、托盘、文件关联、电源与日志。",
+   "rows": [
+    {
+     "id": "01.01",
+     "g": "接口",
+     "nm": "语言",
+     "typ": "选择",
+     "v": "简体中文",
+     "detail": "切换界面语言。中文选项有简体中文、香港正體字、正體中文。页面提示修改界面设置后需重启。",
+     "status": "普通"
+    },
+    {
+     "id": "01.02",
+     "g": "接口",
+     "nm": "使用自定义 UI 主题",
+     "typ": "开关",
+     "v": "关",
+     "detail": "使用外部主题替换内置样式。启用后可指定主题文件。",
+     "status": "关"
+    },
+    {
+     "id": "01.03",
+     "g": "接口",
+     "nm": "UI 主题文件",
+     "typ": "路径",
+     "v": "未指定",
+     "detail": "文本框和文件选择按钮。依赖「使用自定义 UI 主题」。",
+     "status": "灰显"
+    },
+    {
+     "id": "01.04",
+     "g": "传输列表",
+     "nm": "删除 Torrent 时提示确认",
+     "typ": "开关",
+     "v": "开",
+     "detail": "删除种子任务前弹出确认提示。",
+     "status": "开"
+    },
+    {
+     "id": "01.05",
+     "g": "传输列表",
+     "nm": "使用交替的行颜色",
+     "typ": "开关",
+     "v": "开",
+     "detail": "用不同的底色区分相邻任务。",
+     "status": "开"
+    },
+    {
+     "id": "01.06",
+     "g": "传输列表",
+     "nm": "隐藏为 0 及无穷大的项",
+     "typ": "开关",
+     "v": "关",
+     "detail": "控制列表中零值和无穷大值的显示。旁边还有适用条件。",
+     "status": "关"
+    },
+    {
+     "id": "01.07",
+     "g": "传输列表",
+     "nm": "隐藏条件",
+     "typ": "选择",
+     "v": "总是",
+     "detail": "依赖上方的隐藏开关。下拉框当前灰显，其他候选未核实。",
+     "status": "灰显"
+    },
+    {
+     "id": "01.08",
+     "g": "传输列表",
+     "nm": "双击正在下载的 Torrent",
+     "typ": "选择",
+     "v": "开始 / 停止 Torrent",
+     "detail": "可选开始 / 停止 Torrent、打开目标文件夹、不执行操作。",
+     "status": "普通"
+    },
+    {
+     "id": "01.09",
+     "g": "传输列表",
+     "nm": "双击完成的 Torrent",
+     "typ": "选择",
+     "v": "打开目标文件夹",
+     "detail": "可选开始 / 停止 Torrent、打开目标文件夹、预览文件否则打开所在目录、不执行操作。",
+     "status": "普通"
+    },
+    {
+     "id": "01.10",
+     "g": "桌面",
+     "nm": "开机启动 XDown",
+     "typ": "开关",
+     "v": "关",
+     "detail": "控制随系统启动。",
+     "status": "关"
+    },
+    {
+     "id": "01.11",
+     "g": "桌面",
+     "nm": "启动 XDown 最小化",
+     "typ": "开关",
+     "v": "关",
+     "detail": "程序启动时最小化窗口。",
+     "status": "关"
+    },
+    {
+     "id": "01.12",
+     "g": "桌面",
+     "nm": "如果退出时有 Torrent 活动则提示确认",
+     "typ": "开关",
+     "v": "关",
+     "detail": "有活跃的种子任务时，退出前询问。",
+     "status": "关"
+    },
+    {
+     "id": "01.13",
+     "g": "桌面",
+     "nm": "下载完成并自动退出时提示确认",
+     "typ": "开关",
+     "v": "开",
+     "detail": "完成后的自动退出流程需要确认。该项只管确认提示。",
+     "status": "开"
+    },
+    {
+     "id": "01.14",
+     "g": "桌面",
+     "nm": "通知区域显示 XDown",
+     "typ": "开关",
+     "v": "开",
+     "detail": "在系统托盘保留程序图标。下面三项控制托盘相关行为。",
+     "status": "开"
+    },
+    {
+     "id": "01.15",
+     "g": "桌面",
+     "nm": "最小化 XDown 提示",
+     "typ": "开关",
+     "v": "关",
+     "detail": "控制最小化窗口时的托盘相关行为，名称沿用界面。",
+     "status": "关"
+    },
+    {
+     "id": "01.16",
+     "g": "桌面",
+     "nm": "关闭 XDown 提示",
+     "typ": "开关",
+     "v": "开",
+     "detail": "控制关闭窗口时的托盘相关行为，名称沿用界面。",
+     "status": "开"
+    },
+    {
+     "id": "01.17",
+     "g": "桌面",
+     "nm": "托盘图标样式",
+     "typ": "选择",
+     "v": "正常",
+     "detail": "正常、单色（深色主题）、单色（浅色主题）。",
+     "status": "普通"
+    },
+    {
+     "id": "01.18",
+     "g": "文件关联与更新",
+     "nm": "使用 XDown 关联 .torrent 文件",
+     "typ": "开关",
+     "v": "关",
+     "detail": "让系统用 XDown 打开本地种子文件。",
+     "status": "关"
+    },
+    {
+     "id": "01.19",
+     "g": "文件关联与更新",
+     "nm": "使用 XDown 关联磁链",
+     "typ": "开关",
+     "v": "关",
+     "detail": "让系统把 magnet 链接交给 XDown。",
+     "status": "关"
+    },
+    {
+     "id": "01.20",
+     "g": "文件关联与更新",
+     "nm": "检查程序更新",
+     "typ": "开关",
+     "v": "已勾选",
+     "detail": "该版本当前界面不可切换。勾选状态不证明后台检查已执行。",
+     "status": "灰显"
+    },
+    {
+     "id": "01.21",
+     "g": "电源管理",
+     "nm": "下载时禁止系统自动睡眠",
+     "typ": "开关",
+     "v": "开",
+     "detail": "下载期间请求系统保持唤醒。",
+     "status": "开"
+    },
+    {
+     "id": "01.22",
+     "g": "电源管理",
+     "nm": "做种时禁止系统自动睡眠",
+     "typ": "开关",
+     "v": "关",
+     "detail": "单独控制上传做种期间的防睡眠行为。",
+     "status": "关"
+    },
+    {
+     "id": "01.23",
+     "g": "日志文件",
+     "nm": "日志文件",
+     "typ": "开关",
+     "v": "关",
+     "detail": "启用文件日志及其备份与清理设置。",
+     "status": "关"
+    },
+    {
+     "id": "01.24",
+     "g": "日志文件",
+     "nm": "日志保存路径",
+     "typ": "路径",
+     "v": "本地日志目录",
+     "detail": "指定日志目录。个人路径已省略。",
+     "status": "灰显"
+    },
+    {
+     "id": "01.25",
+     "g": "日志文件",
+     "nm": "大于指定大小时备份日志文件",
+     "typ": "开关",
+     "v": "已勾选",
+     "detail": "达到指定大小后轮换日志，依赖文件日志。",
+     "status": "灰显"
+    },
+    {
+     "id": "01.26",
+     "g": "日志文件",
+     "nm": "日志备份大小阈值",
+     "typ": "数值",
+     "v": "65 KiB",
+     "detail": "设置触发备份的日志大小。",
+     "status": "灰显"
+    },
+    {
+     "id": "01.27",
+     "g": "日志文件",
+     "nm": "删除早于指定时间的备份日志文件",
+     "typ": "开关",
+     "v": "已勾选",
+     "detail": "清理过期日志备份，依赖「日志文件」开关。",
+     "status": "灰显"
+    },
+    {
+     "id": "01.28",
+     "g": "日志文件",
+     "nm": "日志备份保留时长",
+     "typ": "数值",
+     "v": "1",
+     "detail": "配合后面的时间单位设定清理条件。",
+     "status": "灰显"
+    },
+    {
+     "id": "01.29",
+     "g": "日志文件",
+     "nm": "日志备份保留单位",
+     "typ": "选择",
+     "v": "月",
+     "detail": "当前与数值合起来是 1 个月。",
+     "status": "灰显"
+    }
+   ]
+  },
+  {
+   "num": 2,
+   "name": "Http",
+   "summary": "HTTP 任务数、单任务并发、轮询、代理以及浏览器接管规则。",
+   "rows": [
+    {
+     "id": "02.01",
+     "g": "Http 设置",
+     "nm": "下载限制",
+     "typ": "数值",
+     "v": "0 kB/s",
+     "detail": "页面注明 0 表示不限速。这个输入框使用 kB/s，和「速度」页显示的 KiB/s 区分。",
+     "status": "普通"
+    },
+    {
+     "id": "02.02",
+     "g": "Http 设置",
+     "nm": "最大任务数",
+     "typ": "数值",
+     "v": "32",
+     "detail": "HTTP 同时处理的下载任务上限。",
+     "status": "普通"
+    },
+    {
+     "id": "02.03",
+     "g": "Http 设置",
+     "nm": "任务并发数",
+     "typ": "数值",
+     "v": "8",
+     "detail": "单个 HTTP 任务内部的并发数。官网注明手动并发最高 128，和同时运行的任务数分开计。",
+     "status": "普通"
+    },
+    {
+     "id": "02.04",
+     "g": "Http 设置",
+     "nm": "启用 RR（Round Robin）",
+     "typ": "开关",
+     "v": "开",
+     "detail": "对 HTTP 下载启用轮询调度。实际效果取决于来源和连接情况。",
+     "status": "开"
+    },
+    {
+     "id": "02.05",
+     "g": "Http 代理",
+     "nm": "启用 Http 代理",
+     "typ": "开关",
+     "v": "关",
+     "detail": "为 HTTP 下载设置代理。另有「连接」和「RSS」两组代理设置。",
+     "status": "关"
+    },
+    {
+     "id": "02.06",
+     "g": "Http 代理",
+     "nm": "主机",
+     "typ": "文本",
+     "v": "未填写",
+     "detail": "代理服务器地址。",
+     "status": "灰显"
+    },
+    {
+     "id": "02.07",
+     "g": "Http 代理",
+     "nm": "端口",
+     "typ": "数值",
+     "v": "8080",
+     "detail": "代理服务端口，当前代理未启用。",
+     "status": "灰显"
+    },
+    {
+     "id": "02.08",
+     "g": "Http 代理",
+     "nm": "验证",
+     "typ": "开关",
+     "v": "未勾选",
+     "detail": "指定代理是否需要用户名和密码。",
+     "status": "灰显"
+    },
+    {
+     "id": "02.09",
+     "g": "Http 代理",
+     "nm": "代理用户名",
+     "typ": "字段",
+     "v": "未启用",
+     "detail": "代理验证字段，不记录个人值。",
+     "status": "灰显"
+    },
+    {
+     "id": "02.10",
+     "g": "Http 代理",
+     "nm": "代理密码",
+     "typ": "字段",
+     "v": "未启用",
+     "detail": "代理验证字段，不记录凭据。",
+     "status": "灰显"
+    },
+    {
+     "id": "02.11",
+     "g": "接管浏览器下载",
+     "nm": "忽略文件小于",
+     "typ": "开关",
+     "v": "开",
+     "detail": "让小于门槛的下载跳过接管。",
+     "status": "开"
+    },
+    {
+     "id": "02.12",
+     "g": "接管浏览器下载",
+     "nm": "最小接管大小",
+     "typ": "数值",
+     "v": "2 MB",
+     "detail": "与「忽略文件小于」共同使用，单位是 MB。",
+     "status": "普通"
+    },
+    {
+     "id": "02.13",
+     "g": "接管浏览器下载",
+     "nm": "完全接管浏览器下载",
+     "typ": "开关",
+     "v": "关",
+     "detail": "单独的全面接管开关。界面没有说明和其他过滤规则的优先顺序。",
+     "status": "关"
+    },
+    {
+     "id": "02.14",
+     "g": "接管浏览器下载",
+     "nm": "拦截文件类型",
+     "typ": "规则",
+     "v": "后缀列表",
+     "detail": "按扩展名筛选，支持多个后缀。可见列表覆盖压缩包、视频、文档、安装包、种子、模型等，详见附录。",
+     "status": "普通"
+    },
+    {
+     "id": "02.15",
+     "g": "接管浏览器下载",
+     "nm": "拦截 Http 的 Content-Type",
+     "typ": "规则",
+     "v": "binary/octet-stream",
+     "detail": "按响应内容类型筛选，保留本机框中原文。",
+     "status": "普通"
+    },
+    {
+     "id": "02.16",
+     "g": "接管浏览器下载",
+     "nm": "忽略域名",
+     "typ": "开关",
+     "v": "开",
+     "detail": "启用接管例外规则。",
+     "status": "开"
+    },
+    {
+     "id": "02.17",
+     "g": "接管浏览器下载",
+     "nm": "忽略域名列表",
+     "typ": "规则",
+     "v": "*.gitee.com",
+     "detail": "多个域名可用英文分号隔开。此规则与官方更新记录中提到的历史预置项一致。",
+     "status": "普通"
+    },
+    {
+     "id": "02.18",
+     "g": "接管浏览器下载",
+     "nm": "User-Agent",
+     "typ": "文本",
+     "v": "浏览器 UA（已简写）",
+     "detail": "自定义 HTTP 请求中的客户端标识，省略完整字符串。",
+     "status": "普通"
+    },
+    {
+     "id": "02.19",
+     "g": "接管浏览器下载",
+     "nm": "Chrome 插件 ID",
+     "typ": "只读",
+     "v": "已显示",
+     "detail": "显示 Chrome 扩展标识，便于核对接管来源。",
+     "status": "只读"
+    },
+    {
+     "id": "02.20",
+     "g": "接管浏览器下载",
+     "nm": "Edge 插件 ID",
+     "typ": "只读",
+     "v": "已显示",
+     "detail": "显示 Edge 扩展标识，与 Chrome 分开。",
+     "status": "只读"
+    }
+   ]
+  },
+  {
+   "num": 3,
+   "name": "下载",
+   "summary": "添加 Torrent、目录与分类、自动导入、邮件通知和完成后动作。",
+   "rows": [
+    {
+     "id": "03.01",
+     "g": "添加 Torrent 时",
+     "nm": "显示 Torrent 内容及选项",
+     "typ": "开关",
+     "v": "开",
+     "detail": "添加任务时显示内容和选项对话框，便于确认文件等信息。",
+     "status": "开"
+    },
+    {
+     "id": "03.02",
+     "g": "添加 Torrent 时",
+     "nm": "前置 Torrent 对话框",
+     "typ": "开关",
+     "v": "开",
+     "detail": "把新增 Torrent 的对话框带到前台。",
+     "status": "开"
+    },
+    {
+     "id": "03.03",
+     "g": "添加 Torrent 时",
+     "nm": "Torrent content layout",
+     "typ": "选择",
+     "v": "Original",
+     "detail": "Original 保持原布局、Create subfolder 创建子文件夹、Don't create subfolder 不建子文件夹。",
+     "status": "普通"
+    },
+    {
+     "id": "03.04",
+     "g": "添加 Torrent 时",
+     "nm": "不要自动开始下载",
+     "typ": "开关",
+     "v": "关",
+     "detail": "控制新增任务是否先保持停止状态。当前未勾选。",
+     "status": "关"
+    },
+    {
+     "id": "03.05",
+     "g": "添加 Torrent 时",
+     "nm": "完成后删除 .torrent 文件",
+     "typ": "开关",
+     "v": "关",
+     "detail": "控制添加操作完成后如何处理原始 .torrent 种子文件。与「复制下载完成的 .torrent 文件到」是两个设置。",
+     "status": "关"
+    },
+    {
+     "id": "03.06",
+     "g": "添加 Torrent 时",
+     "nm": "添加操作被取消时也删除 .torrent 文件",
+     "typ": "开关",
+     "v": "未勾选",
+     "detail": "与上一项联动，控制取消添加时如何处理原种子文件。",
+     "status": "灰显"
+    },
+    {
+     "id": "03.07",
+     "g": "文件处理",
+     "nm": "为所有文件预分配磁盘空间",
+     "typ": "开关",
+     "v": "关",
+     "detail": "在下载开始时为目标文件预留空间。",
+     "status": "关"
+    },
+    {
+     "id": "03.08",
+     "g": "文件处理",
+     "nm": "为不完整的文件添加扩展名 .!qB",
+     "typ": "开关",
+     "v": "关",
+     "detail": "为尚未完成的文件添加识别后缀。",
+     "status": "关"
+    },
+    {
+     "id": "03.09",
+     "g": "文件处理",
+     "nm": "启用递归下载对话框",
+     "typ": "开关",
+     "v": "开",
+     "detail": "控制递归下载相关对话框。保留界面名称，未触发实际下载。",
+     "status": "开"
+    },
+    {
+     "id": "03.10",
+     "g": "保存管理",
+     "nm": "默认 Torrent 管理模式",
+     "typ": "选择",
+     "v": "手动",
+     "detail": "可选手动、自动。决定新任务采用什么方式管理保存位置。",
+     "status": "普通"
+    },
+    {
+     "id": "03.11",
+     "g": "保存管理",
+     "nm": "当 Torrent 分类改变时",
+     "typ": "选择",
+     "v": "移动 Torrent",
+     "detail": "可选移动 Torrent、切换 Torrent 至手动模式。",
+     "status": "普通"
+    },
+    {
+     "id": "03.12",
+     "g": "保存管理",
+     "nm": "当默认保存路径改变时",
+     "typ": "选择",
+     "v": "切换受影响的 Torrent 至手动模式",
+     "detail": "也可选择移动受影响的 Torrent。只针对默认路径变化。",
+     "status": "普通"
+    },
+    {
+     "id": "03.13",
+     "g": "保存管理",
+     "nm": "当分类保存路径更改时",
+     "typ": "选择",
+     "v": "切换受影响的 Torrent 至手动模式",
+     "detail": "也可选择移动受影响的 Torrent。只针对分类目录变化。",
+     "status": "普通"
+    },
+    {
+     "id": "03.14",
+     "g": "保存管理",
+     "nm": "启用子分类",
+     "typ": "开关",
+     "v": "关",
+     "detail": "使用有层次的任务分类。",
+     "status": "关"
+    },
+    {
+     "id": "03.15",
+     "g": "保存管理",
+     "nm": "默认保存路径",
+     "typ": "路径",
+     "v": "用户下载目录",
+     "detail": "设置新任务的常用保存位置，可浏览文件夹。",
+     "status": "普通"
+    },
+    {
+     "id": "03.16",
+     "g": "保存管理",
+     "nm": "保存未完成的 Torrent 到",
+     "typ": "开关",
+     "v": "关",
+     "detail": "允许下载期间使用单独的临时目录。",
+     "status": "关"
+    },
+    {
+     "id": "03.17",
+     "g": "保存管理",
+     "nm": "未完成任务路径",
+     "typ": "路径",
+     "v": "下载目录下的 temp",
+     "detail": "依赖未完成任务单独存放开关。",
+     "status": "灰显"
+    },
+    {
+     "id": "03.18",
+     "g": "保存管理",
+     "nm": "复制 .torrent 文件到",
+     "typ": "开关",
+     "v": "关",
+     "detail": "添加任务时另存种子文件副本。",
+     "status": "关"
+    },
+    {
+     "id": "03.19",
+     "g": "保存管理",
+     "nm": "种子副本目录",
+     "typ": "路径",
+     "v": "未指定",
+     "detail": "选择上项的复制目的地。",
+     "status": "灰显"
+    },
+    {
+     "id": "03.20",
+     "g": "保存管理",
+     "nm": "复制下载完成的 .torrent 文件到",
+     "typ": "开关",
+     "v": "关",
+     "detail": "下载完成后另存对应种子文件。",
+     "status": "关"
+    },
+    {
+     "id": "03.21",
+     "g": "保存管理",
+     "nm": "完成后种子副本目录",
+     "typ": "路径",
+     "v": "未指定",
+     "detail": "单独设置完成后的复制目的地。",
+     "status": "灰显"
+    },
+    {
+     "id": "03.22",
+     "g": "自动从此处添加 Torrent",
+     "nm": "监控文件夹",
+     "typ": "规则",
+     "v": "暂无条目",
+     "detail": "设置要监控的目录，自动发现种子文件。",
+     "status": "普通"
+    },
+    {
+     "id": "03.23",
+     "g": "自动从此处添加 Torrent",
+     "nm": "覆盖保存位置",
+     "typ": "规则",
+     "v": "暂无条目",
+     "detail": "为每个监控目录单独指定下载保存位置。",
+     "status": "普通"
+    },
+    {
+     "id": "03.24",
+     "g": "自动从此处添加 Torrent",
+     "nm": "添加条目",
+     "typ": "操作",
+     "v": "可用",
+     "detail": "增加一条文件夹监控规则。",
+     "status": "入口"
+    },
+    {
+     "id": "03.25",
+     "g": "自动从此处添加 Torrent",
+     "nm": "移除条目",
+     "typ": "操作",
+     "v": "不可用",
+     "detail": "选中已有监控条目后才能移除。",
+     "status": "灰显"
+    },
+    {
+     "id": "03.26",
+     "g": "下载完成时发送电子邮件通知",
+     "nm": "启用完成邮件",
+     "typ": "开关",
+     "v": "关",
+     "detail": "控制完成通知和下列邮件服务器字段。",
+     "status": "关"
+    },
+    {
+     "id": "03.27",
+     "g": "下载完成时发送电子邮件通知",
+     "nm": "从",
+     "typ": "字段",
+     "v": "示例地址",
+     "detail": "发件人邮箱。",
+     "status": "灰显"
+    },
+    {
+     "id": "03.28",
+     "g": "下载完成时发送电子邮件通知",
+     "nm": "到",
+     "typ": "字段",
+     "v": "未填写",
+     "detail": "通知收件人邮箱。",
+     "status": "灰显"
+    },
+    {
+     "id": "03.29",
+     "g": "下载完成时发送电子邮件通知",
+     "nm": "SMTP 服务器",
+     "typ": "文本",
+     "v": "示例主机",
+     "detail": "发送通知所用的邮件服务器。",
+     "status": "灰显"
+    },
+    {
+     "id": "03.30",
+     "g": "下载完成时发送电子邮件通知",
+     "nm": "该服务器需要安全链接（SSL）",
+     "typ": "开关",
+     "v": "未勾选",
+     "detail": "设置邮件服务器连接是否使用 SSL。",
+     "status": "灰显"
+    },
+    {
+     "id": "03.31",
+     "g": "下载完成时发送电子邮件通知",
+     "nm": "验证",
+     "typ": "开关",
+     "v": "未勾选",
+     "detail": "单独控制邮件服务器身份验证。",
+     "status": "灰显"
+    },
+    {
+     "id": "03.32",
+     "g": "下载完成时发送电子邮件通知",
+     "nm": "邮件用户名",
+     "typ": "字段",
+     "v": "未启用",
+     "detail": "用于 SMTP 身份验证。",
+     "status": "灰显"
+    },
+    {
+     "id": "03.33",
+     "g": "下载完成时发送电子邮件通知",
+     "nm": "邮件密码",
+     "typ": "字段",
+     "v": "未启用",
+     "detail": "用于 SMTP 身份验证，不记录凭据。",
+     "status": "灰显"
+    },
+    {
+     "id": "03.34",
+     "g": "Torrent 完成时运行外部程序",
+     "nm": "完成后运行外部程序",
+     "typ": "开关",
+     "v": "关",
+     "detail": "控制任务完成后是否启动本机程序。",
+     "status": "关"
+    },
+    {
+     "id": "03.35",
+     "g": "Torrent 完成时运行外部程序",
+     "nm": "外部程序及参数",
+     "typ": "文本",
+     "v": "未填写",
+     "detail": "程序路径与参数输入框。界面列出 10 个占位符，见附录。",
+     "status": "灰显"
+    },
+    {
+     "id": "03.36",
+     "g": "Torrent 完成时运行外部程序",
+     "nm": "显示控制台窗口",
+     "typ": "开关",
+     "v": "未勾选",
+     "detail": "决定运行外部程序时是否显示控制台。",
+     "status": "灰显"
+    }
+   ]
+  },
+  {
+   "num": 4,
+   "name": "连接",
+   "summary": "对等协议、端口、连接上限、节点黑白名单、代理与 IP 过滤。",
+   "rows": [
+    {
+     "id": "04.01",
+     "g": "协议和监听端口",
+     "nm": "对等连接协议",
+     "typ": "选择",
+     "v": "TCP 和 μTP",
+     "detail": "可选 TCP 和 μTP、仅 TCP、仅 μTP。",
+     "status": "普通"
+    },
+    {
+     "id": "04.02",
+     "g": "协议和监听端口",
+     "nm": "用于传入连接的端口",
+     "typ": "数值",
+     "v": "随启动变化",
+     "detail": "指定监听端口。当前每次启动换端口，省略临时值。",
+     "status": "灰显"
+    },
+    {
+     "id": "04.03",
+     "g": "协议和监听端口",
+     "nm": "随机",
+     "typ": "操作",
+     "v": "可用",
+     "detail": "为监听端口生成随机值。此次未执行。",
+     "status": "入口"
+    },
+    {
+     "id": "04.04",
+     "g": "协议和监听端口",
+     "nm": "使用路由器的 UPnP / NAT-PMP 端口转发",
+     "typ": "开关",
+     "v": "开",
+     "detail": "请求路由器映射传入端口。勾选状态不代表映射成功。",
+     "status": "开"
+    },
+    {
+     "id": "04.05",
+     "g": "协议和监听端口",
+     "nm": "在每次启动时使用不同的端口",
+     "typ": "开关",
+     "v": "开",
+     "detail": "每次启动选用不同的传入端口。",
+     "status": "开"
+    },
+    {
+     "id": "04.06",
+     "g": "连接限制",
+     "nm": "限制全局最大连接数",
+     "typ": "开关",
+     "v": "关",
+     "detail": "勾选后限制所有 Torrent 的连接总数。",
+     "status": "关"
+    },
+    {
+     "id": "04.07",
+     "g": "连接限制",
+     "nm": "全局最大连接数",
+     "typ": "数值",
+     "v": "500",
+     "detail": "全局连接总数上限。框内数值只有启用后才生效。",
+     "status": "灰显"
+    },
+    {
+     "id": "04.08",
+     "g": "连接限制",
+     "nm": "限制每个 Torrent 的最大连接数",
+     "typ": "开关",
+     "v": "关",
+     "detail": "勾选后限制单个任务连接的节点数。",
+     "status": "关"
+    },
+    {
+     "id": "04.09",
+     "g": "连接限制",
+     "nm": "每 Torrent 最大连接数",
+     "typ": "数值",
+     "v": "100",
+     "detail": "单任务的连接上限。",
+     "status": "灰显"
+    },
+    {
+     "id": "04.10",
+     "g": "连接限制",
+     "nm": "限制全局上传窗口数",
+     "typ": "开关",
+     "v": "关",
+     "detail": "勾选后限制所有任务同时提供上传的槽位数。",
+     "status": "关"
+    },
+    {
+     "id": "04.11",
+     "g": "连接限制",
+     "nm": "全局上传窗口数上限",
+     "typ": "数值",
+     "v": "8",
+     "detail": "所有任务可同时使用的上传槽位总数。",
+     "status": "灰显"
+    },
+    {
+     "id": "04.12",
+     "g": "连接限制",
+     "nm": "限制单个 Torrent 的上传窗口数",
+     "typ": "开关",
+     "v": "关",
+     "detail": "勾选后限制每个任务的上传槽位数。",
+     "status": "关"
+    },
+    {
+     "id": "04.13",
+     "g": "连接限制",
+     "nm": "每个 Torrent 上传窗口数上限",
+     "typ": "数值",
+     "v": "4",
+     "detail": "单任务可同时使用的上传槽位数。",
+     "status": "灰显"
+    },
+    {
+     "id": "04.14",
+     "g": "屏蔽 Peer 节点",
+     "nm": "屏蔽 Peer 节点",
+     "typ": "开关",
+     "v": "开",
+     "detail": "对节点标识使用过滤规则。",
+     "status": "开"
+    },
+    {
+     "id": "04.15",
+     "g": "屏蔽 Peer 节点",
+     "nm": "名单模式",
+     "typ": "选择",
+     "v": "黑名单模式",
+     "detail": "可选白名单模式、黑名单模式。同一份规则在两种模式下含义不同。",
+     "status": "普通"
+    },
+    {
+     "id": "04.16",
+     "g": "屏蔽 Peer 节点",
+     "nm": "Peer 节点规则",
+     "typ": "规则",
+     "v": "2 条模式",
+     "detail": "规则按行填写。当前有两个 Peer 标识模式，和下方按 IP 地址过滤的规则分开。",
+     "status": "普通"
+    },
+    {
+     "id": "04.17",
+     "g": "代理服务器",
+     "nm": "类型",
+     "typ": "选择",
+     "v": "无",
+     "detail": "可选（无）、SOCKS4、SOCKS5、HTTP。此处仅指连接页代理。",
+     "status": "普通"
+    },
+    {
+     "id": "04.18",
+     "g": "代理服务器",
+     "nm": "主机",
+     "typ": "文本",
+     "v": "未启用",
+     "detail": "连接代理的主机地址。",
+     "status": "灰显"
+    },
+    {
+     "id": "04.19",
+     "g": "代理服务器",
+     "nm": "端口",
+     "typ": "数值",
+     "v": "8080",
+     "detail": "连接代理的端口号。",
+     "status": "灰显"
+    },
+    {
+     "id": "04.20",
+     "g": "代理服务器",
+     "nm": "使用代理服务器进行用户连接",
+     "typ": "开关",
+     "v": "未勾选",
+     "detail": "控制与对等节点之间的连接是否使用代理。",
+     "status": "灰显"
+    },
+    {
+     "id": "04.21",
+     "g": "代理服务器",
+     "nm": "只对 Torrent 使用代理",
+     "typ": "开关",
+     "v": "未勾选",
+     "detail": "限定此组代理的适用范围。",
+     "status": "灰显"
+    },
+    {
+     "id": "04.22",
+     "g": "代理服务器",
+     "nm": "认证",
+     "typ": "开关",
+     "v": "未勾选",
+     "detail": "代理需要认证时使用。界面对这组字段提示密码未加密。",
+     "status": "灰显"
+    },
+    {
+     "id": "04.23",
+     "g": "代理服务器",
+     "nm": "代理用户名",
+     "typ": "字段",
+     "v": "未启用",
+     "detail": "连接代理的认证用户名。",
+     "status": "灰显"
+    },
+    {
+     "id": "04.24",
+     "g": "代理服务器",
+     "nm": "代理密码",
+     "typ": "字段",
+     "v": "未启用",
+     "detail": "连接代理的认证密码，不记录凭据。",
+     "status": "灰显"
+    },
+    {
+     "id": "04.25",
+     "g": "IP 过滤",
+     "nm": "过滤规则路径",
+     "typ": "开关",
+     "v": "开",
+     "detail": "启用外部 IP 过滤文件。",
+     "status": "开"
+    },
+    {
+     "id": "04.26",
+     "g": "IP 过滤",
+     "nm": "IP 过滤文件",
+     "typ": "路径",
+     "v": "ipfilter.dat",
+     "detail": "可选 .dat、.p2p、.p2b 文件，完整本机路径已省略。",
+     "status": "普通"
+    },
+    {
+     "id": "04.27",
+     "g": "IP 过滤",
+     "nm": "重新加载过滤规则",
+     "typ": "操作",
+     "v": "刷新图标",
+     "detail": "重新读取指定规则文件。此次未触发。",
+     "status": "入口"
+    },
+    {
+     "id": "04.28",
+     "g": "IP 过滤",
+     "nm": "手动屏蔽 IP 地址",
+     "typ": "入口",
+     "v": "管理入口",
+     "detail": "打开手动屏蔽入口。未操作地址或修改名单。",
+     "status": "入口"
+    },
+    {
+     "id": "04.29",
+     "g": "IP 过滤",
+     "nm": "匹配 tracker",
+     "typ": "开关",
+     "v": "关",
+     "detail": "将 IP 过滤范围扩展到向 Tracker 发起的连接。",
+     "status": "关"
+    }
+   ]
+  },
+  {
+   "num": 5,
+   "name": "速度",
+   "summary": "全局与备用限速、按时切换，以及限速覆盖哪些流量。",
+   "rows": [
+    {
+     "id": "05.01",
+     "g": "全局速度限制",
+     "nm": "上传",
+     "typ": "数值",
+     "v": "526 KiB/s",
+     "detail": "常规上传速度上限。",
+     "status": "普通"
+    },
+    {
+     "id": "05.02",
+     "g": "全局速度限制",
+     "nm": "下载",
+     "typ": "数值",
+     "v": "∞",
+     "detail": "当前显示无限制。",
+     "status": "普通"
+    },
+    {
+     "id": "05.03",
+     "g": "备用速度限制",
+     "nm": "上传",
+     "typ": "数值",
+     "v": "10 KiB/s",
+     "detail": "备用模式下使用的上传上限。",
+     "status": "普通"
+    },
+    {
+     "id": "05.04",
+     "g": "备用速度限制",
+     "nm": "下载",
+     "typ": "数值",
+     "v": "10 KiB/s",
+     "detail": "备用模式下使用的下载上限。",
+     "status": "普通"
+    },
+    {
+     "id": "05.05",
+     "g": "备用速度限制",
+     "nm": "计划备用速度限制的启用时间",
+     "typ": "开关",
+     "v": "关",
+     "detail": "按指定日期和时间段切换备用限速。下面三个值是未启用的计划。",
+     "status": "关"
+    },
+    {
+     "id": "05.06",
+     "g": "备用速度限制",
+     "nm": "从",
+     "typ": "时间",
+     "v": "08:00",
+     "detail": "备用限速开始时间。",
+     "status": "灰显"
+    },
+    {
+     "id": "05.07",
+     "g": "备用速度限制",
+     "nm": "到",
+     "typ": "时间",
+     "v": "20:00",
+     "detail": "备用限速结束时间。",
+     "status": "灰显"
+    },
+    {
+     "id": "05.08",
+     "g": "备用速度限制",
+     "nm": "时间",
+     "typ": "选择",
+     "v": "每天",
+     "detail": "选择计划在哪些日子生效，当前下拉框未启用。",
+     "status": "灰显"
+    },
+    {
+     "id": "05.09",
+     "g": "设置速度限制",
+     "nm": "对 μTP 协议进行速度限制",
+     "typ": "开关",
+     "v": "开",
+     "detail": "将 μTP 流量纳入速度限制。",
+     "status": "开"
+    },
+    {
+     "id": "05.10",
+     "g": "设置速度限制",
+     "nm": "对传送总开销进行速度限制",
+     "typ": "开关",
+     "v": "关",
+     "detail": "控制是否将传输协议开销一并计入限速。",
+     "status": "关"
+    },
+    {
+     "id": "05.11",
+     "g": "设置速度限制",
+     "nm": "对本地网络用户进行速度限制",
+     "typ": "开关",
+     "v": "开",
+     "detail": "控制局域网节点是否也受限速约束。",
+     "status": "开"
+    }
+   ]
+  },
+  {
+   "num": 6,
+   "name": "BitTorrent",
+   "summary": "节点发现、加密、慢任务排队、磁链批量请求、做种上限与 Tracker 来源。",
+   "rows": [
+    {
+     "id": "06.01",
+     "g": "隐私与节点发现",
+     "nm": "启用 DHT（去中心化网络）以找到更多用户",
+     "typ": "开关",
+     "v": "开",
+     "detail": "通过分布式哈希表发现节点。",
+     "status": "开"
+    },
+    {
+     "id": "06.02",
+     "g": "隐私与节点发现",
+     "nm": "启用用户交换（PeX）以找到更多用户",
+     "typ": "开关",
+     "v": "开",
+     "detail": "从已连接的节点交换其他节点信息。",
+     "status": "开"
+    },
+    {
+     "id": "06.03",
+     "g": "隐私与节点发现",
+     "nm": "启用本地用户发现以找到更多用户",
+     "typ": "开关",
+     "v": "开",
+     "detail": "在局域网内发现同一资源的节点。",
+     "status": "开"
+    },
+    {
+     "id": "06.04",
+     "g": "隐私与节点发现",
+     "nm": "加密模式",
+     "typ": "选择",
+     "v": "允许加密",
+     "detail": "可选允许加密、强制加密、禁用加密。",
+     "status": "普通"
+    },
+    {
+     "id": "06.05",
+     "g": "隐私与节点发现",
+     "nm": "启用匿名模式",
+     "typ": "开关",
+     "v": "关",
+     "detail": "控制客户端识别信息的处理。此项本身不保证隐藏网络地址。",
+     "status": "关"
+    },
+    {
+     "id": "06.06",
+     "g": "隐私与节点发现",
+     "nm": "更多信息",
+     "typ": "入口",
+     "v": "匿名模式说明",
+     "detail": "位于匿名模式右侧，指向相关说明。",
+     "status": "入口"
+    },
+    {
+     "id": "06.07",
+     "g": "Torrent 队列",
+     "nm": "Torrent 队列",
+     "typ": "开关",
+     "v": "关",
+     "detail": "决定是否用下列队列参数控制活跃任务。",
+     "status": "关"
+    },
+    {
+     "id": "06.08",
+     "g": "Torrent 队列",
+     "nm": "最大活动的下载数",
+     "typ": "数值",
+     "v": "3",
+     "detail": "限制同时处于活跃下载状态的任务数。",
+     "status": "灰显"
+    },
+    {
+     "id": "06.09",
+     "g": "Torrent 队列",
+     "nm": "最大活动的上传数",
+     "typ": "数值",
+     "v": "3",
+     "detail": "限制同时处于活跃上传状态的任务数。",
+     "status": "灰显"
+    },
+    {
+     "id": "06.10",
+     "g": "Torrent 队列",
+     "nm": "最大活动的 Torrent 数",
+     "typ": "数值",
+     "v": "5",
+     "detail": "同时活跃的种子任务总数上限。",
+     "status": "灰显"
+    },
+    {
+     "id": "06.11",
+     "g": "Torrent 队列",
+     "nm": "慢速 Torrent 不计入限制内",
+     "typ": "开关",
+     "v": "未勾选",
+     "detail": "允许符合慢速条件的任务不占用活跃名额。",
+     "status": "灰显"
+    },
+    {
+     "id": "06.12",
+     "g": "Torrent 队列",
+     "nm": "下载速度阈值",
+     "typ": "数值",
+     "v": "2 KiB/s",
+     "detail": "判断慢速任务的下行门槛。",
+     "status": "灰显"
+    },
+    {
+     "id": "06.13",
+     "g": "Torrent 队列",
+     "nm": "上传速度阈值",
+     "typ": "数值",
+     "v": "2 KiB/s",
+     "detail": "判断慢速任务的上行门槛。",
+     "status": "灰显"
+    },
+    {
+     "id": "06.14",
+     "g": "Torrent 队列",
+     "nm": "Torrent 非活动计时器",
+     "typ": "数值",
+     "v": "60 秒",
+     "detail": "和速度阈值配合，判断任务何时视为不活跃。",
+     "status": "灰显"
+    },
+    {
+     "id": "06.15",
+     "g": "磁链队列",
+     "nm": "批量请求磁链（包括 RSS）",
+     "typ": "数值",
+     "v": "100",
+     "detail": "控制批量发起的磁链请求数，包括来自 RSS 的磁链。与活跃 Torrent 数分开。",
+     "status": "普通"
+    },
+    {
+     "id": "06.16",
+     "g": "做种限制",
+     "nm": "当分享率达到",
+     "typ": "开关",
+     "v": "关",
+     "detail": "启用基于上传与下载量比值的做种上限。",
+     "status": "关"
+    },
+    {
+     "id": "06.17",
+     "g": "做种限制",
+     "nm": "分享率阈值",
+     "typ": "数值",
+     "v": "1.00",
+     "detail": "达到指定分享率时触发上限动作。",
+     "status": "灰显"
+    },
+    {
+     "id": "06.18",
+     "g": "做种限制",
+     "nm": "当做种时间达到",
+     "typ": "开关",
+     "v": "关",
+     "detail": "启用基于做种时间的上限。",
+     "status": "关"
+    },
+    {
+     "id": "06.19",
+     "g": "做种限制",
+     "nm": "做种时间阈值",
+     "typ": "数值",
+     "v": "1440 分钟",
+     "detail": "达到指定做种时长时触发上限动作。",
+     "status": "灰显"
+    },
+    {
+     "id": "06.20",
+     "g": "做种限制",
+     "nm": "达到上限后",
+     "typ": "选择",
+     "v": "暂停 Torrent",
+     "detail": "两个触发条件目前均未启用。只记录灰显框显示的动作。",
+     "status": "灰显"
+    },
+    {
+     "id": "06.21",
+     "g": "Tracker 来源",
+     "nm": "用户自定义 Tracker",
+     "typ": "规则",
+     "v": "当前为空",
+     "detail": "手动维护 Tracker 列表，和在线更新的列表分开。",
+     "status": "普通"
+    },
+    {
+     "id": "06.22",
+     "g": "Tracker 来源",
+     "nm": "自动添加 web tracker 到新的 torrent",
+     "typ": "开关",
+     "v": "开",
+     "detail": "为新任务追加在线列表中的 Tracker。界面指定对象为新任务。",
+     "status": "开"
+    },
+    {
+     "id": "06.23",
+     "g": "Tracker 来源",
+     "nm": "在线 Tracker 来源",
+     "typ": "文本",
+     "v": "已配置列表地址",
+     "detail": "指定取得 Tracker 列表的网址。此处不复制具体来源。",
+     "status": "普通"
+    },
+    {
+     "id": "06.24",
+     "g": "Tracker 来源",
+     "nm": "上次更新信息",
+     "typ": "只读",
+     "v": "日期与时间",
+     "detail": "显示在线列表的更新时间。",
+     "status": "只读"
+    },
+    {
+     "id": "06.25",
+     "g": "Tracker 来源",
+     "nm": "Update",
+     "typ": "操作",
+     "v": "可用",
+     "detail": "手动更新在线列表。此次未访问列表地址。",
+     "status": "入口"
+    },
+    {
+     "id": "06.26",
+     "g": "Tracker 来源",
+     "nm": "在线 Tracker 列表",
+     "typ": "规则",
+     "v": "多行地址",
+     "detail": "查看在线列表中的 Tracker 条目。具体地址会变动，不逐条抄录。",
+     "status": "普通"
+    }
+   ]
+  },
+  {
+   "num": 7,
+   "name": "RSS",
+   "summary": "订阅刷新、自动下载、剧集过滤、独立代理，以及规则编辑器。",
+   "rows": [
+    {
+     "id": "07.01",
+     "g": "RSS 阅读器",
+     "nm": "启用获取 RSS 订阅",
+     "typ": "开关",
+     "v": "关",
+     "detail": "控制是否获取订阅源内容。",
+     "status": "关"
+    },
+    {
+     "id": "07.02",
+     "g": "RSS 阅读器",
+     "nm": "RSS 订阅源更新间隔",
+     "typ": "数值",
+     "v": "30 分钟",
+     "detail": "设置订阅刷新间隔。获取订阅的开关当前关闭。",
+     "status": "普通"
+    },
+    {
+     "id": "07.03",
+     "g": "RSS 阅读器",
+     "nm": "每个订阅源文章数目最大值",
+     "typ": "数值",
+     "v": "50",
+     "detail": "限制每个订阅源保留的文章数量。",
+     "status": "普通"
+    },
+    {
+     "id": "07.04",
+     "g": "RSS Torrent 自动下载器",
+     "nm": "启用 RSS Torrent 自动下载",
+     "typ": "开关",
+     "v": "关",
+     "detail": "控制是否按规则自动建立下载任务，与获取订阅开关分开。",
+     "status": "关"
+    },
+    {
+     "id": "07.05",
+     "g": "RSS Torrent 自动下载器",
+     "nm": "修改自动下载规则",
+     "typ": "入口",
+     "v": "可打开",
+     "detail": "进入「RSS 下载器」二级窗口。即使未启用自动下载也能进入查看。",
+     "status": "入口"
+    },
+    {
+     "id": "07.06",
+     "g": "RSS 智能剧集过滤器",
+     "nm": "下载 REPACK / PROPER 版剧集",
+     "typ": "开关",
+     "v": "开",
+     "detail": "让智能剧集过滤器纳入修订版本。自动下载总开关目前关闭。",
+     "status": "开"
+    },
+    {
+     "id": "07.07",
+     "g": "RSS 智能剧集过滤器",
+     "nm": "过滤器",
+     "typ": "规则",
+     "v": "4 条表达式",
+     "detail": "使用正则表达式识别季集号和日期。示例见附录。",
+     "status": "普通"
+    },
+    {
+     "id": "07.08",
+     "g": "RSS Proxy Server",
+     "nm": "RSS 代理方式",
+     "typ": "选择",
+     "v": "禁用代理",
+     "detail": "可选禁用代理、Http 代理。与连接页代理协议选项不同。",
+     "status": "普通"
+    },
+    {
+     "id": "07.09",
+     "g": "RSS Proxy Server",
+     "nm": "主机",
+     "typ": "文本",
+     "v": "未启用",
+     "detail": "RSS 专用代理地址。",
+     "status": "灰显"
+    },
+    {
+     "id": "07.10",
+     "g": "RSS Proxy Server",
+     "nm": "端口",
+     "typ": "数值",
+     "v": "8080",
+     "detail": "RSS 专用代理端口。",
+     "status": "灰显"
+    },
+    {
+     "id": "07.11",
+     "g": "RSS Proxy Server",
+     "nm": "验证",
+     "typ": "开关",
+     "v": "未勾选",
+     "detail": "控制 RSS 代理验证。",
+     "status": "灰显"
+    },
+    {
+     "id": "07.12",
+     "g": "RSS Proxy Server",
+     "nm": "代理用户名",
+     "typ": "字段",
+     "v": "未启用",
+     "detail": "RSS 代理账号。",
+     "status": "灰显"
+    },
+    {
+     "id": "07.13",
+     "g": "RSS Proxy Server",
+     "nm": "代理密码",
+     "typ": "字段",
+     "v": "未启用",
+     "detail": "RSS 代理密码，不记录凭据。",
+     "status": "灰显"
+    },
+    {
+     "id": "07.14",
+     "g": "RSS 下载器 · 下载规则",
+     "nm": "下载规则列表",
+     "typ": "预览",
+     "v": "暂无规则",
+     "detail": "左侧列出已配置规则。本次未新增或删除。",
+     "status": "只读"
+    },
+    {
+     "id": "07.15",
+     "g": "RSS 下载器 · 下载规则",
+     "nm": "新建规则",
+     "typ": "操作",
+     "v": "纸张加号",
+     "detail": "添加一条规则。",
+     "status": "入口"
+    },
+    {
+     "id": "07.16",
+     "g": "RSS 下载器 · 下载规则",
+     "nm": "删除规则",
+     "typ": "操作",
+     "v": "垃圾桶图标",
+     "detail": "删除选中规则。",
+     "status": "入口"
+    },
+    {
+     "id": "07.17",
+     "g": "RSS 下载器 · 下载规则",
+     "nm": "导入",
+     "typ": "操作",
+     "v": "可用",
+     "detail": "从文件导入下载规则。",
+     "status": "入口"
+    },
+    {
+     "id": "07.18",
+     "g": "RSS 下载器 · 下载规则",
+     "nm": "导出",
+     "typ": "操作",
+     "v": "可用",
+     "detail": "将下载规则导出到文件。",
+     "status": "入口"
+    },
+    {
+     "id": "07.19",
+     "g": "RSS 下载器 · 规则定义",
+     "nm": "使用正则表达式",
+     "typ": "开关",
+     "v": "未选规则",
+     "detail": "切换规则匹配语法。",
+     "status": "灰显"
+    },
+    {
+     "id": "07.20",
+     "g": "RSS 下载器 · 规则定义",
+     "nm": "必须包含",
+     "typ": "文本",
+     "v": "未选规则",
+     "detail": "设置文章需要匹配的内容。",
+     "status": "灰显"
+    },
+    {
+     "id": "07.21",
+     "g": "RSS 下载器 · 规则定义",
+     "nm": "必须不含",
+     "typ": "文本",
+     "v": "未选规则",
+     "detail": "排除含指定内容的文章。",
+     "status": "灰显"
+    },
+    {
+     "id": "07.22",
+     "g": "RSS 下载器 · 规则定义",
+     "nm": "剧集过滤器",
+     "typ": "规则",
+     "v": "未选规则",
+     "detail": "按剧集条件筛选匹配项。",
+     "status": "灰显"
+    },
+    {
+     "id": "07.23",
+     "g": "RSS 下载器 · 规则定义",
+     "nm": "使用智能剧集过滤器",
+     "typ": "开关",
+     "v": "未选规则",
+     "detail": "为指定规则启用智能剧集匹配。",
+     "status": "灰显"
+    },
+    {
+     "id": "07.24",
+     "g": "RSS 下载器 · 规则定义",
+     "nm": "指定分类",
+     "typ": "选择",
+     "v": "未选规则",
+     "detail": "为命中的任务分配分类。",
+     "status": "灰显"
+    },
+    {
+     "id": "07.25",
+     "g": "RSS 下载器 · 规则定义",
+     "nm": "保存到其他目录",
+     "typ": "开关",
+     "v": "未选规则",
+     "detail": "允许该规则覆盖常规保存位置。",
+     "status": "灰显"
+    },
+    {
+     "id": "07.26",
+     "g": "RSS 下载器 · 规则定义",
+     "nm": "保存到",
+     "typ": "路径",
+     "v": "未选规则",
+     "detail": "选择此规则使用的下载目录。",
+     "status": "灰显"
+    },
+    {
+     "id": "07.27",
+     "g": "RSS 下载器 · 规则定义",
+     "nm": "忽略指定时间后的匹配项",
+     "typ": "数值",
+     "v": "禁用，0 表示禁用",
+     "detail": "设定匹配项的时间限制，沿用界面原文。",
+     "status": "灰显"
+    },
+    {
+     "id": "07.28",
+     "g": "RSS 下载器 · 规则定义",
+     "nm": "添加后不开始下载",
+     "typ": "选择",
+     "v": "未选规则",
+     "detail": "控制命中后创建的任务是否立即开始。",
+     "status": "灰显"
+    },
+    {
+     "id": "07.29",
+     "g": "RSS 下载器 · 规则定义",
+     "nm": "Torrent content layout",
+     "typ": "选择",
+     "v": "未选规则",
+     "detail": "为该规则指定内容目录布局。",
+     "status": "灰显"
+    },
+    {
+     "id": "07.30",
+     "g": "RSS 下载器 · 规则定义",
+     "nm": "对以下订阅源应用规则",
+     "typ": "规则",
+     "v": "暂无订阅源条目",
+     "detail": "限定哪些订阅源受这条规则影响。",
+     "status": "普通"
+    },
+    {
+     "id": "07.31",
+     "g": "RSS 下载器 · 规则定义",
+     "nm": "匹配 RSS 文章",
+     "typ": "预览",
+     "v": "空列表",
+     "detail": "右侧显示符合条件的文章。",
+     "status": "只读"
+    }
+   ]
+  },
+  {
+   "num": 8,
+   "name": "Web UI",
+   "summary": "远程控制、HTTPS、登录、备用界面、请求保护与动态域名。",
+   "rows": [
+    {
+     "id": "08.01",
+     "g": "Web 用户界面（远程控制）",
+     "nm": "Web 用户界面（远程控制）",
+     "typ": "开关",
+     "v": "关",
+     "detail": "远程控制总开关。下方显示的各项均为未启用状态下的界面值。",
+     "status": "关"
+    },
+    {
+     "id": "08.02",
+     "g": "Web 用户界面（远程控制）",
+     "nm": "IP 地址",
+     "typ": "文本",
+     "v": "*",
+     "detail": "指定 Web 界面的监听地址。通配符是框内显示值。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.03",
+     "g": "Web 用户界面（远程控制）",
+     "nm": "端口",
+     "typ": "数值",
+     "v": "8080",
+     "detail": "Web 服务端口，和三处代理端口分别设置。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.04",
+     "g": "Web 用户界面（远程控制）",
+     "nm": "使用路由器的 UPnP / NAT-PMP 功能来转发端口",
+     "typ": "开关",
+     "v": "未勾选",
+     "detail": "仅针对 Web UI 服务端口。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.05",
+     "g": "Web 用户界面（远程控制）",
+     "nm": "使用 HTTPS 而不是 HTTP",
+     "typ": "开关",
+     "v": "未勾选",
+     "detail": "选择 Web UI 的连接协议。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.06",
+     "g": "Web 用户界面（远程控制）",
+     "nm": "证书",
+     "typ": "路径",
+     "v": "未指定",
+     "detail": "选择 HTTPS 证书文件。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.07",
+     "g": "Web 用户界面（远程控制）",
+     "nm": "密钥",
+     "typ": "路径",
+     "v": "未指定",
+     "detail": "选择配套密钥文件。未读取任何证书或密钥。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.08",
+     "g": "Web 用户界面（远程控制）",
+     "nm": "关于证书",
+     "typ": "入口",
+     "v": "说明链接",
+     "detail": "查看证书相关帮助。",
+     "status": "入口"
+    },
+    {
+     "id": "08.09",
+     "g": "验证",
+     "nm": "用户名",
+     "typ": "字段",
+     "v": "已省略",
+     "detail": "Web UI 登录账号。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.10",
+     "g": "验证",
+     "nm": "密码",
+     "typ": "字段",
+     "v": "更改当前密码",
+     "detail": "提供更改密码入口。该文字是输入框提示。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.11",
+     "g": "验证",
+     "nm": "对本地主机上的客户端跳过身份验证",
+     "typ": "开关",
+     "v": "未勾选",
+     "detail": "控制本机客户端的身份验证例外。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.12",
+     "g": "验证",
+     "nm": "对 IP 子网白名单中的客户端跳过身份验证",
+     "typ": "开关",
+     "v": "未勾选",
+     "detail": "控制特定网段的身份验证例外。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.13",
+     "g": "验证",
+     "nm": "IP 子网白名单",
+     "typ": "入口",
+     "v": "不可用",
+     "detail": "维护适用上项的网段。未读取名单。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.14",
+     "g": "验证",
+     "nm": "连续失败后禁止客户端",
+     "typ": "数值",
+     "v": "5 次",
+     "detail": "连续登录失败触发限制的次数。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.15",
+     "g": "验证",
+     "nm": "禁止时长",
+     "typ": "数值",
+     "v": "3600 秒",
+     "detail": "触发限制后持续的时间。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.16",
+     "g": "验证",
+     "nm": "会话超时",
+     "typ": "数值",
+     "v": "3600 秒",
+     "detail": "Web UI 登录会话的超时时间。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.17",
+     "g": "备用界面",
+     "nm": "使用备用的 Web UI",
+     "typ": "开关",
+     "v": "未勾选",
+     "detail": "切换自定义 Web 前端。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.18",
+     "g": "备用界面",
+     "nm": "文件位置",
+     "typ": "路径",
+     "v": "未指定",
+     "detail": "指定备用 Web 界面文件的所在位置。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.19",
+     "g": "安全",
+     "nm": "启用点击劫持保护",
+     "typ": "开关",
+     "v": "已勾选",
+     "detail": "控制页面嵌入保护。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.20",
+     "g": "安全",
+     "nm": "启用跨站请求伪造（CSRF）保护",
+     "typ": "开关",
+     "v": "已勾选",
+     "detail": "控制跨站请求保护。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.21",
+     "g": "安全",
+     "nm": "启用 cookie 安全标志（需要 HTTPS）",
+     "typ": "开关",
+     "v": "已勾选",
+     "detail": "界面注明需要 HTTPS。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.22",
+     "g": "安全",
+     "nm": "启用 Host header 属性验证",
+     "typ": "开关",
+     "v": "已勾选",
+     "detail": "控制对请求主机名的检查。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.23",
+     "g": "安全",
+     "nm": "服务器域名",
+     "typ": "文本",
+     "v": "*",
+     "detail": "设置 Host 验证使用的服务器域名。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.24",
+     "g": "自定义 HTTP headers",
+     "nm": "添加自定义 HTTP 头（headers）",
+     "typ": "开关",
+     "v": "未勾选",
+     "detail": "控制是否为 Web UI 添加额外的 HTTP 头字段。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.25",
+     "g": "自定义 HTTP headers",
+     "nm": "HTTP 头字段",
+     "typ": "文本",
+     "v": "每行一个",
+     "detail": "多行填写自定义头，和 Http 页浏览器接管的请求标识分开。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.26",
+     "g": "更新我的动态域名",
+     "nm": "更新我的动态域名",
+     "typ": "开关",
+     "v": "未勾选",
+     "detail": "控制动态 DNS 服务的更新。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.27",
+     "g": "更新我的动态域名",
+     "nm": "服务",
+     "typ": "选择",
+     "v": "DynDNS",
+     "detail": "选择动态域名服务商。其余候选未展开。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.28",
+     "g": "更新我的动态域名",
+     "nm": "注册",
+     "typ": "入口",
+     "v": "不可用",
+     "detail": "服务商注册入口，未访问。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.29",
+     "g": "更新我的动态域名",
+     "nm": "域名",
+     "typ": "文本",
+     "v": "示例域名",
+     "detail": "动态域名服务所维护的名称。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.30",
+     "g": "更新我的动态域名",
+     "nm": "用户名",
+     "typ": "字段",
+     "v": "未启用",
+     "detail": "动态域名服务账号。",
+     "status": "灰显"
+    },
+    {
+     "id": "08.31",
+     "g": "更新我的动态域名",
+     "nm": "密码",
+     "typ": "字段",
+     "v": "未启用",
+     "detail": "动态域名服务凭据，不记录内容。",
+     "status": "灰显"
+    }
+   ]
+  },
+  {
+   "num": 9,
+   "name": "高级",
+   "summary": "按原表逐行列出 16 项 XDown 设置与 29 项 libtorrent 参数。两组标题旁均有「打开文档」链接。",
+   "rows": [
+    {
+     "id": "09.01",
+     "g": "XDown 相关",
+     "nm": "进程的内存优先级",
+     "typ": "选择",
+     "v": "低于正常",
+     "detail": "仅 Windows 8 及以上有效。可选正常、低于正常、中等、低、极低。",
+     "status": "普通"
+    },
+    {
+     "id": "09.02",
+     "g": "XDown 相关",
+     "nm": "绑定到的可选 IP 地址",
+     "typ": "选择",
+     "v": "所有地址",
+     "detail": "选择网络绑定范围。候选依赖电脑当前网络环境，不列出本机地址。",
+     "status": "普通"
+    },
+    {
+     "id": "09.03",
+     "g": "XDown 相关",
+     "nm": "保存恢复数据间隔",
+     "typ": "数值",
+     "v": "60 分钟",
+     "detail": "定期保存供恢复任务使用的状态。",
+     "status": "普通"
+    },
+    {
+     "id": "09.04",
+     "g": "XDown 相关",
+     "nm": "重新校验 Torrent 时提示确认",
+     "typ": "开关",
+     "v": "开",
+     "detail": "手动发起重新校验前询问。",
+     "status": "开"
+    },
+    {
+     "id": "09.05",
+     "g": "XDown 相关",
+     "nm": "完成后重新校验 Torrent",
+     "typ": "开关",
+     "v": "关",
+     "detail": "任务完成后再做一次校验。",
+     "status": "关"
+    },
+    {
+     "id": "09.06",
+     "g": "XDown 相关",
+     "nm": "传输列表刷新间隔",
+     "typ": "数值",
+     "v": "1500 毫秒",
+     "detail": "设置列表刷新频率。这里的 1.5 秒只描述界面刷新。",
+     "status": "普通"
+    },
+    {
+     "id": "09.07",
+     "g": "XDown 相关",
+     "nm": "解析用户主机名",
+     "typ": "开关",
+     "v": "关",
+     "detail": "为对等节点解析主机名称。",
+     "status": "关"
+    },
+    {
+     "id": "09.08",
+     "g": "XDown 相关",
+     "nm": "解析用户所在国家",
+     "typ": "开关",
+     "v": "开",
+     "detail": "控制是否解析对等节点所在国家。",
+     "status": "开"
+    },
+    {
+     "id": "09.09",
+     "g": "XDown 相关",
+     "nm": "显示通知",
+     "typ": "开关",
+     "v": "开",
+     "detail": "控制一般通知。",
+     "status": "开"
+    },
+    {
+     "id": "09.10",
+     "g": "XDown 相关",
+     "nm": "显示已添加 Torrent 的通知",
+     "typ": "开关",
+     "v": "关",
+     "detail": "单独控制新增 Torrent 提醒。",
+     "status": "关"
+    },
+    {
+     "id": "09.11",
+     "g": "XDown 相关",
+     "nm": "删除所有标签时提示确认",
+     "typ": "开关",
+     "v": "开",
+     "detail": "清空标签前询问。",
+     "status": "开"
+    },
+    {
+     "id": "09.12",
+     "g": "XDown 相关",
+     "nm": "下载 Tracker 的网站图标",
+     "typ": "开关",
+     "v": "关",
+     "detail": "获取 Tracker 站点图标用于显示。",
+     "status": "关"
+    },
+    {
+     "id": "09.13",
+     "g": "XDown 相关",
+     "nm": "保存路径的历史记录条目数",
+     "typ": "数值",
+     "v": "8",
+     "detail": "限定保存位置列表中的历史记录数。",
+     "status": "普通"
+    },
+    {
+     "id": "09.14",
+     "g": "XDown 相关",
+     "nm": "启用速度图表",
+     "typ": "开关",
+     "v": "开",
+     "detail": "显示速度变化图表。",
+     "status": "开"
+    },
+    {
+     "id": "09.15",
+     "g": "XDown 相关",
+     "nm": "启用内置 Tracker",
+     "typ": "开关",
+     "v": "关",
+     "detail": "在本机启用 Tracker 服务，与为新任务追加在线 Tracker 列表分开。",
+     "status": "关"
+    },
+    {
+     "id": "09.16",
+     "g": "XDown 相关",
+     "nm": "内置 Tracker 端口",
+     "typ": "数值",
+     "v": "9000",
+     "detail": "服务启用后使用的端口。该数字不说明端口正在监听。",
+     "status": "联动"
+    },
+    {
+     "id": "09.17",
+     "g": "libtorrent 相关 · 磁盘与分块",
+     "nm": "异步 I/O 线程数",
+     "typ": "数值",
+     "v": "10",
+     "detail": "磁盘异步读写所用的工作线程数。",
+     "status": "普通"
+    },
+    {
+     "id": "09.18",
+     "g": "libtorrent 相关 · 磁盘与分块",
+     "nm": "文件池大小",
+     "typ": "数值",
+     "v": "40",
+     "detail": "控制引擎可保留的打开文件数量。",
+     "status": "普通"
+    },
+    {
+     "id": "09.19",
+     "g": "libtorrent 相关 · 磁盘与分块",
+     "nm": "校验时内存使用扩增量",
+     "typ": "数值",
+     "v": "32 MiB",
+     "detail": "为种子复核过程中同时处理的数据配置内存额度。",
+     "status": "普通"
+    },
+    {
+     "id": "09.20",
+     "g": "libtorrent 相关 · 磁盘与分块",
+     "nm": "磁盘缓存",
+     "typ": "数值",
+     "v": "-1（自动）",
+     "detail": "设置磁盘缓存容量，界面明确将 -1 标成自动。",
+     "status": "普通"
+    },
+    {
+     "id": "09.21",
+     "g": "libtorrent 相关 · 磁盘与分块",
+     "nm": "磁盘缓存到期间隔",
+     "typ": "数值",
+     "v": "60 秒",
+     "detail": "设置磁盘缓存数据的到期时间。",
+     "status": "普通"
+    },
+    {
+     "id": "09.22",
+     "g": "libtorrent 相关 · 磁盘与分块",
+     "nm": "启用操作系统缓存",
+     "typ": "开关",
+     "v": "开",
+     "detail": "控制读写是否使用系统缓存。",
+     "status": "开"
+    },
+    {
+     "id": "09.23",
+     "g": "libtorrent 相关 · 磁盘与分块",
+     "nm": "合并读写",
+     "typ": "开关",
+     "v": "开",
+     "detail": "将相邻磁盘读写合并处理。",
+     "status": "开"
+    },
+    {
+     "id": "09.24",
+     "g": "libtorrent 相关 · 磁盘与分块",
+     "nm": "启用相连文件块下载模式",
+     "typ": "开关",
+     "v": "关",
+     "detail": "控制相邻数据块的选取偏好，不能据此推断文件可边下边播。",
+     "status": "关"
+    },
+    {
+     "id": "09.25",
+     "g": "libtorrent 相关 · 磁盘与分块",
+     "nm": "发送分块上传建议",
+     "typ": "开关",
+     "v": "关",
+     "detail": "向节点提示可优先请求的分块，便于利用读取缓存。",
+     "status": "关"
+    },
+    {
+     "id": "09.26",
+     "g": "libtorrent 相关 · 发送缓冲区",
+     "nm": "发送缓冲区上限",
+     "typ": "数值",
+     "v": "500 KiB",
+     "detail": "限制发送缓冲目标的最高值。",
+     "status": "普通"
+    },
+    {
+     "id": "09.27",
+     "g": "libtorrent 相关 · 发送缓冲区",
+     "nm": "发送缓冲区下限",
+     "typ": "数值",
+     "v": "10 KiB",
+     "detail": "限定最低发送缓冲目标。",
+     "status": "普通"
+    },
+    {
+     "id": "09.28",
+     "g": "libtorrent 相关 · 发送缓冲区",
+     "nm": "发送缓冲区增长系数",
+     "typ": "数值",
+     "v": "50%",
+     "detail": "根据节点上传速率计算目标缓冲量，并受上、下限约束。",
+     "status": "普通"
+    },
+    {
+     "id": "09.29",
+     "g": "libtorrent 相关 · 连接",
+     "nm": "套接字 backlog 大小",
+     "typ": "数值",
+     "v": "30",
+     "detail": "等待程序接受的传入连接排队容量。",
+     "status": "普通"
+    },
+    {
+     "id": "09.30",
+     "g": "libtorrent 相关 · 连接",
+     "nm": "传出端口（下限）",
+     "typ": "数值",
+     "v": "0（禁用）",
+     "detail": "指定传出端口范围起点。0 表示不设置这一限制。",
+     "status": "普通"
+    },
+    {
+     "id": "09.31",
+     "g": "libtorrent 相关 · 连接",
+     "nm": "传出端口（上限）",
+     "typ": "数值",
+     "v": "0（禁用）",
+     "detail": "指定传出端口范围终点。0 表示不设置这一限制。",
+     "status": "普通"
+    },
+    {
+     "id": "09.32",
+     "g": "libtorrent 相关 · 连接",
+     "nm": "UPnP 租期",
+     "typ": "数值",
+     "v": "0 秒（永久）",
+     "detail": "端口映射租期，0 的含义按界面标注。",
+     "status": "普通"
+    },
+    {
+     "id": "09.33",
+     "g": "libtorrent 相关 · 连接",
+     "nm": "μTP-TCP 混合模式策略",
+     "typ": "选择",
+     "v": "优先使用 TCP",
+     "detail": "可选优先使用 TCP、按用户比重（抑制 TCP）。用于两种传输共存时。",
+     "status": "普通"
+    },
+    {
+     "id": "09.34",
+     "g": "libtorrent 相关 · 连接",
+     "nm": "允许来自同一 IP 地址的多个连接",
+     "typ": "开关",
+     "v": "关",
+     "detail": "允许来自同一地址的多个对等连接。",
+     "status": "关"
+    },
+    {
+     "id": "09.35",
+     "g": "libtorrent 相关 · 连接",
+     "nm": "禁止连接到特权端口上的对等方",
+     "typ": "开关",
+     "v": "关",
+     "detail": "限制连接使用特权端口的节点。",
+     "status": "关"
+    },
+    {
+     "id": "09.36",
+     "g": "libtorrent 相关 · 上传",
+     "nm": "上传窗口策略",
+     "typ": "选择",
+     "v": "固定窗口数",
+     "detail": "可选固定窗口数、基于上传速度。决定上传槽位如何分配。",
+     "status": "普通"
+    },
+    {
+     "id": "09.37",
+     "g": "libtorrent 相关 · 上传",
+     "nm": "上传连接策略",
+     "typ": "选择",
+     "v": "最快上传",
+     "detail": "可选轮流上传、最快上传、反吸血。决定上传时优先服务哪些节点。",
+     "status": "普通"
+    },
+    {
+     "id": "09.38",
+     "g": "libtorrent 相关 · Tracker",
+     "nm": "总是向同级的所有 Tracker 汇报",
+     "typ": "开关",
+     "v": "开",
+     "detail": "控制同一优先级内联系的 Tracker 范围。",
+     "status": "开"
+    },
+    {
+     "id": "09.39",
+     "g": "libtorrent 相关 · Tracker",
+     "nm": "总是向所有等级的 Tracker 汇报",
+     "typ": "开关",
+     "v": "开",
+     "detail": "控制是否跨 Tracker 优先级汇报。",
+     "status": "开"
+    },
+    {
+     "id": "09.40",
+     "g": "libtorrent 相关 · Tracker",
+     "nm": "向 Tracker 汇报的 IP 地址",
+     "typ": "文本",
+     "v": "空，需重启",
+     "detail": "允许单独指定汇报的地址。修改后需要重启。",
+     "status": "普通"
+    },
+    {
+     "id": "09.41",
+     "g": "libtorrent 相关 · Tracker",
+     "nm": "最大并发 HTTP 发布",
+     "typ": "数值",
+     "v": "100",
+     "detail": "限制对 HTTP Tracker 同时发出的汇报请求，和 Http 页文件下载并发数分开。",
+     "status": "普通"
+    },
+    {
+     "id": "09.42",
+     "g": "libtorrent 相关 · Tracker",
+     "nm": "停止 tracker 超时",
+     "typ": "数值",
+     "v": "5 秒",
+     "detail": "等待 Tracker 响应任务停止通知的时限。",
+     "status": "普通"
+    },
+    {
+     "id": "09.43",
+     "g": "libtorrent 相关 · 对等节点轮换",
+     "nm": "对等进出断开百分比",
+     "typ": "数值",
+     "v": "4%",
+     "detail": "符合轮换条件时，尝试断开的一部分节点所占比例。",
+     "status": "普通"
+    },
+    {
+     "id": "09.44",
+     "g": "libtorrent 相关 · 对等节点轮换",
+     "nm": "对等进出阈值百分比",
+     "typ": "数值",
+     "v": "90%",
+     "detail": "连接数达到连接上限的一定比例时，才考虑轮换。",
+     "status": "普通"
+    },
+    {
+     "id": "09.45",
+     "g": "libtorrent 相关 · 对等节点轮换",
+     "nm": "对等进出断开间隔",
+     "typ": "数值",
+     "v": "300 秒",
+     "detail": "设定节点轮换的间隔，与上述阈值和比例共同决定是否断开及断开多少节点。",
+     "status": "普通"
+    }
+   ]
+  }
+ ],
+ "meta": {
+  "scope": "依据本机 Windows 简体中文界面，按「选项」左栏原顺序记录 9 页，含 RSS 下载器二级窗口。开关与可独立输入的值分别计数，下拉选项合并到所属字段。浏览文件夹、帮助图标、确定、取消和应用等通用按钮不单独计数。",
+  "note": "数值来自本机当前画面，不代表出厂默认值。灰显表示查看时不可编辑，勾选与数字仅反映框内状态。没有为展开更多候选而启用功能。个人路径、账户、凭据、网络地址和动态列表内容已省略或概括。",
+  "check": "XDown 2.0.9.5 · Windows · 简体中文 · 2026-12-16",
+  "params": [
+   [
+    "%N",
+    "Torrent 名称"
+   ],
+   [
+    "%L",
+    "分类"
+   ],
+   [
+    "%G",
+    "标签，用逗号分隔"
+   ],
+   [
+    "%F",
+    "内容路径，多文件任务与根目录相同"
+   ],
+   [
+    "%R",
+    "根目录，首个 Torrent 子目录路径"
+   ],
+   [
+    "%D",
+    "保存路径"
+   ],
+   [
+    "%C",
+    "文件数"
+   ],
+   [
+    "%Z",
+    "Torrent 大小，单位为字节"
+   ],
+   [
+    "%T",
+    "当前 Tracker"
+   ],
+   [
+    "%I",
+    "哈希值"
+   ]
+  ],
+  "files": "asf avi exe iso mp3 mpeg mpg mpga ra rar rm rmvb tar wma wmp wmv mov zip 3gp chm mdf torrent jar msi arj bin dll psd hqx sit lzh gz tgz xlsx xls doc docx ppt pptx flv swf mkv tp ts flac ape wav aac txt dat 7z ttf bat xv xvx pdf mp4 apk ipa epub mobi deb sisx cab pkg dmg model safetensors ckpt pth pt",
+  "regex": [
+   [
+    "s(\\d+)e(\\d+)",
+    "s02e05"
+   ],
+   [
+    "(\\d+)x(\\d+)",
+    "2x05"
+   ],
+   [
+    "(\\d{4}[.\\-]\\d{1,2}[.\\-]\\d{1,2})",
+    "2026-12-16"
+   ],
+   [
+    "(\\d{1,2}[.\\-]\\d{1,2}[.\\-]\\d{4})",
+    "16.12.2026"
+   ]
+  ],
+  "sources": [
+   [
+    "官方版本与并发上限",
+    "https://xdown.org/?lang=zh",
+    "Windows 版本与手动并发设置"
+   ],
+   [
+    "HTTP 自定义参数",
+    "https://xdown.org/header/?lang=zh",
+    "RR 轮询、单任务并发与 User-Agent"
+   ],
+   [
+    "XDown 更新日志",
+    "https://xdown.org/Updatelog/?lang=zh",
+    "完全接管、忽略域名、RSS 代理和手动 Tracker"
+   ],
+   [
+    "Tracker 列表",
+    "https://xdown.org/tracker/?lang=zh",
+    "向新建任务追加在线 Tracker 的设置"
+   ],
+   [
+    "libtorrent 参数文档",
+    "https://www.libtorrent.org/reference-Settings.html",
+    "仅用于解释缓冲、Tracker 汇报和节点轮换等术语，引擎版本和默认值以具体实现为准"
+   ]
+  ],
+  "topics": [
+   [
+    "磁力与节点",
+    "04.01–04.16、06.01–06.15、06.21–06.26、09.38–09.45",
+    "先看节点发现、连接与过滤，再看队列、Tracker 和节点轮换。"
+   ],
+   [
+    "三处代理",
+    "02.05–02.10、04.17–04.24、07.08–07.13",
+    "Http 下载、对等连接与 RSS 订阅分别设置，协议选项也不同。"
+   ],
+   [
+    "三类并发",
+    "02.02–02.03、06.07–06.15、09.41",
+    "HTTP 文件下载、BT 活跃队列和磁链请求、HTTP Tracker 汇报各有自己的控制项。"
+   ],
+   [
+    "文件放在哪里",
+    "03.03、03.10–03.25、07.24–07.29",
+    "先看内容布局和保存管理，再看监控目录或 RSS 规则是否覆盖。"
+   ],
+   [
+    "速度与刷新",
+    "02.01、05.01–05.11、09.06、09.14",
+    "限速、列表刷新间隔、速度图表分别控制传输与显示。"
+   ]
+  ]
+ }
+}</script>
+<script>(function main(){
+const byId=id=>document.getElementById(id)
+const {pages,meta}=JSON.parse(byId("records").textContent)
+const q=byId("q"),kind=byId("kind"),status=byId("status"),toc=byId("toc"),items=byId("items"),append=byId("append")
+const rows=pages.flatMap(p=>p.rows.map(r=>({...r,num:p.num,page:p.name})))
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))
+const link=([title,url])=>`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(title)} ↗</a>`
+const duo=(a,b,records)=>`<table><thead><tr><th>${a}</th><th>${b}</th></tr></thead><tbody>${records.map(t=>`<tr><td>${t[0]}</td><td>${t[1]}</td></tr>`).join("")}</tbody></table>`
+const cod=s=>`<code>${esc(s)}</code>`
+const pad=n=>String(n).padStart(2,"0")
+const pagesWithSources={2:[0,1,2],6:[3,2],7:[2],9:[4]}
+const states={"开":"开关已开","关":"开关已关","普通":"普通字段","灰显":"灰显","联动":"受开关联动","只读":"只读与预览","入口":"入口与操作"}
+let topic=-1,shown=[]
+let tab=0
+const pageFromHash=()=>location.hash==="#appendix"?10:/^#p[1-9]$/.test(location.hash)?Number(location.hash.slice(2)):0
+const memberships=meta.topics.map(([,ranges])=>ranges.split("、").map(s=>s.split("–")))
+const inTopic=(i,id)=>i===-1||memberships[i].some(([l,h])=>l<=id&&id<=(h||l))
+const normalize=s=>s.normalize("NFKC").toLowerCase().replaceAll("µ","μ").replaceAll("utp","μtp").replaceAll("磁力链接","磁链").replaceAll("磁力","磁链").replaceAll("种子","torrent").replaceAll("比特流","bittorrent").replace(/\s+/g,"")
+function prep(){
+  for(const r of rows){
+    let extra=[]
+    if([4,6].includes(r.num)||r.id>="09.15"||(r.num===3&&r.id<="03.25"))extra.push("BT BitTorrent")
+    if(inTopic(0,r.id))extra.push("磁链 节点 peer")
+    if(r.id==='03.35')extra.push(...meta.params.flat())
+    if(r.id==='02.14')extra.push(meta.files)
+    if(r.id==='07.07')extra.push(...meta.regex.flat())
+    if(r.id==='01.01')extra.push("语言 繁体中文")
+    if(r.id==='06.02')extra.push("pex")
+    if(r.id==='06.03')extra.push("LSD LPD")
+    if(r.id==='06.01')extra.push("分布式")
+    if(r.id==='09.24')extra.push("连续 顺序")
+    if(r.id==='05.02'||r.id==='02.01')extra.push("不限速")
+    if(r.num===5)extra.push("限速")
+    if([1,2,3,4].includes(r.num)&&r.g.includes('代理'))extra.push('代理')
+    r.search=[r.page,r.g,r.nm,r.typ,r.v,r.id,r.detail,...extra].map(normalize).join("\n")
+  }
+  for(const t of new Set(rows.map(r=>r.typ)))kind.add(new Option(t,t))
+  for(const [v,label] of Object.entries(states))status.add(new Option(label,v))
+  toc.innerHTML=[{num:0,name:"全部页面",rows},...pages,{num:10,name:"附录与来源",rows:[]}].map(p=>`<button type="button" data-page="${p.num}"><b>${p.num===0?"∗":p.num===10?"＋":pad(p.num)}</b><span>${esc(p.name)}</span><span class="count">${p.rows.length||""}</span></button>`).join("")
+  append.innerHTML=`<div class="pageHead"><span class="pageNo">＋</span><h2>附录与来源</h2></div>
+  <p>${esc(meta.scope)}</p><p>${esc(meta.note)}</p>
+  <h3>按问题查找</h3>${duo("主题与编号","涉及设置",meta.topics.map(([t,j,s])=>[esc(t)+"<br><small>"+esc(j)+"</small>",esc(s)]))}
+  <h3>02.14　浏览器拦截文件类型</h3><p>按本机可见内容整理，重复的后缀仅列一次。用户可以编辑这份清单。</p><pre>${esc(meta.files.replaceAll(" ","; ")+";")}</pre>
+  <h3>03.35　外部程序参数</h3><p>参数区分大小写。界面提示可以用双引号将包含空格的参数括起来。</p>${duo("占位符","值",meta.params.map(([k,v])=>[cod(k),esc(v)]))}
+  <h3>07.07　RSS 智能剧集过滤表达式</h3><p>左列是界面内容，右列为说明格式而举例。</p>${duo("过滤表达式","匹配示例",meta.regex.map(pair=>pair.map(cod)))}
+  <h3>核对依据</h3><p>${esc(meta.check)}。主清单来自本机「选项」及 RSS 下载器。链接仅用于补充说明，点击后访问相应网站。</p>
+  ${duo("资料","核对范围",meta.sources.map(t=>[link(t),esc(t[2])]))}`
+}
+function dataRow(r){
+  const tag=r.status==="灰显"||r.status==="联动"?`<span class="flag g">${esc(r.status)}</span>`:""
+  const value=["开","关"].includes(r.status)?`<span class="flag ${r.status==="开"?"y":"n"}">${r.status}</span>`:esc(r.v)
+  return `<tr class="data" id="item-${r.id}"><th scope="row"><div class="label"><span class="rowid">${r.id}</span><span>${esc(r.nm)}</span></div></th><td class="kind">${esc(r.typ)}</td><td class="val">${tag}${value}</td><td class="desc">${esc(r.detail)}</td></tr>`
+}
+function chapter(p,arr){
+  const refs=(pagesWithSources[p.num]||[]).map(i=>`<span class="ref">${link(meta.sources[i])}</span>`).join("")
+  let prev="",body=""
+  for(const r of arr){
+    if(prev!==r.g){
+       if(prev)body+='</tbody>'
+       prev=r.g
+       body+=`<tbody><tr class="group"><th colspan="4" scope="rowgroup">${esc(r.g)}<span class="sub">${arr.filter(t=>t.g===r.g).length}</span></th></tr>`
+    }
+    body+=dataRow(r)
+  }
+  return `<section class="chapter" id="chap${p.num}"><div class="pageHead"><span class="pageNo">${pad(p.num)}</span><h2>${esc(p.name)}</h2><small>${arr.length} 条</small></div>
+  <p class="blurb">${esc(p.summary)} ${refs}</p><table aria-label="${esc(p.name)}设置"><colgroup><col class="col1"><col class="col2"><col class="col3"><col></colgroup>
+  <thead><tr><th>项目</th><th>类型</th><th>本机显示</th><th>用途、候选与联动</th></tr></thead>${body}</tbody></table></section>`
+}
+function render(){
+  tab=pageFromHash()
+  const terms=q.value.trim().split(/\s+/).filter(Boolean).map(normalize)
+  const filtered=rows.filter(r=>(!kind.value||r.typ===kind.value)&&(!status.value||r.status===status.value)&&inTopic(topic,r.id)&&terms.every(t=>r.search.includes(t)))
+  shown=filtered.filter(r=>tab===0||tab===r.num)
+  for(const b of toc.querySelectorAll("button")){
+    const i=Number(b.dataset.page),selected=tab===i
+    b.classList.toggle("current",selected)
+    if(selected)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current")
+    if(i<10)b.querySelector(".count").textContent=(i===0?filtered:filtered.filter(t=>t.num===i)).length
+  }
+  for(const b of document.querySelectorAll("[data-t]")){
+    b.classList.toggle("on",+b.dataset.t===topic)
+    b.setAttribute("aria-pressed",String(+b.dataset.t===topic))
+  }
+  const extras=tab===10
+  byId("control").hidden=extras
+  items.hidden=extras
+  append.hidden=!(extras||(!tab&&shown.length===rows.length))
+  byId("csv").disabled=shown.length===0
+  byId("tally").innerHTML=`<b>${shown.length}</b> / ${rows.length} 条`
+  document.title="XDown · "+(extras?"附录与来源":tab?pages[tab-1].name:"设置清单")+" · 2.0.9.5"
+  if(extras){items.innerHTML="";return}
+  let html=""
+  for(const p of pages){const arr=shown.filter(r=>r.num===p.num);if(arr.length)html+=chapter(p,arr)}
+  items.innerHTML=html||`<div class="empty"><h3>没有匹配的设置</h3><p>${filtered.length?`其他页面有 ${filtered.length} 条匹配记录。`:"换一个关键词，或减少筛选条件。"}</p>${filtered.length?'<button id="across">查看全部页面</button> ':''}<button id="retry">重置筛选</button></div>`
+}
+function zero(){q.value=kind.value=status.value="";topic=-1}
+function route(i){
+ const hash=i===10?"#appendix":i?"#p"+i:"#all"
+ if(location.hash!==hash)location.hash=hash
+ render();window.scrollTo(0,0)
+}
+function reset(){zero();route(0)}
+function change(){render();if(window.scrollY>byId("content").offsetTop)window.scrollTo(0,byId("content").offsetTop)}
+function csv(){
+  if(!shown.length)return
+  const data=[["编号","页面","分组","项目","类型","界面状态","本机显示值（非出厂默认）","用途、候选与联动"]]
+  for(const r of shown)data.push(["XD-"+r.id,r.page,r.g,r.nm,r.typ,states[r.status],r.v,r.detail])
+  const field=v=>'"'+String(v).replaceAll('"','""')+'"'
+  const value="\uFEFF"+data.map(r=>r.map(field).join(",")).join("\r\n")+"\r\n"
+  const url=URL.createObjectURL(new Blob([value],{type:"text/csv;charset=utf-8;"}))
+  const a=document.createElement("a");a.href=url;a.download="XDown-2.0.9.5-"+shown.length+".csv"
+  document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000)
+}
+prep()
+toc.addEventListener("click",e=>{const b=e.target.closest("[data-page]");if(b){const i=Number(b.dataset.page);route(i)}})
+for(const b of document.querySelectorAll("[data-t]"))b.addEventListener("click",()=>{const t=Number(b.dataset.t);const last=topic;zero();topic=last===t?-1:t;route(0)})
+items.addEventListener("click",e=>{if(e.target.id==="retry")reset();if(e.target.id==="across")route(0)})
+q.addEventListener("input",change)
+kind.addEventListener("change",change)
+status.addEventListener("change",change)
+byId("clear").onclick=reset
+byId("csv").onclick=csv
+byId("print").onclick=()=>window.print()
+byId("goTop").onclick=()=>window.scrollTo(0,0)
+addEventListener("hashchange",()=>{render();window.scrollTo(0,0)})
+document.addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k"){e.preventDefault();if(tab===10)route(0);q.focus();q.select()}if(e.key==="Escape"&&document.activeElement===q){q.value="";change()}})
+render()
+})();</script>
+</body></html>

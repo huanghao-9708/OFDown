@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "OFDown",
+  "version": "1.5.0",
+  "description": "右键发送下载链接，或按需接管当前页面的文件链接。由 OFDown 桌面版确认后再下载。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtAZxgWm3wzVGD0Ta9VfK+7rehUBp5RV9HBY9svj0a1uPGkrJVf2TdYSoS+txUZ5eBEupRleFPGaDkb20JQ9VXOX1Kipgt/ZejSELsf9JK6qUcLNQjb1wZ/uf7cnFh71//ovQhSQFRs6O3cDBzCmhvi4BOP65O/wdd4EE8wreIZOXHm129AN1BYnO50edMtLET6Uw8aU6vjXeSwLqVltxUWuobsLW5AFcqFOvJ/K+yU+2JVumiyHBnZSlFF82NmSW6zj5eVe+4a2XHII8t4qTQFflKX1fNatge4DTr/NkHl1XVixQ6z0D4P0rmj8ckVhe+CBfi32jsyBD8R4GAM3P+wIDAQAB",
+  "permissions": [
+    "contextMenus",
+    "nativeMessaging",
+    "activeTab",
+    "scripting",
+    "storage"
+  ],
+  "options_ui": { "page": "options.html", "open_in_tab": true },
+  "icons": {
+    "32": "icon.png"
+  },
+  "action": {
+    "default_title": "OFDown · 右键发送下载链接",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "32": "icon.png"
+    }
+  },
+  "background": {
+    "service_worker": "worker.js"
+  }
+}

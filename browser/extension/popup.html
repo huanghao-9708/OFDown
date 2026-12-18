@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>OFDown</title>
+<style>
+  :root { color-scheme: light dark; --paper:#fff; --ink:#111; --muted:#555; --line:#d4d4d4; }
+  @media (prefers-color-scheme:dark) {
+    :root { --paper:#151515; --ink:#fafafa; --muted:#bbb; --line:#484848; }
+  }
+  body { width:308px; margin:20px; color:var(--ink); background:var(--paper); font:14px/1.6 "Microsoft YaHei UI",sans-serif; }
+  header { display:flex; align-items:center; gap:10px; font:800 22px "Segoe UI",sans-serif; }
+  img { width:28px; height:28px; }
+  p { margin:14px 0 16px; }
+  form { padding-top:14px; border-top:1px solid var(--line); }
+  label, output { display:block; color:var(--muted); font-size:12px; }
+  input,button { font:inherit; width:100%; box-sizing:border-box; border-radius:3px; height:38px; padding:0 10px; }
+  input { background:var(--paper); color:var(--ink); border:1px solid var(--muted); margin:5px 0 12px; }
+  input:focus-visible,button:focus-visible { outline:2px solid var(--ink); outline-offset:2px; }
+  button { cursor:pointer; border:0; font-weight:600; color:var(--paper); background:var(--ink); }
+  button:disabled { opacity:0.6; cursor:wait; }
+  section { margin-top:16px; padding-top:14px; border-top:1px solid var(--line); }
+  #capture { color:var(--ink); background:var(--paper); border:1px solid var(--ink); }
+  #capture[aria-pressed="true"] { background:var(--ink);color:var(--paper); }
+  small { display:block; margin-top:8px; color:var(--muted); font-size:12px; }
+  #options { display:inline; width:auto; padding:0; height:auto; color:var(--ink); background:transparent; text-decoration:underline; }
+  output { margin-top:12px; min-height:20px; }
+</style>
+<header><img src="icon.png" alt="">OFDown</header>
+<p>先打开桌面版。右键点击网页中的链接，选择「发送链接到 OFDown」。</p>
+<form>
+  <label for="url">或粘贴一条 HTTP(S) 下载链接</label>
+  <input id="url" type="text" placeholder="https://example.org/file.zip" autocomplete="off" spellcheck="false" maxlength="16384" required>
+  <button type="submit">发送到桌面版</button>
+</form>
+<output aria-live="polite">确认后才开始下载。</output>
+<section>
+  <button id="capture" aria-pressed="false" type="button">接管本页下载链接</button>
+  <small>刷新后失效，按住 Shift 点击可跳过接管。<button id="options" type="button">接管规则与连接</button></small>
+</section>
+<script src="popup.js"></script>
+</html>
