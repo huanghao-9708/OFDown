@@ -190,12 +190,33 @@ impl Transfer<'_> {
         let folder = j.folder.to_string_lossy().into_owned();
         let id = list.info_hash.as_string();
         j.resource = id.clone();
-        j.directory = plan.entries.len() != 1 || selected.partial();
+        let selected_count = plan.entries.iter().filter(|e| selected.includes(e)).count();
+        j.directory = match j.content_layout {
+            TorrentContentLayout::Original => plan.entries.len() != 1 || selected.partial(),
+            TorrentContentLayout::Subfolder => true,
+            TorrentContentLayout::NoSubfolder => selected_count != 1,
+        };
+        let only_selected = (selected_count == 1)
+            .then(|| plan.entries.iter().find(|entry| selected.includes(entry)))
+            .flatten();
         if j.automatic_name {
             let suggested = if j.directory {
-                list.info.name().map(|s| s.into_owned())
+                let raw = list.info.name().map(|s| s.into_owned());
+                if j.content_layout == TorrentContentLayout::Subfolder && plan.entries.len() == 1 {
+                    raw.map(|name| {
+                        Path::new(&name)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty() && valid_name(s))
+                            .unwrap_or(&name)
+                            .to_owned()
+                    })
+                } else {
+                    raw
+                }
             } else {
-                plan.entries[0]
+                only_selected
+                    .unwrap_or(&plan.entries[0])
                     .name
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -558,6 +579,13 @@ pub(super) async fn run(
     }
     if j.directory {
         tree::publish(db, j, file, &plan, &selected, stop, notify)
+    } else if plan.entries.len() != 1 || selected.partial() {
+        let single = plan
+            .entries
+            .iter()
+            .find(|entry| selected.includes(entry))
+            .ok_or("未找到待发布的单文件内容")?;
+        tree::publish_single(db, j, file, single, &selected, stop)
     } else {
         publish(db, j, &file)
     }?;

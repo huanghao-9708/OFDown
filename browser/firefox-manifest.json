@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "OFDown",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "右键发送下载链接，或按需接管当前页面的文件链接。由 OFDown 桌面版确认后再下载。",
   "permissions": [
     "contextMenus",

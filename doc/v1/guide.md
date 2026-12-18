@@ -1,4 +1,4 @@
-# OFDown 1.6.0 使用指南
+# OFDown 1.7.0 使用指南
 
 一个本地运行的下载管理器。下载前请确认你有权获取和保存相关内容。
 
@@ -12,7 +12,7 @@
 
 ## 如何添加任务
 
-在主窗口按 Ctrl+N 新建，按 Ctrl+V 从剪贴板提取链接，按 Ctrl+K 搜索文件名。macOS 可用 ⌘ 组合键。程序只在主动粘贴时读取剪贴板。批量窗口每行一个链接或种子绝对路径，每批最多 100 个不同来源。先检查整批再写入任务库。
+在主窗口按 Ctrl+N 新建，按 Ctrl+V 从剪贴板提取链接，按 Ctrl+K 搜索文件名。macOS 可用 ⌘ 组合键。程序只在主动粘贴时读取剪贴板。批量窗口每行一个链接或种子绝对路径，每批最多 100 个不同来源。先检查整批再写入任务库。点击顶栏「RSS 与自动」可管理订阅预览、下载规则及本地监控目录（默认全部关闭）。
 
 | 来源 | 入口与边界 |
 |---|---|
@@ -105,6 +105,11 @@ Windows 在程序目录使用 PowerShell，Linux 和 macOS 把 `.\ofdown-cli.exe
 .\ofdown-cli.exe resume TASK_ID --detach
 .\ofdown-cli.exe prioritize TASK_ID
 .\ofdown-cli.exe send https://example.org/file.zip
+.\ofdown-cli.exe --json rss status
+.\ofdown-cli.exe --json rss refresh
+.\ofdown-cli.exe rss export --out rules.json
+.\ofdown-cli.exe rss import rules.json
+.\ofdown-cli.exe --json watch scan --import
 .\ofdown-cli.exe --remote user@nas --json list
 ```
 

@@ -268,6 +268,53 @@ impl Db {
         .map_err(db_err)?;
         tx.commit().map_err(db_err)
     }
+    pub fn automation_profile(&self) -> Result<crate::automation::AutomationProfile> {
+        use rusqlite::OptionalExtension;
+        let data: Option<Vec<u8>> = self
+            .0
+            .query_row("SELECT data FROM settings WHERE id=6", [], |r| r.get(0))
+            .optional()
+            .map_err(db_err)?;
+        let Some(blob) = data else {
+            return Ok(crate::automation::AutomationProfile::default());
+        };
+        let plain = crypt(&self.1, &blob, false)?;
+        let raw = String::from_utf8(plain).map_err(|_| "自动化配置解码失败")?;
+        serde_json::from_str(&raw).map_err(|_| "自动化配置格式有误".into())
+    }
+    pub fn save_automation_profile(
+        &self,
+        profile: &crate::automation::AutomationProfile,
+    ) -> Result<()> {
+        let json = serde_json::to_vec(profile).map_err(|_| "无法序列化自动化配置")?;
+        let blob = crypt(&self.1, &json, true)?;
+        self.0
+            .execute("INSERT OR REPLACE INTO settings VALUES (6,?1)", [blob])
+            .map_err(db_err)?;
+        Ok(())
+    }
+    pub fn automation_state(&self) -> Result<crate::automation::AutomationState> {
+        use rusqlite::OptionalExtension;
+        let data: Option<Vec<u8>> = self
+            .0
+            .query_row("SELECT data FROM settings WHERE id=7", [], |r| r.get(0))
+            .optional()
+            .map_err(db_err)?;
+        let Some(blob) = data else {
+            return Ok(crate::automation::AutomationState::default());
+        };
+        let plain = crypt(&self.1, &blob, false)?;
+        let raw = String::from_utf8(plain).map_err(|_| "自动化状态解码失败")?;
+        serde_json::from_str(&raw).map_err(|_| "自动化状态格式有误".into())
+    }
+    pub fn save_automation_state(&self, state: &crate::automation::AutomationState) -> Result<()> {
+        let json = serde_json::to_vec(state).map_err(|_| "无法序列化自动化状态")?;
+        let blob = crypt(&self.1, &json, true)?;
+        self.0
+            .execute("INSERT OR REPLACE INTO settings VALUES (7,?1)", [blob])
+            .map_err(db_err)?;
+        Ok(())
+    }
     pub fn set_limit(&self, id: &str, kib: u32) -> Result<()> {
         self.0
             .execute(

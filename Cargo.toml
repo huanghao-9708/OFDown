@@ -1,6 +1,6 @@
 [package]
 name = "ofdown"
-version = "1.6.0"
+version = "1.7.0"
 default-run = "ofdown"
 edition = "2024"
 publish = false
@@ -32,6 +32,8 @@ dirs = "6"
 rfd = { version = "0.17", optional = true }
 arboard = { version = "3", optional = true, default-features = false }
 percent-encoding = "2"
+regex = "1"
+roxmltree = "0.21"
 uuid = { version = "1", features = ["v4"] }
 # Use the system Fontconfig library at run time on Linux, including cross builds.
 [target.'cfg(target_os = "linux")'.dependencies]

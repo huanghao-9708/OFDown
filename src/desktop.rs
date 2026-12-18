@@ -1,4 +1,5 @@
 mod advanced_settings;
+mod automation;
 mod discovery;
 mod preferences;
 mod torrent;
@@ -330,6 +331,7 @@ struct View {
     has_bt_password: bool,
     ip_filter_count: usize,
     reloading_filter: bool,
+    automation: automation::Draft,
     discovery: discovery::Draft,
     torrent: torrent::Draft,
     history: History,
@@ -555,6 +557,9 @@ impl View {
         ui.set_warning(hint.into());
     }
     fn action(&mut self, ui: &App, service: &Service, root: &Path, cmd: &str, id: &str) {
+        if self.automation.action(ui, service, cmd, id) {
+            return;
+        }
         match cmd {
             "feed-edit" => self.discovery.edit(ui),
             "feed-refresh" => self.discovery.refresh(ui, service),
@@ -1325,6 +1330,9 @@ pub fn run() -> Result<(), String> {
             v.has_bt_password = snap.has_bt_password;
             v.ip_filter_count = snap.ip_filter_count;
             v.history = snap.history;
+            if let Some(auto) = &snap.automation {
+                v.automation.apply_snapshot(&ui, auto);
+            }
             if ui.get_modal() == 3 && ui.get_section() == 10 {
                 advanced_settings::update_filter_info(
                     &ui,
@@ -1372,7 +1380,10 @@ pub fn run() -> Result<(), String> {
                 v.recent.show(&ui);
             }
             if !snap.error.is_empty() {
-                if matches!(ui.get_modal(), 1 | 3 | 4 | 5 | 11) {
+                if ui.get_modal() == 13 {
+                    ui.set_auto_notice(snap.error.clone().into());
+                    ui.set_busy(false);
+                } else if matches!(ui.get_modal(), 1 | 3 | 4 | 5 | 11) {
                     if ui.get_modal() == 3 && snap.error.contains("代理") {
                         ui.set_section(1);
                     }

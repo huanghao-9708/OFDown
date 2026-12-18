@@ -26,6 +26,33 @@ fn local_feed() -> String {
     });
     url
 }
+
+#[cfg(feature = "bt")]
+fn local_rss() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url = format!("http://127.0.0.1:{port}/rss.xml");
+    std::thread::spawn(move || {
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><rss version=\"2.0\"><channel><title>Local</title>\
+            <item><title>[OFDown] Galaxy.S01E01.1080p.WEB.mp4</title><enclosure url=\"http://127.0.0.1:{port}/ep01.mp4\" type=\"video/mp4\" /></item>\
+            <item><title>[OFDown] Galaxy.S01E01.1080p.REPACK.mp4</title><enclosure url=\"http://127.0.0.1:{port}/ep01-repack.mp4\" type=\"video/mp4\" /></item>\
+            <item><title>[OFDown] Galaxy.S01E02.720p.CAM.mkv</title><enclosure url=\"http://127.0.0.1:{port}/ep02.mkv\" type=\"video/x-matroska\" /></item>\
+            </channel></rss>"
+        );
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut request = [0u8; 4096];
+            let _ = s.read(&mut request);
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
 use slint::ComponentHandle;
 use std::{path::PathBuf, time::Duration};
 
@@ -677,6 +704,71 @@ pub fn start(ui: &App) {
                     assert!(ui.get_bt_global_limit_on());
                     assert_eq!(ui.get_bt_global_limit(),"120");
                     assert_eq!(ui.get_bt_peer_limit(),"24");
+                    ui.set_modal(0);
+                    click(240.,35.);
+                    assert_eq!(ui.get_modal(),13);
+                    assert_eq!(ui.get_auto_tab(),0);
+                    ui.set_rss_new_name("银河番剧预览".into());
+                    ui.set_rss_new_url(local_rss().into());
+                    ui.invoke_execute("rss-feed-add".into(),"".into());
+                    ui.invoke_execute("rss-refresh".into(),"".into());
+                }
+                #[cfg(feature="bt")]
+                54 if !ui.get_rss_fetching() && ui.get_modal()==13 && slint::Model::row_count(&ui.get_rss_article_rows())>=3=>{
+                    use slint::Model;
+                    assert_eq!(ui.get_rss_feed_rows().row_count(),1);
+                    shot("rss-feeds");
+                    ui.set_auto_tab(1);
+                    ui.invoke_execute("rule-new".into(),"".into());
+                    ui.set_rule_name("Galaxy 1080p 追番".into());
+                    ui.set_rule_must("Galaxy 1080p".into());
+                    ui.set_rule_must_not("CAM".into());
+                    ui.set_rule_episodes("1x01-1x05;".into());
+                    ui.set_rule_smart(true);
+                    ui.invoke_execute("rule-cycle-cat".into(),"".into());
+                    ui.invoke_execute("rule-cycle-cat".into(),"".into());
+                    assert_eq!(ui.get_rule_category(),"视频");
+                    ui.set_rule_add_mode(2);
+                    ui.invoke_execute("auto-edit".into(),"".into());
+                }
+                #[cfg(feature="bt")]
+                55 if ui.get_modal()==13 && slint::Model::row_count(&ui.get_rule_preview_rows())>=3=>{
+                    use slint::Model;
+                    let previews=ui.get_rule_preview_rows();
+                    assert!(previews.iter().any(|r|r.matched));
+                    assert!(previews.iter().any(|r|!r.matched));
+                    shot("rss-rules");
+                    let watch_dir=folder.join("watch-torrents");
+                    std::fs::create_dir_all(&watch_dir).unwrap();
+                    let watch_src=folder.join("Watch-Movie.mkv");
+                    std::fs::write(&watch_src,vec![71u8;192*1024+17]).unwrap();
+                    let watch_torrent=watch_dir.join("Watch-Movie.torrent");
+                    let watch_seeder=seeder::Seeder::new(&folder);
+                    watch_seeder.share(&watch_src,&watch_torrent,64*1024,Vec::new());
+                    drop(watch_seeder);
+                    ui.set_auto_tab(2);
+                    ui.set_watch_new_dir(watch_dir.to_string_lossy().as_ref().into());
+                    ui.set_watch_new_save(folder.join("默认保存").to_string_lossy().as_ref().into());
+                    ui.invoke_execute("watch-add".into(),"".into());
+                    ui.invoke_execute("watch-scan".into(),"".into());
+                }
+                #[cfg(feature="bt")]
+                56 if ui.get_modal()==13 && slint::Model::row_count(&ui.get_watch_candidate_rows())>=1=>{
+                    use slint::Model;
+                    let row=ui.get_watch_candidate_rows().row_data(0).unwrap();
+                    assert_eq!(row.title,"Watch-Movie.torrent");
+                    assert!(!row.seen);
+                    shot("watch-folders");
+                    ui.invoke_execute("auto-save-close".into(),"".into());
+                }
+                #[cfg(feature="bt")]
+                57 if ui.get_modal()==0=>{
+                    use slint::Model;
+                    ui.invoke_execute("automation-open".into(),"".into());
+                    assert_eq!(ui.get_modal(),13);
+                    assert_eq!(ui.get_rss_feed_rows().row_count(),1);
+                    assert_eq!(ui.get_rss_rule_rows().row_count(),1);
+                    assert_eq!(ui.get_watch_folder_rows().row_count(),1);
                     let _=slint::quit_event_loop();
                 }
                 _ => return,

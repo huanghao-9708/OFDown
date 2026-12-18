@@ -98,3 +98,68 @@ pub(super) fn publish(
     }
     Err("文件夹重名，请重试".into())
 }
+
+/// 当策略要求“不建子目录”且仅选中单个有效文件（如剔除了填充文件或从多文件种子单选其一）时，
+/// 将该文件单独提取至同盘临时文件并原子重命名至目标目录。
+pub(super) fn publish_single(
+    db: &Db,
+    j: &mut Job,
+    mut file: fs::File,
+    entry: &Entry,
+    selected: &selection::Selection,
+    stop: &watch::Receiver<bool>,
+) -> Result<()> {
+    let mut staging = tempfile::Builder::new();
+    staging.prefix(".ofdown-one-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        staging.permissions(fs::Permissions::from_mode(0o600));
+    }
+    let mut temp = staging.tempfile_in(&j.folder).map_err(io)?;
+    j.phase = Phase::Publishing;
+    j.strategy = "BT · 正在保存文件".into();
+    if entry.len > 0 {
+        let pos = selected
+            .map
+            .position(entry.start, entry.len)
+            .ok_or("BT 文件偏移异常")?;
+        file.seek(SeekFrom::Start(pos)).map_err(io)?;
+    }
+    let mut buf = vec![0u8; 512 * 1024];
+    let mut left = entry.len;
+    let mut hash = Sha256::new();
+    while left > 0 {
+        if *stop.borrow() {
+            return Ok(());
+        }
+        let n = left.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..n]).map_err(io)?;
+        temp.write_all(&buf[..n]).map_err(io)?;
+        hash.update(&buf[..n]);
+        left -= n as u64;
+    }
+    temp.as_file().sync_all().map_err(io)?;
+    mark_internet(temp.path())?;
+    j.digest = hex(hash);
+    let original = j.name.clone();
+    for _ in 0..32 {
+        j.name = candidate(&j.folder, &original, |_| false)?;
+        db.save(j)?;
+        match crate::platform::rename_checked(temp.as_file(), temp.path(), &j.target()) {
+            Ok(()) => {
+                let _ = temp.keep();
+                drop(file);
+                let cleaned = platform::clean(j);
+                j.complete();
+                if cleaned.is_err() {
+                    j.message = "文件已保存，暂存文件未能安全清理".into();
+                }
+                return db.save(j);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io(e)),
+        }
+    }
+    Err("目标文件名冲突，请重试".into())
+}

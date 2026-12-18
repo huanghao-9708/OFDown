@@ -98,7 +98,7 @@ dialog form{display:flex;align-items:center;justify-content:space-between;margin
 <body>
 <header><div class="top">
 <div class="brand"><svg aria-hidden="true" width="30" height="30" viewBox="0 0 30 30"><path d="M15 5v15M8 14l7 7 7-7M7 25h16" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>OFDown</div>
-<span class="muted">迭代路线</span><span class="version">1.6.0</span>
+<span class="muted">迭代路线</span><span class="version">1.7.0</span>
 <button id="export" title="导出当前筛选的设置">导出 CSV ↓</button>
 </div></header>
 <div class="layout">
@@ -231,7 +231,7 @@ function displayStage(s){
     $("title").textContent="全部设置与优先级";
     $("reason").textContent="先改善磁力下载，再做选文件、续传和队列管理。前七个阶段按实施顺序排列，Web 管理和做种上传留作独立候选。每条设置只归入一个阶段。";
   }else{
-    const badge=s.version?"已验收 · "+s.version:s.key==="S07"?"下一阶段":s.priority==="P3"?"独立候选":"计划中";
+    const badge=s.version?"已验收 · "+s.version:s.key==="S08"?"下一阶段":s.priority==="P3"?"独立候选":"计划中";
     $("status").textContent="阶段 "+s.key.slice(1)+"　/　"+s.priority+"　/　"+badge;
     $("title").textContent=s.name;
     $("reason").textContent=s.reason;
@@ -256,6 +256,10 @@ function displayStage(s){
     }
     if(s.key==="S06"){
       for (const [title,uri] of Object.entries(data.network)) screenshot(title,uri);
+      return;
+    }
+    if(s.key==="S07"){
+      for (const [title,uri] of Object.entries(data.automation)) screenshot(title,uri);
       return;
     }
     if(s.key!=="S01")return;

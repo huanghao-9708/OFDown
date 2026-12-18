@@ -2,6 +2,7 @@
 //! sockets on Linux and macOS. Neither API opens a network control port.
 use crate::{
     address,
+    automation::{AutomationControl, AutomationReply},
     control::{Answer, Control},
     store::crypt,
 };
@@ -24,6 +25,7 @@ enum Request {
     Show,
     Link(String),
     Command(Control),
+    Automation(AutomationControl),
     Ping,
     OpenBt(String),
 }
@@ -33,6 +35,7 @@ enum Response {
     Busy,
     Invalid,
     Report(Answer),
+    Automation(crate::Result<AutomationReply>),
 }
 
 #[cfg(windows)]
@@ -46,6 +49,10 @@ pub(crate) fn listen(
     root: &Path,
     accept: impl Fn(String, oneshot::Sender<bool>) + Send + Sync + 'static,
     control: impl Fn(Control, oneshot::Sender<Answer>) + Send + Sync + 'static,
+    automation: impl Fn(AutomationControl, oneshot::Sender<crate::Result<AutomationReply>>)
+    + Send
+    + Sync
+    + 'static,
 ) -> io::Result<()> {
     let home = root.to_owned();
     #[cfg(windows)]
@@ -63,11 +70,7 @@ pub(crate) fn listen(
                 else {
                     break;
                 };
-                let _ = timeout(
-                    Duration::from_secs(5),
-                    receive(&home, &mut server, &accept, &control),
-                )
-                .await;
+                let _ = receive(&home, &mut server, &accept, &control, &automation).await;
                 server = next;
             }
         });
@@ -86,11 +89,7 @@ pub(crate) fn listen(
         let listener = tokio::net::UnixListener::bind(&path)?;
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
-                let _ = timeout(
-                    Duration::from_secs(5),
-                    receive(&home, &mut stream, &accept, &control),
-                )
-                .await;
+                let _ = receive(&home, &mut stream, &accept, &control, &automation).await;
             }
         });
     }
@@ -134,13 +133,41 @@ async fn receive(
     pipe: &mut (impl AsyncRead + AsyncWrite + Unpin),
     accept: &(impl Fn(String, oneshot::Sender<bool>) + Sync),
     control: &(impl Fn(Control, oneshot::Sender<Answer>) + Sync),
+    automation: &(impl Fn(AutomationControl, oneshot::Sender<crate::Result<AutomationReply>>) + Sync),
 ) -> io::Result<()> {
-    let response = match read::<Request>(root, pipe).await? {
+    let req = timeout(Duration::from_secs(5), read::<Request>(root, pipe))
+        .await
+        .map_err(|_| invalid())??;
+    let is_refresh = matches!(
+        req,
+        Request::Automation(AutomationControl::RefreshRss { .. })
+    );
+    let wait = if is_refresh {
+        Duration::from_secs(45)
+    } else {
+        Duration::from_secs(5)
+    };
+    let response = match req {
         Request::Ping => Response::Accepted,
         Request::Command(cmd) => {
             let (tx, rx) = oneshot::channel();
             control(cmd, tx);
-            Response::Report(rx.await.map_err(|_| invalid())?)
+            Response::Report(
+                timeout(wait, rx)
+                    .await
+                    .map_err(|_| invalid())?
+                    .map_err(|_| invalid())?,
+            )
+        }
+        Request::Automation(cmd) => {
+            let (tx, rx) = oneshot::channel();
+            automation(cmd, tx);
+            Response::Automation(
+                timeout(wait, rx)
+                    .await
+                    .map_err(|_| invalid())?
+                    .map_err(|_| invalid())?,
+            )
         }
         Request::Link(url) if address(&url).is_err() => Response::Invalid,
         Request::OpenBt(input) if !is_bt(&input) => Response::Invalid,
@@ -151,24 +178,33 @@ async fn receive(
                 _ => String::new(),
             };
             accept(arg, tx);
-            if rx.await.unwrap_or(false) {
+            if timeout(wait, rx)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or(false)
+            {
                 Response::Accepted
             } else {
                 Response::Busy
             }
         }
     };
-    write(root, pipe, &response).await?;
-    let _ = pipe.read_u8().await;
-    Ok(())
+    timeout(Duration::from_secs(5), async {
+        write(root, pipe, &response).await?;
+        let _ = pipe.read_u8().await;
+        Ok(())
+    })
+    .await
+    .map_err(|_| invalid())?
 }
 
-async fn exchange(root: &Path, req: Request) -> io::Result<Response> {
+async fn exchange_with(root: &Path, req: Request, wait: Duration) -> io::Result<Response> {
     #[cfg(windows)]
     let mut client = ClientOptions::new().open(pipe_name(root))?;
     #[cfg(unix)]
     let mut client = tokio::net::UnixStream::connect(root.join("control.sock")).await?;
-    timeout(Duration::from_secs(6), async {
+    timeout(wait, async {
         write(root, &mut client, &req).await?;
         let result = read(root, &mut client).await?;
         let _ = client.write_u8(0).await;
@@ -176,6 +212,22 @@ async fn exchange(root: &Path, req: Request) -> io::Result<Response> {
     })
     .await
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
+async fn exchange(root: &Path, req: Request) -> io::Result<Response> {
+    exchange_with(root, req, Duration::from_secs(6)).await
+}
+
+pub async fn automation(root: &Path, cmd: AutomationControl) -> crate::Result<AutomationReply> {
+    let wait = if matches!(cmd, AutomationControl::RefreshRss { .. }) {
+        Duration::from_secs(46)
+    } else {
+        Duration::from_secs(6)
+    };
+    match exchange_with(root, Request::Automation(cmd), wait).await {
+        Ok(Response::Automation(result)) => result,
+        _ => Err("未连接到本机 OFDown，自动化操作未确认".into()),
+    }
 }
 
 pub async fn control(root: &Path, cmd: Control) -> Answer {

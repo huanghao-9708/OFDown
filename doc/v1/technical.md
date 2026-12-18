@@ -1,6 +1,6 @@
 # OFDown 1.1 技术文档
 
-**实现基线 1.6.0 · Rust 2024**
+**实现基线 1.7.0 · Rust 2024**
 
 本文描述仓库当前代码。产品范围见[产品文档](product.md)，交互规范见[设计文档](design.md)，构建产物与测试环境见[验证报告](verification.md)。
 
@@ -34,6 +34,7 @@ Slint 桌面       CLI 本地命令       浏览器扩展       CLI 远程命令
 | `src/store.rs` | SQLite 迁移、事务、检查点和历史分页 | 保存可恢复的进度，运行时速率与队列位置不作为持久状态 |
 | `src/engine.rs`、`src/engine/` | 传输、协议校验、分段、流式与位置随机写入 | 256 KiB 写合并缓冲在每 250ms 刷新、检查点及出错时冲刷内核；完整性条件不满足时停止发布 |
 | `src/network.rs`、`src/logging.rs` | 代理凭据加密、BT 连接预算、IP/Tracker 过滤、出口绑定与脱敏日志 | 密码不入明文配置/状态/日志；BT 开代理强制禁用直连发现；日志默认关闭并剥离令牌/IP/私密路径 |
+| `src/automation.rs`、`src/desktop/automation.rs` | RSS/Atom 安全抓取解析、线性规则与智能剧集引擎、规则 JSON 导入导出与监控目录去重 | 使用 `roxmltree` 禁 DTD/XXE、`regex` 防 ReDoS；禁 `file://` 与命令注入；复用全局 HTTP 代理客户端；配置及去重状态加密存于 `settings id=6/7` |
 | `src/platform/`、`src/publication.rs` | 文件身份、密钥、独占改名、崩溃后核对 | 不以路径相同作为文件相同的充分条件 |
 | `src/bridge.rs`、`src/control.rs`、`src/bin/` | CLI、桌面唤回、浏览器投递、远程请求 | 投递链接和提交下载是两个不同操作。状态响应只输出允许的字段 |
 

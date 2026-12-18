@@ -4432,7 +4432,7 @@ dependencies = [
 
 [[package]]
 name = "ofdown"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4447,9 +4447,11 @@ dependencies = [
  "m3u8-rs",
  "percent-encoding",
  "png",
+ "regex",
  "reqwest",
  "rfd",
  "ring",
+ "roxmltree",
  "rusqlite",
  "serde",
  "serde_json",

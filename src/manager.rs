@@ -39,6 +39,17 @@ impl Bulk {
     }
 }
 pub enum Command {
+    SaveAutomation(Box<crate::automation::AutomationProfile>),
+    RefreshRss {
+        run_rules: bool,
+        allow_disabled_feeds: bool,
+    },
+    DownloadRssArticle(String),
+    ScanWatch {
+        import: bool,
+    },
+    ImportWatchFile(String),
+    ImportRssRules(String),
     Preferences(Settings, String),
     Options(Settings, String, Box<Discovery>),
     Profile(Settings, String, Option<Box<Discovery>>, Box<SaveOptions>),
@@ -119,6 +130,7 @@ impl Command {
 }
 #[derive(Clone, Debug)]
 pub struct Snapshot {
+    pub automation: Option<Arc<crate::automation::AutomationSnapshot>>,
     pub proxy: String,
     pub http_username: String,
     pub has_http_password: bool,
@@ -138,6 +150,15 @@ pub struct Snapshot {
     pub finished: Option<Box<Job>>,
 }
 enum Event {
+    AutomationControl(
+        crate::automation::AutomationControl,
+        tokio::sync::oneshot::Sender<Result<crate::automation::AutomationReply>>,
+    ),
+    RssFetched {
+        results: Vec<(String, i64, Result<Vec<crate::automation::RssArticle>>)>,
+        run_rules: bool,
+        reply: Option<tokio::sync::oneshot::Sender<Result<crate::automation::AutomationReply>>>,
+    },
     Control(Control, tokio::sync::oneshot::Sender<Answer>),
     Tick,
     Input(Command),
@@ -200,6 +221,40 @@ impl Service {
         let initial_destinations = destinations.clone();
         let proxy = db.proxy()?;
         let credentials = db.credentials()?;
+        let automation = db.automation_profile()?;
+        let mut automation_state = db.automation_state()?;
+        let active_feed_ids: std::collections::HashSet<&str> =
+            automation.rss.feeds.iter().map(|f| f.id.as_str()).collect();
+        automation_state.prune_missing_feeds(&active_feed_ids);
+        let watch_candidates = if automation.watch.enabled {
+            let active_hashes: std::collections::HashSet<String> = jobs
+                .iter()
+                .filter(|j| !j.resource.is_empty())
+                .map(|j| j.resource.to_ascii_lowercase())
+                .collect();
+            crate::automation::scan_watch_folders(
+                &automation.watch,
+                &automation_state,
+                &active_hashes,
+            )
+        } else {
+            Vec::new()
+        };
+        let automation_view = Arc::new(crate::automation::AutomationSnapshot {
+            profile: automation.clone(),
+            state: automation_state.clone(),
+            watch_candidates: watch_candidates.clone(),
+            fetching: false,
+            last_notice: String::new(),
+        });
+        let rss_next_poll = automation
+            .rss
+            .enabled
+            .then(|| Instant::now() + Duration::from_secs(2));
+        let watch_next_scan = automation
+            .watch
+            .enabled
+            .then(|| Instant::now() + Duration::from_secs(10));
         let logger = Arc::new(Logger::new(root.clone(), settings.logging.clone()));
         let (compiled_blocklist, ip_filter, startup_filter_err) =
             match crate::network::compile_blocklist(&root, &settings.network) {
@@ -223,6 +278,7 @@ impl Service {
         let (tx, rx) = mpsc::sync_channel(256);
         let events = tx.clone();
         let runtime = rt.handle().clone();
+        let mgr_runtime = runtime.clone();
         let data_folder = root.clone();
         // Each task owns its primary stream. Limit additional HTTP ranges
         // across the entire queue without blocking a primary request.
@@ -248,6 +304,16 @@ impl Service {
                 settings,
                 destinations,
                 global: Bucket::new(download_limit.0),
+                automation,
+                automation_state,
+                watch_candidates,
+                automation_fetching: false,
+                automation_notice: String::new(),
+                rss_next_poll,
+                watch_next_scan,
+                automation_view,
+                events: events.clone(),
+                runtime: mgr_runtime,
                 download_limit,
                 waiting: HashMap::new(),
             };
@@ -256,6 +322,7 @@ impl Service {
                     changed: None,
                     settings: state.settings.clone(),
                     destinations: state.destinations.clone(),
+                    automation: Some(Arc::clone(&state.automation_view)),
                     history: state.history.clone(),
                     proxy: state.proxy.clone(),
                     http_username: state.credentials.http_username.clone(),
@@ -331,7 +398,8 @@ impl Service {
                         error = e;
                     }
                 }
-                let due = state.wake_due() | state.refresh_download_limit();
+                let due =
+                    state.wake_due() | state.wake_automation() | state.refresh_download_limit();
                 state.offer_yield();
                 if !due
                     && !state.shutdown
@@ -357,6 +425,7 @@ impl Service {
                                 has_bt_password: false,
                                 ip_filter_count: state.ip_filter.len(),
                                 error: String::new(),
+                                automation: None,
                                 created: None,
                                 finished: None,
                             });
@@ -523,6 +592,7 @@ impl Service {
                         ip_filter_count: state.ip_filter.len(),
                         settings: state.settings.clone(),
                         destinations: state.destinations.clone(),
+                        automation: Some(Arc::clone(&state.automation_view)),
                         saved: saved && error.is_empty(),
                         jobs: state.jobs.clone(),
                         error,
@@ -554,15 +624,33 @@ impl Service {
     ) -> Result<()> {
         let _guard = self.runtime.enter();
         let tx = self.tx.clone();
-        bridge::listen(&self.root, accept, move |cmd, reply| {
-            let _ = tx.try_send(Event::Control(cmd, reply));
-        })
+        let auto_tx = self.tx.clone();
+        bridge::listen(
+            &self.root,
+            accept,
+            move |cmd, reply| {
+                let _ = tx.try_send(Event::Control(cmd, reply));
+            },
+            move |cmd, reply| {
+                let _ = auto_tx.try_send(Event::AutomationControl(cmd, reply));
+            },
+        )
         .map_err(io)
     }
     pub async fn control(&self, cmd: Control) -> Answer {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tx
             .try_send(Event::Control(cmd, tx))
+            .map_err(|_| "任务管理器忙或已退出")?;
+        rx.await.map_err(|_| "任务管理器已退出")?
+    }
+    pub async fn automation(
+        &self,
+        cmd: crate::automation::AutomationControl,
+    ) -> Result<crate::automation::AutomationReply> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .try_send(Event::AutomationControl(cmd, tx))
             .map_err(|_| "任务管理器忙或已退出")?;
         rx.await.map_err(|_| "任务管理器已退出")?
     }
@@ -645,6 +733,16 @@ fn cached_client(
 }
 
 struct Manager {
+    automation: crate::automation::AutomationProfile,
+    automation_state: crate::automation::AutomationState,
+    watch_candidates: Vec<crate::automation::WatchCandidate>,
+    automation_fetching: bool,
+    automation_notice: String,
+    rss_next_poll: Option<Instant>,
+    watch_next_scan: Option<Instant>,
+    automation_view: Arc<crate::automation::AutomationSnapshot>,
+    events: mpsc::SyncSender<Event>,
+    runtime: tokio::runtime::Handle,
     history: History,
     proxy: String,
     credentials: ProxyCredentials,
@@ -746,6 +844,20 @@ fn queue_limits_and_manual_priority_respect_cooldown() {
         settings: Settings::default(),
         destinations: Arc::default(),
         global: Bucket::new(0),
+        automation: Default::default(),
+        automation_state: Default::default(),
+        watch_candidates: Vec::new(),
+        automation_fetching: false,
+        automation_notice: String::new(),
+        rss_next_poll: None,
+        watch_next_scan: None,
+        automation_view: Default::default(),
+        events: mpsc::sync_channel(8).0,
+        runtime: tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .handle()
+            .clone(),
         download_limit: (0, false),
         waiting: HashMap::new(),
         db,
@@ -1048,7 +1160,314 @@ impl Manager {
             use chrono::Timelike;
             Duration::from_secs(u64::from(60 - chrono::Local::now().second()))
         });
-        retry.into_iter().chain(scheduled).chain(rate).min()
+        let rss = (!self.automation_fetching)
+            .then_some(self.rss_next_poll)
+            .flatten()
+            .map(|next| {
+                next.saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(60))
+            });
+        let watch = self.watch_next_scan.map(|next| {
+            next.saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(10))
+        });
+        retry
+            .into_iter()
+            .chain(scheduled)
+            .chain(rate)
+            .chain(rss)
+            .chain(watch)
+            .min()
+    }
+    fn default_fallback_folder(&self) -> PathBuf {
+        dirs::download_dir()
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.db.root().to_path_buf())
+    }
+    fn active_bt_hashes(&self) -> std::collections::HashSet<String> {
+        self.jobs
+            .iter()
+            .filter(|j| !j.resource.is_empty())
+            .map(|j| j.resource.to_ascii_lowercase())
+            .collect()
+    }
+    fn refresh_automation_view(&mut self) {
+        self.automation_view = Arc::new(crate::automation::AutomationSnapshot {
+            profile: self.automation.clone(),
+            state: self.automation_state.clone(),
+            watch_candidates: self.watch_candidates.clone(),
+            fetching: self.automation_fetching,
+            last_notice: self.automation_notice.clone(),
+        });
+    }
+    fn automation_report(&self) -> crate::automation::AutomationReport {
+        self.automation_state
+            .build_report(&self.automation, self.watch_candidates.clone())
+    }
+    fn enqueue_planned_jobs(
+        &mut self,
+        planned: Vec<crate::automation::PlannedAutomationJob>,
+    ) -> Result<Vec<String>> {
+        if planned.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut jobs = Vec::with_capacity(planned.len());
+        let mut ids = Vec::with_capacity(planned.len());
+        let mut active_ids = Vec::new();
+        for item in &planned {
+            let mut j = Job::prepare_with_automation(
+                &item.source_url,
+                &item.name,
+                &item.base_folder,
+                (!item.category.is_empty()).then_some(item.category.as_str()),
+                self.settings
+                    .categorize
+                    .then_some(self.destinations.category_group.as_str()),
+                item.content_layout,
+                self.db.root(),
+                |path| {
+                    self.jobs
+                        .iter()
+                        .chain(&jobs)
+                        .any(|other| other.phase != Phase::Done && other.target() == path)
+                },
+            )?;
+            if item.paused {
+                j.phase = Phase::Paused;
+            }
+            self.prepare_archive(&mut j);
+            ids.push(j.id.clone());
+            if !item.paused {
+                active_ids.push(j.id.clone());
+            }
+            jobs.push(j);
+        }
+        self.db.insert_batch(&mut jobs)?;
+        for job in &mut jobs {
+            self.archive_on_add(job);
+        }
+        self.queue.extend(active_ids);
+        self.jobs.splice(0..0, jobs.into_iter().rev());
+        Ok(ids)
+    }
+    fn spawn_rss_fetch(
+        &mut self,
+        run_rules: bool,
+        allow_disabled_feeds: bool,
+        reply: Option<tokio::sync::oneshot::Sender<Result<crate::automation::AutomationReply>>>,
+    ) {
+        if self.automation_fetching {
+            if let Some(tx) = reply {
+                let _ = tx.send(Err("正在刷新 RSS 订阅，请稍候".into()));
+            }
+            return;
+        }
+        let feeds: Vec<_> = self
+            .automation
+            .rss
+            .feeds
+            .iter()
+            .filter(|f| f.enabled || allow_disabled_feeds)
+            .cloned()
+            .collect();
+        if feeds.is_empty() {
+            self.rss_next_poll = self.automation.rss.enabled.then(|| {
+                Instant::now()
+                    + Duration::from_secs(u64::from(self.automation.rss.refresh_minutes) * 60)
+            });
+            self.automation_notice = "当前没有可刷新的 RSS 订阅源".into();
+            self.refresh_automation_view();
+            if let Some(tx) = reply {
+                let _ = tx.send(Ok(crate::automation::AutomationReply::Report(
+                    self.automation_report(),
+                )));
+            }
+            return;
+        }
+        let client = match cached_client(
+            &mut self.client,
+            &self.proxy,
+            self.settings
+                .network
+                .http_auth(&self.proxy, &self.credentials),
+            self.settings.network.local_bind_ip(),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                self.automation_notice = e.clone();
+                self.refresh_automation_view();
+                if let Some(tx) = reply {
+                    let _ = tx.send(Err(e));
+                }
+                return;
+            }
+        };
+        let max_articles = self.automation.rss.max_articles_per_feed;
+        let events = self.events.clone();
+        self.automation_fetching = true;
+        self.automation_notice = format!("正在刷新 {} 个 RSS 订阅源...", feeds.len());
+        self.rss_next_poll = self.automation.rss.enabled.then(|| {
+            Instant::now()
+                + Duration::from_secs(u64::from(self.automation.rss.refresh_minutes) * 60)
+        });
+        self.refresh_automation_view();
+        self.runtime.spawn(async move {
+            let mut results = Vec::with_capacity(feeds.len());
+            for feed in feeds {
+                let ts = chrono::Utc::now().timestamp();
+                let res = crate::automation::fetch_rss_feed(&client, &feed, max_articles).await;
+                results.push((feed.id, ts, res));
+            }
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = events.send(Event::RssFetched {
+                    results,
+                    run_rules,
+                    reply,
+                });
+            })
+            .await;
+        });
+    }
+    fn run_watch_cycle(&mut self, import: bool) -> Result<(usize, usize)> {
+        let hashes = self.active_bt_hashes();
+        let candidates = crate::automation::scan_watch_folders(
+            &self.automation.watch,
+            &self.automation_state,
+            &hashes,
+        );
+        let found = candidates.len();
+        let mut imported = 0usize;
+        if import {
+            let fallback = self.default_fallback_folder();
+            let mut planned = Vec::new();
+            let mut fingerprints = Vec::new();
+            for cand in &candidates {
+                if cand.already_seen {
+                    continue;
+                }
+                if let Some(job) =
+                    crate::automation::job_from_watch(cand, &self.destinations, &fallback)
+                {
+                    fingerprints.push(cand.fingerprint.clone());
+                    planned.push(job);
+                }
+            }
+            if !planned.is_empty() {
+                imported = self.enqueue_planned_jobs(planned)?.len();
+                for fp in fingerprints {
+                    self.automation_state.record_watch_seen(&fp);
+                }
+                self.db.save_automation_state(&self.automation_state)?;
+            }
+        }
+        let post_hashes = self.active_bt_hashes();
+        self.watch_candidates = crate::automation::scan_watch_folders(
+            &self.automation.watch,
+            &self.automation_state,
+            &post_hashes,
+        );
+        self.automation_notice = if import {
+            format!("监控扫描完成：发现 {found} 项，新导入 {imported} 项")
+        } else {
+            format!("监控扫描完成：当前目录共 {found} 个待添种子")
+        };
+        self.refresh_automation_view();
+        Ok((found, imported))
+    }
+    fn wake_automation(&mut self) -> bool {
+        if self.shutdown {
+            return false;
+        }
+        let now = Instant::now();
+        let mut changed = false;
+        if self.automation.rss.enabled
+            && !self.automation_fetching
+            && self.rss_next_poll.is_some_and(|at| at <= now)
+        {
+            self.spawn_rss_fetch(self.automation.rss.auto_download_enabled, false, None);
+            changed = true;
+        }
+        if self.automation.watch.enabled && self.watch_next_scan.is_some_and(|at| at <= now) {
+            self.watch_next_scan = Some(now + Duration::from_secs(10));
+            match self.run_watch_cycle(true) {
+                Ok((_, imported)) => {
+                    if imported > 0 {
+                        self.logger.record(
+                            "WATCH",
+                            None,
+                            &format!("监控目录自动导入 {imported} 个种子"),
+                        );
+                    }
+                    changed = true;
+                }
+                Err(e) => {
+                    self.automation_notice = e;
+                    self.refresh_automation_view();
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+    fn import_rules_into_profile(&mut self, raw_json: &str) -> Result<(usize, usize)> {
+        let imported = crate::automation::import_rules_json(raw_json)?;
+        let count = imported.len();
+        let mut next = self.automation.clone();
+        for rule in imported {
+            if let Some(slot) = next.rules.iter_mut().find(|r| r.id == rule.id) {
+                *slot = rule;
+            } else {
+                if next.rules.len() >= crate::automation::MAX_RSS_RULES {
+                    return Err(format!(
+                        "规则总数不能超过 {} 条",
+                        crate::automation::MAX_RSS_RULES
+                    ));
+                }
+                next.rules.push(rule);
+            }
+        }
+        let validated = next.normalized(&self.automation)?;
+        self.db.save_automation_profile(&validated)?;
+        self.automation = validated;
+        self.automation_notice = format!(
+            "已导入 {count} 条规则（当前共 {} 条）",
+            self.automation.rules.len()
+        );
+        self.refresh_automation_view();
+        Ok((count, self.automation.rules.len()))
+    }
+    fn handle_automation_control(
+        &mut self,
+        cmd: crate::automation::AutomationControl,
+        reply: tokio::sync::oneshot::Sender<Result<crate::automation::AutomationReply>>,
+    ) {
+        use crate::automation::{AutomationControl, AutomationReply};
+        match cmd {
+            AutomationControl::Status => {
+                let _ = reply.send(Ok(AutomationReply::Report(self.automation_report())));
+            }
+            AutomationControl::RefreshRss { run_rules } => {
+                let auto_rules = run_rules && self.automation.rss.auto_download_enabled;
+                self.spawn_rss_fetch(auto_rules, false, Some(reply));
+            }
+            AutomationControl::ExportRules => {
+                let res = crate::automation::export_rules_json(&self.automation.rules)
+                    .map(AutomationReply::RulesJson);
+                let _ = reply.send(res);
+            }
+            AutomationControl::ImportRules { raw_json } => {
+                let res = self
+                    .import_rules_into_profile(&raw_json)
+                    .map(|(imported, total)| AutomationReply::Imported { imported, total });
+                let _ = reply.send(res);
+            }
+            AutomationControl::ScanWatch { import } => {
+                let res = self
+                    .run_watch_cycle(import)
+                    .map(|_| AutomationReply::Report(self.automation_report()));
+                let _ = reply.send(res);
+            }
+        }
     }
     fn wake_due(&mut self) -> bool {
         let mut changed = false;
@@ -1126,6 +1545,191 @@ impl Manager {
                 if !reply.is_closed() {
                     let _ = reply.send(self.control(cmd));
                 }
+            }
+            Event::AutomationControl(cmd, reply) => {
+                if !reply.is_closed() {
+                    self.handle_automation_control(cmd, reply);
+                }
+            }
+            Event::RssFetched {
+                results,
+                run_rules,
+                reply,
+            } => {
+                self.automation_fetching = false;
+                let max_total = self
+                    .automation
+                    .rss
+                    .max_articles_per_feed
+                    .saturating_mul(self.automation.rss.feeds.len().max(1))
+                    .clamp(100, crate::automation::MAX_CACHED_ARTICLES);
+                let mut ok_feeds = 0usize;
+                let mut first_err = String::new();
+                for (feed_id, ts, res) in results {
+                    match res {
+                        Ok(articles) => {
+                            ok_feeds += 1;
+                            self.automation_state
+                                .merge_feed_articles(&feed_id, max_total, articles, ts);
+                        }
+                        Err(err) => {
+                            if first_err.is_empty() {
+                                first_err = err.clone();
+                            }
+                            self.automation_state.mark_feed_error(&feed_id, err, ts);
+                        }
+                    }
+                }
+                let mut queued_count = 0usize;
+                let mut rule_err = String::new();
+                if run_rules
+                    && self.automation.rss.enabled
+                    && self.automation.rss.auto_download_enabled
+                {
+                    let fallback = self.default_fallback_folder();
+                    let now_secs = chrono::Utc::now().timestamp();
+                    let mut next_state = self.automation_state.clone();
+                    let planned = crate::automation::plan_rule_downloads(
+                        &self.automation,
+                        &mut next_state,
+                        &self.destinations,
+                        &fallback,
+                        now_secs,
+                    );
+                    if !planned.is_empty() {
+                        match self.enqueue_planned_jobs(planned) {
+                            Ok(ids) => {
+                                queued_count = ids.len();
+                                self.automation_state = next_state;
+                            }
+                            Err(e) => rule_err = e,
+                        }
+                    }
+                }
+                let _ = self.db.save_automation_state(&self.automation_state);
+                self.automation_notice = if !rule_err.is_empty() {
+                    format!("RSS 已更新，自动规则入队失败：{rule_err}")
+                } else if ok_feeds > 0 && queued_count > 0 {
+                    format!("RSS 已更新 {ok_feeds} 个订阅源，自动匹配并加入 {queued_count} 项任务")
+                } else if ok_feeds > 0 && first_err.is_empty() {
+                    format!(
+                        "RSS 已更新 {ok_feeds} 个订阅源（共 {} 条文章）",
+                        self.automation_state.articles.len()
+                    )
+                } else if ok_feeds > 0 {
+                    format!("RSS 部分成功（{ok_feeds} 个），有订阅出错：{first_err}")
+                } else if !first_err.is_empty() {
+                    format!("RSS 刷新失败：{first_err}")
+                } else {
+                    "RSS 已刷新".into()
+                };
+                self.refresh_automation_view();
+                if let Some(tx) = reply {
+                    let _ = tx.send(Ok(crate::automation::AutomationReply::Report(
+                        self.automation_report(),
+                    )));
+                }
+            }
+            Event::Input(Command::SaveAutomation(profile)) => {
+                let validated = profile.normalized(&self.automation)?;
+                let active_ids: std::collections::HashSet<&str> =
+                    validated.rss.feeds.iter().map(|f| f.id.as_str()).collect();
+                self.automation_state.prune_missing_feeds(&active_ids);
+                self.db.save_automation_profile(&validated)?;
+                self.db.save_automation_state(&self.automation_state)?;
+                let rss_turned_on = !self.automation.rss.enabled && validated.rss.enabled;
+                let watch_turned_on = !self.automation.watch.enabled && validated.watch.enabled;
+                self.automation = validated;
+                self.rss_next_poll = if self.automation.rss.enabled {
+                    if rss_turned_on {
+                        Some(Instant::now() + Duration::from_secs(1))
+                    } else {
+                        self.rss_next_poll
+                            .or_else(|| Some(Instant::now() + Duration::from_secs(1)))
+                    }
+                } else {
+                    None
+                };
+                self.watch_next_scan = if self.automation.watch.enabled {
+                    if watch_turned_on {
+                        Some(Instant::now() + Duration::from_millis(200))
+                    } else {
+                        self.watch_next_scan
+                            .or_else(|| Some(Instant::now() + Duration::from_secs(10)))
+                    }
+                } else {
+                    None
+                };
+                let hashes = self.active_bt_hashes();
+                self.watch_candidates = if self.automation.watch.folders.is_empty() {
+                    Vec::new()
+                } else {
+                    crate::automation::scan_watch_folders(
+                        &self.automation.watch,
+                        &self.automation_state,
+                        &hashes,
+                    )
+                };
+                self.automation_notice = "自动化设置已加密保存".into();
+                self.refresh_automation_view();
+            }
+            Event::Input(Command::RefreshRss {
+                run_rules,
+                allow_disabled_feeds,
+            }) => {
+                let auto_rules = run_rules && self.automation.rss.auto_download_enabled;
+                self.spawn_rss_fetch(auto_rules, allow_disabled_feeds, None);
+            }
+            Event::Input(Command::DownloadRssArticle(entry_key)) => {
+                let article = self
+                    .automation_state
+                    .articles
+                    .iter()
+                    .find(|a| a.entry_key == entry_key)
+                    .cloned()
+                    .ok_or("未找到该 RSS 文章，请先刷新订阅列表")?;
+                let title = article.title.clone();
+                let fallback = self.default_fallback_folder();
+                let plan =
+                    crate::automation::job_from_article(&article, &self.destinations, &fallback);
+                self.enqueue_planned_jobs(vec![plan])?;
+                self.automation_state.record_seen_entry(&entry_key);
+                self.db.save_automation_state(&self.automation_state)?;
+                self.automation_notice = format!("已加入下载队列：{title}");
+                self.refresh_automation_view();
+            }
+            Event::Input(Command::ScanWatch { import }) => {
+                self.run_watch_cycle(import)?;
+            }
+            Event::Input(Command::ImportWatchFile(fingerprint)) => {
+                let hashes = self.active_bt_hashes();
+                let candidates = crate::automation::scan_watch_folders(
+                    &self.automation.watch,
+                    &self.automation_state,
+                    &hashes,
+                );
+                let cand = candidates
+                    .iter()
+                    .find(|c| c.fingerprint == fingerprint)
+                    .ok_or("监控目录中已找不到该种子文件")?;
+                let name = cand.torrent_name.clone();
+                let fallback = self.default_fallback_folder();
+                let plan = crate::automation::job_from_watch(cand, &self.destinations, &fallback)
+                    .ok_or("监控条目对应的保存目录无效")?;
+                self.enqueue_planned_jobs(vec![plan])?;
+                self.automation_state.record_watch_seen(&fingerprint);
+                self.db.save_automation_state(&self.automation_state)?;
+                let post_hashes = self.active_bt_hashes();
+                self.watch_candidates = crate::automation::scan_watch_folders(
+                    &self.automation.watch,
+                    &self.automation_state,
+                    &post_hashes,
+                );
+                self.automation_notice = format!("已手动导入监控种子：{name}");
+                self.refresh_automation_view();
+            }
+            Event::Input(Command::ImportRssRules(raw_json)) => {
+                self.import_rules_into_profile(&raw_json)?;
             }
             Event::Tick => {}
             Event::Input(Command::Configure(settings)) => {

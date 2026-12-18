@@ -10,6 +10,13 @@ export struct Task {
 }
 export struct Filter { name: string, icon: string, count: int }
 export struct TorrentRow { key: string, name: string, bytes: string, folder: bool, checked: bool }
+export struct RssFeedRow { id: string, name: string, host: string, enabled: bool, auto-download: bool, status: string }
+export struct RssArticleRow { entry-key: string, title: string, meta: string, downloaded: bool }
+export struct RssRuleRow { id: string, name: string, enabled: bool, summary: string }
+export struct RuleFeedRow { url: string, name: string, selected: bool }
+export struct RulePreviewRow { title: string, matched: bool, reason: string }
+export struct WatchFolderRow { id: string, folder: string, save-folder: string, enabled: bool, auto-start: bool }
+export struct WatchCandidateRow { fingerprint: string, title: string, meta: string, target: string, seen: bool }
 global Ink {
     in-out property <bool> windows;
     out property <string> font: windows ? "Microsoft YaHei UI" : "";
@@ -109,8 +116,9 @@ component Fact inherits Rectangle {
 component Rule inherits Rectangle { height: 1px; background: Ink.line; }
 component Preference inherits Rectangle {
     in property <string> label;
-    in property <bool> enabled;
+    in property <bool> enabled: true;
     in-out property <bool> checked;
+    callback toggled();
     height: 42px;
     Label { width: parent.width - 80px; text: root.label; }
     Btn {
@@ -118,7 +126,7 @@ component Preference inherits Rectangle {
         label: root.checked ? "开" : "关";
         outline: true; primary: root.checked; enabled: root.enabled;
         accessible-label: root.label + " " + self.label;
-        clicked => { root.checked = !root.checked; }
+        clicked => { root.checked = !root.checked; root.toggled(); }
     }
 }
 
@@ -250,6 +258,42 @@ export component App inherits Window {
     in-out property <bool> refreshing;
     in-out property <int> request-id;
     in property <[TorrentRow]> torrent-rows;
+    in-out property <int> auto-tab;
+    in-out property <bool> rss-enabled;
+    in-out property <string> rss-interval: "30";
+    in-out property <string> rss-max-articles: "100";
+    in-out property <bool> rss-auto-download;
+    in-out property <bool> rss-repack-proper: true;
+    in-out property <string> rss-new-name;
+    in-out property <string> rss-new-url;
+    in-out property <bool> rss-fetching;
+    in property <[RssFeedRow]> rss-feed-rows;
+    in property <[RssArticleRow]> rss-article-rows;
+    in-out property <string> rss-article-filter;
+    in property <[RssRuleRow]> rss-rule-rows;
+    in-out property <string> rule-selected-id;
+    in-out property <string> rule-name;
+    in-out property <bool> rule-enabled;
+    in-out property <bool> rule-regex;
+    in-out property <string> rule-must;
+    in-out property <string> rule-must-not;
+    in-out property <string> rule-episodes;
+    in-out property <bool> rule-smart;
+    in-out property <string> rule-category;
+    in-out property <bool> rule-save-other;
+    in-out property <string> rule-save-dir;
+    in-out property <string> rule-ignore-days: "0";
+    in-out property <int> rule-add-mode;
+    in-out property <int> rule-layout;
+    in property <[RuleFeedRow]> rule-feed-rows;
+    in property <[RulePreviewRow]> rule-preview-rows;
+    in-out property <bool> watch-enabled;
+    in-out property <string> watch-new-dir;
+    in-out property <string> watch-new-save;
+    in-out property <bool> watch-new-auto;
+    in property <[WatchFolderRow]> watch-folder-rows;
+    in property <[WatchCandidateRow]> watch-candidate-rows;
+    in-out property <string> auto-notice;
     in-out property <string> torrent-query;
     in property <string> torrent-folder;
     in property <string> torrent-name;
@@ -359,6 +403,7 @@ export component App inherits Window {
             if e.text == Key.Escape && !root.busy {
                 if root.modal==11 { root.execute("torrent-back",""); }
                 else if root.modal==12 { root.modal=root.recent-return; }
+                else if root.modal==13 { root.execute("auto-back",""); }
                 else { root.modal=0; shortcuts.focus(); }
                 return accept;
             }
@@ -384,6 +429,13 @@ export component App inherits Window {
             Label { x: 66px; width: 150px; font-family: Ink.windows ? "Segoe UI" : ""; text: "OFDown"; font-size: 25px; font-weight: 800; }
             TouchArea { x: 18px; width: 158px; y: 12px; height: 46px; enabled:root.free;
                 mouse-cursor:pointer; clicked=>{root.modal=9;} }
+            Btn {
+                x: parent.width < 980px ? 178px : 188px; y: 16px;
+                width: parent.width < 980px ? 54px : 104px;
+                label: parent.width < 980px ? "RSS" : "RSS 与自动";
+                outline: true; enabled: root.free;
+                clicked => { root.execute("automation-open",""); }
+            }
             Btn { x: parent.width - 663px; y: 16px; width: 86px; label: "粘贴链接";
                 enabled: root.free; clicked => { root.execute("paste",""); } }
             Btn { x: parent.width - 575px; y: 16px; width: 62px; label: "设置";
@@ -606,13 +658,217 @@ export component App inherits Window {
             visible: !root.free && !root.popup; background: #00000055;
             TouchArea {}
             Rectangle {
-                width: root.modal==11 ? min(720px, root.width - 64px) : 516px;
-                height: root.modal==2 ? 231px : root.modal==5 ? 298px : root.modal==11 ? min(592px, root.height - 44px) : 490px;
+                width: root.modal==13 ? min(820px, root.width - 48px) : root.modal==11 ? min(720px, root.width - 64px) : 516px;
+                height: root.modal==2 ? 231px : root.modal==5 ? 298px : root.modal==13 ? min(650px, root.height - 28px) : root.modal==11 ? min(592px, root.height - 44px) : 490px;
                 x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
                 background: Ink.bg; border-width: 1px; border-color: Ink.fg; border-radius: 4px;
                 Rectangle {
                     x: 26px; width: parent.width - 52px;
-                    Label { y: 22px; height: 36px; font-size: 21px; font-weight: 600; text: root.modal==1 ? "新建下载" : root.modal==11?"选择文件":root.modal==12?"最近保存目录":root.modal==3?"设置":root.modal==10?"BT 节点详情":root.modal==4?"批量下载":root.modal==5?"任务限速":root.modal==9?"关于 OFDown":root.confirm-title; }
+                    Label { y: 22px; height: 36px; font-size: 21px; font-weight: 600; text: root.modal==1 ? "新建下载" : root.modal==11?"选择文件":root.modal==12?"最近保存目录":root.modal==13?"RSS 与自动":root.modal==3?"设置":root.modal==10?"BT 节点详情":root.modal==4?"批量下载":root.modal==5?"任务限速":root.modal==9?"关于 OFDown":root.confirm-title; }
+                    if root.modal==13: Rectangle {
+                        for tab[i] in ["RSS 订阅", "下载规则", "监控目录"]: Btn {
+                            x: parent.width - 318px + i * 106px; y: 22px; width: 100px; height: 32px;
+                            label: tab; outline: true; primary: root.auto-tab == i;
+                            clicked => { root.auto-tab = i; }
+                        }
+                        Rule { y: 66px; }
+                        if root.auto-tab == 0: Rectangle {
+                            Preference { x: 0; y: 74px; width: 206px; label: "启用 RSS 定时刷新"; checked <=> root.rss-enabled; toggled => { root.execute("auto-edit",""); } }
+                            Hint { x: 216px; y: 78px; width: 58px; height: 32px; text: "间隔(分)"; }
+                            Field { x: 274px; y: 78px; width: 56px; height: 32px; value <=> root.rss-interval; edited => { root.execute("auto-edit",""); } }
+                            Hint { x: 340px; y: 78px; width: 58px; height: 32px; text: "每源上限"; }
+                            Field { x: 398px; y: 78px; width: 56px; height: 32px; value <=> root.rss-max-articles; edited => { root.execute("auto-edit",""); } }
+                            Btn { x: 464px; y: 78px; width: 144px; height: 32px; outline: true; primary: root.rss-auto-download;
+                                label: root.rss-auto-download ? "自动规则下载 · 开" : "自动规则下载 · 关";
+                                clicked => { root.rss-auto-download = !root.rss-auto-download; root.execute("auto-edit",""); } }
+                            Btn { x: 616px; y: 78px; width: parent.width - 616px; height: 32px; outline: true; primary: root.rss-repack-proper;
+                                label: root.rss-repack-proper ? "REPACK优先 · 开" : "REPACK优先 · 关";
+                                clicked => { root.rss-repack-proper = !root.rss-repack-proper; root.execute("auto-edit",""); } }
+                            Field { x: 0; y: 120px; width: 112px; height: 34px; hint: "订阅名称"; value <=> root.rss-new-name; }
+                            Field { x: 118px; y: 120px; width: 202px; height: 34px; hint: "HTTPS 订阅地址"; value <=> root.rss-new-url; }
+                            Btn { x: 0; y: 160px; width: 156px; height: 34px; outline: true; label: "+ 添加订阅源";
+                                clicked => { root.execute("rss-feed-add",""); } }
+                            Btn { x: 164px; y: 160px; width: 156px; height: 34px; primary: true; enabled: !root.rss-fetching;
+                                label: root.rss-fetching ? "刷新中..." : "立即刷新预览";
+                                clicked => { root.execute("rss-refresh",""); } }
+                            if root.rss-feed-rows.length == 0: Hint { x: 0; y: 210px; width: 320px; height: 40px; wrap: word-wrap; text: "暂无订阅源，请在上方添加 HTTPS 订阅地址后点击刷新预览。"; }
+                            ListView {
+                                x: 0; y: 204px; width: 320px; height: parent.height - 314px;
+                                for f in root.rss-feed-rows: Rectangle {
+                                    height: 68px;
+                                    Label { y: 2px; width: 184px; height: 22px; font-size: 13px; font-weight: 600; text: f.name; }
+                                    Hint { x: 188px; y: 2px; width: 132px; height: 22px; horizontal-alignment: right; text: f.status; }
+                                    Hint { y: 26px; width: 170px; height: 22px; text: f.host; }
+                                    Btn { x: 174px; y: 24px; width: 46px; height: 26px; outline: true; primary: f.enabled; label: f.enabled ? "启用" : "停用";
+                                        clicked => { root.execute("rss-feed-toggle", f.id); } }
+                                    Btn { x: 224px; y: 24px; width: 52px; height: 26px; outline: true; primary: f.auto-download; label: f.auto-download ? "自下" : "只读";
+                                        clicked => { root.execute("rss-feed-auto", f.id); } }
+                                    Btn { x: 280px; y: 24px; width: 38px; height: 26px; outline: true; label: "删";
+                                        clicked => { root.execute("rss-feed-del", f.id); } }
+                                    Rule { y: 66px; }
+                                }
+                            }
+                            Rectangle { x: 332px; y: 120px; width: 1px; height: parent.height - 230px; background: Ink.line; }
+                            Label { x: 344px; y: 120px; width: 112px; height: 34px; font-size: 13px; font-weight: 600; text: "订阅文章预览"; }
+                            Field { x: 460px; y: 120px; width: parent.width - 460px; height: 34px; hint: "筛选标题或订阅源（只读安全预览）";
+                                value <=> root.rss-article-filter; edited => { root.execute("rss-filter-articles",""); } }
+                            if root.rss-article-rows.length == 0: Hint { x: 344px; y: 168px; width: parent.width - 344px; height: 32px; text: "暂无文章记录。点击左侧“立即刷新预览”读取最新条目。"; }
+                            ListView {
+                                x: 344px; y: 162px; width: parent.width - 344px; height: parent.height - 272px;
+                                for art in root.rss-article-rows: Rectangle {
+                                    height: 54px;
+                                    Label { y: 2px; width: parent.width - 82px; height: 24px; font-size: 13px; font-weight: 600; text: art.title; }
+                                    Hint { y: 26px; width: parent.width - 82px; height: 22px; text: art.meta; }
+                                    Btn { x: parent.width - 74px; y: 10px; width: 72px; height: 32px; outline: true; primary: !art.downloaded;
+                                        label: art.downloaded ? "再下载" : "下载";
+                                        clicked => { root.execute("rss-article-dl", art.entry-key); } }
+                                    Rule { y: 53px; }
+                                }
+                            }
+                        }
+                        if root.auto-tab == 1: Rectangle {
+                            Btn { x: 0; y: 74px; width: 98px; height: 32px; outline: true; label: "+ 新建规则";
+                                clicked => { root.execute("rule-new",""); } }
+                            Btn { x: 106px; y: 74px; width: 98px; height: 32px; outline: true; enabled: root.rule-selected-id != ""; label: "删除规则";
+                                clicked => { root.execute("rule-del",""); } }
+                            if root.rss-rule-rows.length == 0: Hint { x: 0; y: 120px; width: 204px; height: 42px; wrap: word-wrap; text: "暂无自动下载规则"; }
+                            ListView {
+                                x: 0; y: 114px; width: 204px; height: parent.height - 224px;
+                                for r in root.rss-rule-rows: Rectangle {
+                                    height: 46px;
+                                    Btn { x: 0; y: 2px; width: parent.width; height: 40px; left-align: true;
+                                        outline: true; primary: root.rule-selected-id == r.id;
+                                        label: (r.enabled ? "● " : "○ ") + r.name;
+                                        clicked => { root.execute("rule-select", r.id); } }
+                                }
+                            }
+                            Rectangle { x: 214px; y: 74px; width: 1px; height: parent.height - 184px; background: Ink.line; }
+                            if root.rule-selected-id == "": Hint { x: 226px; y: 114px; width: parent.width - 226px; height: 30px; text: "请点击左侧“+ 新建规则”或通过下方导入现有规则 JSON。"; }
+                            if root.rule-selected-id != "": Rectangle {
+                                x: 226px; y: 74px; width: parent.width - 226px; height: parent.height - 184px;
+                                Field { x: 0; y: 0; width: 206px; height: 32px; hint: "规则名称"; value <=> root.rule-name; edited => { root.execute("auto-edit",""); } }
+                                Btn { x: 214px; y: 0; width: 76px; height: 32px; outline: true; primary: root.rule-enabled;
+                                    label: root.rule-enabled ? "启用" : "停用";
+                                    clicked => { root.rule-enabled = !root.rule-enabled; root.execute("auto-edit",""); } }
+                                Btn { x: 296px; y: 0; width: 108px; height: 32px; outline: true; primary: root.rule-regex;
+                                    label: root.rule-regex ? "正则 · 开" : "通配符匹配";
+                                    clicked => { root.rule-regex = !root.rule-regex; root.execute("auto-edit",""); } }
+                                Btn { x: 410px; y: 0; width: parent.width - 410px; height: 32px; outline: true; primary: root.rule-smart;
+                                    label: root.rule-smart ? "智能剧集 · 开" : "智能剧集 · 关";
+                                    clicked => { root.rule-smart = !root.rule-smart; root.execute("auto-edit",""); } }
+                                Field { x: 0; y: 38px; width: 266px; height: 32px; hint: "必须包含（关键字/通配/正则）"; value <=> root.rule-must; edited => { root.execute("auto-edit",""); } }
+                                Field { x: 274px; y: 38px; width: parent.width - 274px; height: 32px; hint: "必须不含（排除关键字）"; value <=> root.rule-must-not; edited => { root.execute("auto-edit",""); } }
+                                Field { x: 0; y: 76px; width: 162px; height: 32px; hint: "剧集 如 1x01-05;"; value <=> root.rule-episodes; edited => { root.execute("auto-edit",""); } }
+                                Btn { x: 168px; y: 76px; width: 108px; height: 32px; outline: true;
+                                    label: "分类: " + (root.rule-category == "" ? "默认" : root.rule-category);
+                                    clicked => { root.execute("rule-cycle-cat",""); } }
+                                Hint { x: 282px; y: 81px; width: 58px; height: 22px; text: "冷却天数"; }
+                                Field { x: 340px; y: 76px; width: 54px; height: 32px; hint: "0"; value <=> root.rule-ignore-days; edited => { root.execute("auto-edit",""); } }
+                                Btn { x: 400px; y: 76px; width: parent.width - 400px; height: 32px; outline: true;
+                                    label: root.rule-add-mode == 2 ? "添加后暂停" : root.rule-add-mode == 1 ? "立即开始" : "默认入队";
+                                    clicked => { root.rule-add-mode = root.rule-add-mode == 0 ? 1 : root.rule-add-mode == 1 ? 2 : 0; root.execute("auto-edit",""); } }
+                                Btn { x: 0; y: 114px; width: 112px; height: 32px; outline: true; primary: root.rule-save-other;
+                                    label: root.rule-save-other ? "自定目录 · 开" : "默认保存位置";
+                                    clicked => { root.rule-save-other = !root.rule-save-other; root.execute("auto-edit",""); } }
+                                Field { x: 118px; y: 114px; width: parent.width - 284px; height: 32px; hint: "自定义保存文件夹"; value <=> root.rule-save-dir; enabled: root.rule-save-other; edited => { root.execute("auto-edit",""); } }
+                                Btn { x: parent.width - 160px; y: 114px; width: 54px; height: 32px; outline: true; label: "浏览";
+                                    clicked => { root.execute("rule-browse-dir",""); } }
+                                Btn { x: parent.width - 100px; y: 114px; width: 100px; height: 32px; outline: true;
+                                    label: root.rule-layout == 1 ? "建子目录" : root.rule-layout == 2 ? "不建子目录" : "原始布局";
+                                    clicked => { root.rule-layout = root.rule-layout == 0 ? 1 : root.rule-layout == 1 ? 2 : 0; root.execute("auto-edit",""); } }
+                                Hint { x: 0; y: 156px; width: 84px; height: 22px; text: "应用订阅源:"; }
+                                if root.rule-feed-rows.length == 0: Hint { x: 84px; y: 156px; width: parent.width - 84px; height: 22px; text: "全部订阅源（未指定源时默认作用于所有启用源）"; }
+                                ScrollView {
+                                    x: 84px; y: 150px; width: parent.width - 84px; height: 34px;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        for rf in root.rule-feed-rows: Btn {
+                                            width: 112px; height: 30px; outline: true; primary: rf.selected;
+                                            label: (rf.selected ? "✓ " : "") + rf.name;
+                                            clicked => { root.execute("rule-feed-toggle", rf.url); }
+                                        }
+                                    }
+                                }
+                                Label { x: 0; y: 190px; width: parent.width; height: 22px; font-size: 13px; font-weight: 600; text: "匹配 RSS 文章实时预览（即时验证通配/正则/剧集与去重状态）"; }
+                                Rule { y: 214px; }
+                                if root.rule-preview-rows.length == 0: Hint { y: 224px; height: 28px; text: "暂无 RSS 文章缓存。先到“RSS 订阅”页点击“立即刷新预览”。"; }
+                                ListView {
+                                    x: 0; y: 218px; width: parent.width; height: parent.height - 220px;
+                                    for p in root.rule-preview-rows: Rectangle {
+                                        height: 36px;
+                                        Label { x: 0; width: 52px; height: 34px; font-size: 12px; font-weight: p.matched ? 700 : 400;
+                                            color: p.matched ? Ink.fg : Ink.muted; text: p.matched ? "[命中]" : "[跳过]"; }
+                                        Label { x: 54px; width: parent.width - 208px; height: 34px; font-size: 12px;
+                                            color: p.matched ? Ink.fg : Ink.muted; text: p.title; }
+                                        Hint { x: parent.width - 150px; width: 150px; height: 34px; horizontal-alignment: right; text: p.reason; }
+                                        Rule { y: 35px; }
+                                    }
+                                }
+                            }
+                        }
+                        if root.auto-tab == 2: Rectangle {
+                            Preference { x: 0; y: 74px; width: 296px; label: "启用监控文件夹后台自动扫描导入"; checked <=> root.watch-enabled; toggled => { root.execute("auto-edit",""); } }
+                            Btn { x: parent.width - 242px; y: 78px; width: 116px; height: 34px; outline: true; label: "立即扫描预览";
+                                clicked => { root.execute("watch-scan",""); } }
+                            Btn { x: parent.width - 118px; y: 78px; width: 118px; height: 34px; primary: true; label: "全部导入队列";
+                                clicked => { root.execute("watch-import-all",""); } }
+                            Field { x: 0; y: 122px; width: 230px; height: 34px; hint: "监控本地文件夹路径"; value <=> root.watch-new-dir; }
+                            Btn { x: 234px; y: 122px; width: 56px; height: 34px; outline: true; label: "浏览";
+                                clicked => { root.execute("watch-browse-dir",""); } }
+                            Field { x: 298px; y: 122px; width: 210px; height: 34px; hint: "覆盖保存位置（可选）"; value <=> root.watch-new-save; }
+                            Btn { x: 512px; y: 122px; width: 56px; height: 34px; outline: true; label: "浏览";
+                                clicked => { root.execute("watch-browse-save",""); } }
+                            Btn { x: 576px; y: 122px; width: 92px; height: 34px; outline: true; primary: root.watch-new-auto;
+                                label: root.watch-new-auto ? "自动开始" : "添后暂停";
+                                clicked => { root.watch-new-auto = !root.watch-new-auto; } }
+                            Btn { x: parent.width - 92px; y: 122px; width: 92px; height: 34px; outline: true; label: "+ 添加目录";
+                                clicked => { root.execute("watch-add",""); } }
+                            if root.watch-folder-rows.length == 0: Hint { x: 0; y: 170px; width: parent.width; height: 30px; text: "暂无监控文件夹。支持多目录、可选覆盖保存路径，并严格拒绝符号链接与重复信息哈希。"; }
+                            ListView {
+                                x: 0; y: 164px; width: parent.width; height: 138px;
+                                for w in root.watch-folder-rows: Rectangle {
+                                    height: 44px;
+                                    Label { y: 2px; width: parent.width - 252px; height: 22px; font-size: 13px; font-weight: 600; text: w.folder; }
+                                    Hint { y: 22px; width: parent.width - 252px; height: 20px; text: "保存至: " + w.save-folder; }
+                                    Btn { x: parent.width - 244px; y: 6px; width: 64px; height: 30px; outline: true; primary: w.enabled; label: w.enabled ? "启用" : "停用";
+                                        clicked => { root.execute("watch-toggle", w.id); } }
+                                    Btn { x: parent.width - 174px; y: 6px; width: 96px; height: 30px; outline: true; primary: w.auto-start; label: w.auto-start ? "自动开始" : "添后暂停";
+                                        clicked => { root.execute("watch-auto-start", w.id); } }
+                                    Btn { x: parent.width - 72px; y: 6px; width: 72px; height: 30px; outline: true; label: "移除";
+                                        clicked => { root.execute("watch-del", w.id); } }
+                                    Rule { y: 43px; }
+                                }
+                            }
+                            Label { x: 0; y: 310px; width: parent.width; height: 22px; font-size: 13px; font-weight: 600; text: "监控目录扫描结果（.torrent 安全识别与去重预览）"; }
+                            Rule { y: 334px; }
+                            if root.watch-candidate-rows.length == 0: Hint { x: 0; y: 344px; width: parent.width; height: 30px; text: "未发现待处理的 .torrent 文件。可点击“立即扫描预览”手动检查监控目录。"; }
+                            ListView {
+                                x: 0; y: 338px; width: parent.width; height: parent.height - 448px;
+                                for c in root.watch-candidate-rows: Rectangle {
+                                    height: 48px;
+                                    Label { y: 2px; width: parent.width - 116px; height: 22px; font-size: 13px; font-weight: 600; text: c.title; }
+                                    Hint { y: 24px; width: parent.width - 116px; height: 20px; text: c.meta + "  ·  " + c.target; }
+                                    Btn { x: parent.width - 108px; y: 8px; width: 108px; height: 32px; outline: true; primary: !c.seen; enabled: !c.seen;
+                                        label: c.seen ? "已导入/存在" : "导入队列";
+                                        clicked => { root.execute("watch-import-one", c.fingerprint); } }
+                                    Rule { y: 47px; }
+                                }
+                            }
+                        }
+                        Rule { y: parent.height - 104px; }
+                        Hint { y: parent.height - 96px; height: 24px;
+                            text: root.auto-notice != "" ? root.auto-notice : "网络复用全局代理与出口 IP 绑定；SMTP 邮件与完成运行外部程序出于安全评估已暂缓。"; }
+                        if root.auto-tab == 1: Btn { x: 0; y: parent.height - 62px; width: 92px; outline: true; label: "导入规则";
+                            clicked => { root.execute("rules-import",""); } }
+                        if root.auto-tab == 1: Btn { x: 98px; y: parent.height - 62px; width: 92px; outline: true; label: "导出规则";
+                            clicked => { root.execute("rules-export",""); } }
+                        Btn { x: parent.width - 294px; y: parent.height - 62px; width: 76px; label: "关闭"; enabled: !root.busy;
+                            clicked => { root.execute("auto-back",""); } }
+                        Btn { x: parent.width - 210px; y: parent.height - 62px; width: 88px; outline: true; label: "仅保存"; enabled: !root.busy;
+                            clicked => { root.execute("auto-save",""); } }
+                        Btn { x: parent.width - 114px; y: parent.height - 62px; width: 114px; primary: true; label: root.busy ? "处理中" : "保存并关闭"; enabled: !root.busy;
+                            clicked => { root.execute("auto-save-close",""); } }
+                    }
                     if root.modal==11: Rectangle {
                         Hint { y:59px; height:25px; text:root.torrent-loading?"正在读取种子元数据…":root.torrent-name; }
                         Field { x:0; y:96px; width:parent.width - 229px; hint:"筛选文件名、路径或后缀"; value<=>root.torrent-query;
@@ -1043,14 +1299,14 @@ export component App inherits Window {
                             clicked=>{root.scheduled=false;root.warning="";} }
                     }
                     if root.modal == 2: Label { y: 61px; height: 90px; wrap: word-wrap; text: root.confirm-body; }
-                    if root.modal!=9 && root.modal!=10 && root.modal!=11 && root.modal!=12: Btn { x: parent.width - 235px; y: parent.height - 62px; width: 89px; label: "返回"; enabled: !root.free && !root.busy;
+                    if root.modal!=9 && root.modal!=10 && root.modal!=11 && root.modal!=12 && root.modal!=13: Btn { x: parent.width - 235px; y: parent.height - 62px; width: 89px; label: "返回"; enabled: !root.free && !root.busy;
                         clicked => {
                             if root.modal==3 && root.section>=4 {
                                 root.section = root.section==9 ? 1 : root.section==10 ? 2 : root.section==11 ? 7 : 0;
                                 root.warning="";
                             } else { root.modal=0; }
                         } }
-                    if root.modal!=11 && root.modal!=12: Btn { x: parent.width - 135px; y: parent.height - 62px; width: 135px; primary: true; enabled: !root.free && !root.busy && !(root.modal==3 && root.refreshing);
+                    if root.modal!=11 && root.modal!=12 && root.modal!=13: Btn { x: parent.width - 135px; y: parent.height - 62px; width: 135px; primary: true; enabled: !root.free && !root.busy && !(root.modal==3 && root.refreshing);
                         label:root.busy?"处理中":(root.modal==9 || root.modal==10)?"关闭":root.modal==1 && (root.magnet-form || root.protocol=="BT 种子")?"查看文件":root.edit-links?(root.scheduled?"加入计划":"开始下载"):root.modal==2?root.confirm-label:"保存设置";
                         clicked => {if root.modal==9 || root.modal==10 {root.modal=0;}else{root.execute(root.edit-links?"submit":root.modal==2?"confirm":"save","");}} }
                 }

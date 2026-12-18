@@ -111,6 +111,49 @@ enum Action {
     /// 在前台运行任务管理器以接受本机命令，Ctrl+C 保存进度退出
     #[serde(skip)]
     Serve,
+    /// 管理 RSS 订阅、规则与导入导出
+    Rss {
+        #[command(subcommand)]
+        cmd: RssAction,
+    },
+    /// 管理本地 .torrent 监控文件夹
+    Watch {
+        #[command(subcommand)]
+        cmd: WatchAction,
+    },
+}
+
+#[derive(Subcommand, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+enum RssAction {
+    /// 查看 RSS 状态、脱敏订阅源与文章缓存
+    Status,
+    /// 刷新已启用的 RSS 订阅源；若自动下载已开启则执行规则匹配
+    Refresh,
+    /// 导出全部 RSS 下载规则 JSON
+    Export {
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+    },
+    /// 从 JSON 文件（或 - 标准输入）导入并校验 RSS 规则
+    Import {
+        file: String,
+        #[arg(skip)]
+        #[serde(default)]
+        inline_json: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+enum WatchAction {
+    /// 查看监控目录开关状态与候选预览
+    Status,
+    /// 扫描监控目录中的 .torrent；加 --import 自动入队未见种子
+    Scan {
+        #[arg(long)]
+        import: bool,
+    },
 }
 
 const REQUEST_LIMIT: usize = 128 * 1024;
@@ -171,6 +214,11 @@ fn remote(host: &str, mut action: Action, json: bool) -> Result<(), String> {
         {
             *source = read_input(std::mem::take(source))?
         }
+        Action::Rss {
+            cmd: RssAction::Import { file, inline_json },
+        } if inline_json.is_none() => {
+            *inline_json = Some(read_rules_input(file)?);
+        }
         _ => {}
     }
     let mut data = serde_json::to_vec(&RemoteRequest {
@@ -219,6 +267,28 @@ fn remote(host: &str, mut action: Action, json: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn read_rules_input(file: &str) -> Result<String, String> {
+    let bytes = if file == "-" {
+        let mut buf = Vec::new();
+        io::stdin()
+            .lock()
+            .take((ofdown::automation::MAX_RULES_IMPORT_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|_| "无法读取规则输入")?;
+        buf
+    } else {
+        let meta = std::fs::metadata(file).map_err(|_| "找不到指定的规则 JSON 文件")?;
+        if meta.len() > ofdown::automation::MAX_RULES_IMPORT_BYTES as u64 {
+            return Err("规则文件不能超过 1 MiB".into());
+        }
+        std::fs::read(file).map_err(|_| "无法读取规则 JSON 文件")?
+    };
+    if bytes.len() > ofdown::automation::MAX_RULES_IMPORT_BYTES {
+        return Err("规则文件不能超过 1 MiB".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "规则文件必须是 UTF-8 编码".into())
+}
+
 fn read_input(raw: String) -> Result<String, String> {
     let mut s = raw;
     if s == "-" {
@@ -255,6 +325,104 @@ impl Endpoint<'_> {
             None => bridge::control(&self.root, cmd).await,
         }
     }
+    async fn automation(
+        &self,
+        cmd: ofdown::AutomationControl,
+    ) -> Result<ofdown::AutomationReply, String> {
+        match self.app {
+            Some(local) => local.automation(cmd).await,
+            None => bridge::automation(&self.root, cmd).await,
+        }
+    }
+}
+
+fn print_automation_report(
+    report: &ofdown::AutomationReport,
+    json: bool,
+    watch_only: bool,
+) -> Result<(), String> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(report).map_err(|_| "无法生成自动化状态 JSON")?
+        );
+        return Ok(());
+    }
+    if watch_only {
+        println!(
+            "监控文件夹：{}（已配置 {} 个目录，当前发现 {} 项）",
+            if report.watch_enabled {
+                "开启"
+            } else {
+                "关闭"
+            },
+            report.watch_folders,
+            report.watch_candidates.len()
+        );
+        for c in &report.watch_candidates {
+            println!(
+                "  {}  {}  {} B  {}",
+                if c.already_seen {
+                    "[已导入]"
+                } else {
+                    "[待处理]"
+                },
+                c.file_name,
+                c.total_bytes,
+                c.torrent_name
+            );
+        }
+        return Ok(());
+    }
+    println!(
+        "RSS 阅读器：{} · 间隔 {} 分钟 · 每源 {} 条 · 自动下载：{} · REPACK优先：{}",
+        if report.rss_enabled {
+            "开启"
+        } else {
+            "关闭"
+        },
+        report.refresh_minutes,
+        report.max_articles_per_feed,
+        if report.auto_download_enabled {
+            "开"
+        } else {
+            "关"
+        },
+        if report.smart_repack_proper {
+            "开"
+        } else {
+            "关"
+        }
+    );
+    println!(
+        "订阅源 {} 个 · 下载规则 {} 条 · 缓存文章 {} 条",
+        report.feeds.len(),
+        report.rules_count,
+        report.articles.len()
+    );
+    for f in &report.feeds {
+        println!(
+            "  {}  {}  {}{}",
+            if f.enabled { "[启用]" } else { "[停用]" },
+            f.name,
+            f.host,
+            if f.last_error.is_empty() {
+                String::new()
+            } else {
+                format!(" · 错误：{}", f.last_error)
+            }
+        );
+    }
+    for a in report.articles.iter().take(20) {
+        println!(
+            "  {}  [{}] {} ({})",
+            if a.downloaded { "[已下]" } else { "[预览]" },
+            a.protocol_label,
+            a.title,
+            a.source_label
+        );
+    }
+    Ok(())
 }
 
 fn print_status(items: &[Status], json: bool, one: bool) -> Result<(), String> {
@@ -390,6 +558,81 @@ async fn perform(args: Args) -> Result<(), String> {
         app: app.as_ref(),
         root,
     };
+    match args.action {
+        Action::Rss { cmd } => {
+            use ofdown::{AutomationControl, AutomationReply};
+            match cmd {
+                RssAction::Status => {
+                    let AutomationReply::Report(report) =
+                        endpoint.automation(AutomationControl::Status).await?
+                    else {
+                        return Err("无效的自动化响应".into());
+                    };
+                    print_automation_report(&report, json, false)?;
+                }
+                RssAction::Refresh => {
+                    let AutomationReply::Report(report) = endpoint
+                        .automation(AutomationControl::RefreshRss { run_rules: true })
+                        .await?
+                    else {
+                        return Err("无效的自动化响应".into());
+                    };
+                    print_automation_report(&report, json, false)?;
+                }
+                RssAction::Export { out } => {
+                    let AutomationReply::RulesJson(rules_json) =
+                        endpoint.automation(AutomationControl::ExportRules).await?
+                    else {
+                        return Err("无效的规则导出响应".into());
+                    };
+                    if let Some(path) = out {
+                        std::fs::write(&path, &rules_json).map_err(|_| "写入规则 JSON 文件失败")?;
+                        if json {
+                            println!("{}", serde_json::json!({ "exported": true, "path": path }));
+                        } else {
+                            println!("已导出 RSS 下载规则至 {}", path.display());
+                        }
+                    } else {
+                        println!("{rules_json}");
+                    }
+                }
+                RssAction::Import { file, inline_json } => {
+                    let raw_json = match inline_json {
+                        Some(raw) => raw,
+                        None => read_rules_input(&file)?,
+                    };
+                    let AutomationReply::Imported { imported, total } = endpoint
+                        .automation(AutomationControl::ImportRules { raw_json })
+                        .await?
+                    else {
+                        return Err("无效的规则导入响应".into());
+                    };
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({ "imported": imported, "total": total })
+                        );
+                    } else {
+                        println!("已导入 {imported} 条规则（当前共 {total} 条）");
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Action::Watch { cmd } => {
+            use ofdown::{AutomationControl, AutomationReply};
+            let ctl = match cmd {
+                WatchAction::Status => AutomationControl::Status,
+                WatchAction::Scan { import } => AutomationControl::ScanWatch { import },
+            };
+            let AutomationReply::Report(report) = endpoint.automation(ctl).await? else {
+                return Err("无效的监控扫描响应".into());
+            };
+            print_automation_report(&report, json, true)?;
+            return Ok(());
+        }
+        _ => {}
+    }
     let (cmd, wait, one) = match args.action {
         Action::Download {
             source: input,

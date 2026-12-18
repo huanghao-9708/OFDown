@@ -1,5 +1,42 @@
 # OFDown 验证报告
 
+## 00　1.7.0 RSS 与自动化
+
+在本地隔离环境中分别验证：RSS/Atom 经禁止 DTD/XXE 的 `roxmltree` 与仅 HTTPS（回环 HTTP 测试）校验解析，拒绝对条目中的 `file://` 本地协议及参数伪造进行任何命令执行，订阅地址（含私密 passkey）与状态缓存均加密存于 SQLite `settings id=6` 和 `id=7` 且从 `AutomationReport` / `--json` / 日志剥离查询令牌；通过本地带 Basic 认证的模拟 HTTP 代理验证 RSS 抓取直接复用第六阶段全球代理与加密凭据，按通配/线性正则、剧集范围（`1x01-1x04;`）、`REPACK` 修正版升级、指定分类（`视频`）与 `AlwaysPaused` 入队且二次刷新零重复；验证本地 `.torrent` 监控文件夹 `watch scan` 只读预览与 `watch scan --import` 去重导入、`version: 1` 规则 JSON 导出导入与非法路径拦截，以及 `TorrentContentLayout::Subfolder` 将单文件种子包装进子目录发布；实测确认 SMTP 邮件与运行外部程序因安全性暂缓并在界面明示。
+
+Windows 在 `1.7.0` 版本打包后已完成全套代码格式化、全特性与仅 BT 双配置 `cargo clippy -D warnings`、`--release` 全量 Rust 回归（103 项常规测试 + `recovery_matrix` 100 次异常退出矩阵 `[14, 12, 14, 10, 9, 16, 13, 12]`）、浏览器扩展（10/10）与系统注册脚本（1/1）复测；`smoke.ps1` 在 57 步交互中产出 47 张截图（含 `rss-feeds.png`、`rss-rules.png`、`watch-folders.png`）。`OFDown-1.7.0-Windows-x64.zip`（15.60 MB）与 `OFDown-1.7.0-Windows-x64.msi`（12.52 MB）均核对 28 项载荷文件，`test_archive.py`、`test_bt_release.py --previous dist/OFDown-1.6.0-Windows-x64`（自 `1.6.0` 暂停于 4,194,304 字节的任务在 `1.7.0` 原编号续传完成并复现 7.511 秒停发恢复，SHA-256 均为 `f1b564c9...ab15d8`）与 `roadmap.py --check` / `source.py` 全部通过。本机未安装 `playwright-core` / `marked` 且未做 Linux / macOS 交叉构建，故未执行 `tests/roadmap.cjs`、`tests/review.cjs` 及外部平台包构建。
+
+同环境连续 3 轮性能与资源中位对照（`dist/OFDown-1.6.0-Windows-x64` → `dist/OFDown-1.7.0-Windows-x64`）：
+
+| 测试项 | 1.6.0 实测 | 1.7.0 实测 | 关键说明 |
+|---|---:|---:|---|
+| `multi-http`（10 × 4 MiB） | 1.2014 s / CPU 0.3125 s / 498 writes | 1.1988 s / CPU 0.3594 s / 499 writes | 峰值工作集 15.311 MB，失败 0 |
+| `small-http`（60 × 32 KiB） | 6.6630 s / CPU 0.6094 s / 1876 writes / 5.374 MB | 6.7643 s / CPU 0.6719 s / 1876 writes / 5.374 MB | 峰值工作集 14.205 MB，失败 0 |
+| `mixed-bt`（多文件 BT） | 1.9322 s / CPU 0.2969 s / 608 reads / 826 writes | 1.9289 s / CPU 0.2969 s / 608 reads / 826 writes | 峰值工作集 16.216 MB，失败 0 |
+| 桌面 `benchmark.py`（3 轮中位） | 启动 114.1 ms；空闲 [30.822, 8.139] MB；10 任务峰值 [40.935, 15.888] MB | 启动 156.6 ms；空闲 [31.039, 8.163] MB；10 任务峰值 [41.116, 15.741] MB | **空闲 CPU 0.0%**，完成后回落 [37.573, 12.1] MB |
+
+```powershell
+cargo fmt --check
+cargo clippy --locked --release --all-features --all-targets -- -D warnings
+cargo test --release --locked --lib -- --test-threads=1
+cargo test --release --locked --tests -- --test-threads=1
+cargo test --release --locked --lib engine::recovery_tests::recovery_matrix -- --ignored --nocapture
+.\scripts\smoke.ps1
+.\scripts\package.ps1
+python -B tests/test_archive.py dist/OFDown-1.7.0-Windows-x64.zip --bt-selection --http-connections
+python -B tests/test_bt_release.py dist/OFDown-1.7.0-Windows-x64 --previous dist/OFDown-1.6.0-Windows-x64
+python -B scripts/perf_io.py dist/OFDown-1.7.0-Windows-x64 --rounds 3
+python -B scripts/benchmark.py dist/OFDown-1.7.0-Windows-x64 --rounds 3
+node --test tests/browser.cjs
+python -B tests/test_registration.py
+python -B scripts/roadmap.py --check
+python -B scripts/source.py
+```
+
+![RSS 订阅与文章预览](../demo/rss-feeds.png)
+![下载规则配置与实时预览](../demo/rss-rules.png)
+![监控文件夹多目录去重扫描](../demo/watch-folders.png)
+
 ## 00　1.6.0 高级网络、磁盘 I/O 与脱敏日志
 
 在本地隔离环境中分别验证：手动 HTTP 代理 Basic 认证凭据经 DPAPI 加密持久化并在留空密码再保存时保留使用，日志确认记录主域名并剥离令牌、口令与用户路径；BT 启用 SOCKS5 认证代理后配合诱饵 UDP 套接字及高干扰 DHT/局域网设置，通过 `rewrite_torrent_trackers`（保留原 `info` 字节使 `info_hash` 不变）确保零 UDP/DHT/LPD 泄漏并通过代理完成下载；配置含 `127.0.0.1` 的 P2P IP 过滤规则与「同时匹配 Tracker」时零连接阻断，随后停用并保存即顺利完成传输。

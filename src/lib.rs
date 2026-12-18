@@ -1,4 +1,5 @@
 //! OFDown's portable download engine. No Slint types cross this boundary.
+pub mod automation;
 pub mod bridge;
 pub mod control;
 mod destinations;
@@ -33,6 +34,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub use automation::{
+    AutomationControl, AutomationProfile, AutomationReply, AutomationReport, AutomationSnapshot,
+    AutomationState, PlannedAutomationJob, PublicFeedStatus, PublicRssArticle, RssFeedConfig,
+    RssOptions, RssRule, RuleAddMode, RulePreviewItem, TorrentContentLayout, WatchCandidate,
+    WatchFolder, WatchOptions,
+};
 pub use destinations::{DesktopOptions, SaveOptions, WindowClose};
 pub use intake::{Intake, category, extract_links};
 pub use logging::{LogOptions, LogRetainUnit, Logger};
@@ -357,6 +364,8 @@ pub struct Job {
     private_magnet: bool,
     #[serde(default)]
     pub directory: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub content_layout: TorrentContentLayout,
     #[serde(default)]
     pub automatic_name: bool,
     #[serde(default)]
@@ -505,6 +514,53 @@ impl Job {
         key_dir: &Path,
         used: impl Fn(&Path) -> bool,
     ) -> Result<Self> {
+        Self::prepare_core(
+            raw,
+            name,
+            dir,
+            expected,
+            None,
+            group,
+            TorrentContentLayout::Original,
+            key_dir,
+            used,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_with_automation(
+        raw: &str,
+        name: &str,
+        dir: &Path,
+        explicit_category: Option<&str>,
+        fallback_group: Option<&str>,
+        content_layout: TorrentContentLayout,
+        key_dir: &Path,
+        used: impl Fn(&Path) -> bool,
+    ) -> Result<Self> {
+        Self::prepare_core(
+            raw,
+            name,
+            dir,
+            "",
+            explicit_category,
+            fallback_group,
+            content_layout,
+            key_dir,
+            used,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_core(
+        raw: &str,
+        name: &str,
+        dir: &Path,
+        expected: &str,
+        explicit_category: Option<&str>,
+        group: Option<&str>,
+        content_layout: TorrentContentLayout,
+        key_dir: &Path,
+        used: impl Fn(&Path) -> bool,
+    ) -> Result<Self> {
         let (protocol, url) = parse_source(raw)?;
         #[cfg(not(feature = "bt"))]
         if protocol.p2p() {
@@ -530,10 +586,17 @@ impl Job {
         }
         #[cfg(windows)]
         volume::check(dir)?;
-        let folder = if let Some(group) = group {
-            intake::category_folder(dir, &name, group)?
+        let explicit = explicit_category.filter(|c| !c.is_empty());
+        let (folder, categorized, base_folder) = if let Some(cat) = explicit {
+            (intake::fixed_category_folder(dir, cat)?, false, None)
+        } else if let Some(group) = group {
+            (
+                intake::category_folder(dir, &name, group)?,
+                true,
+                Some(dir.to_owned()),
+            )
         } else {
-            dir.to_path_buf()
+            (dir.to_path_buf(), false, None)
         };
         Ok(Self {
             id: uuid::Uuid::new_v4().simple().to_string(),
@@ -546,13 +609,14 @@ impl Job {
             bt_staging: None,
             private_magnet: false,
             directory: false,
+            content_layout,
             automatic_name,
             units_done: 0,
             units_total: 0,
             name: candidate(&folder, &name, used)?,
             folder,
-            categorized: group.is_some(),
-            base_folder: group.map(|_| dir.to_owned()),
+            categorized,
+            base_folder,
             finish_torrent_in: None,
             archive_notice: String::new(),
             phase: Phase::Queued,

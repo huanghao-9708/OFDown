@@ -126,6 +126,16 @@ pub(crate) fn category_folder(dir: &Path, name: &str, group: &str) -> Result<Pat
     Ok(target)
 }
 
+/// 在已验证的基目录下创建显式指定分类目录（如 `"视频"`、`"软件"`）。
+pub(crate) fn fixed_category_folder(dir: &Path, explicit: &str) -> Result<PathBuf> {
+    if explicit.is_empty() || !crate::automation::VALID_CATEGORIES.contains(&explicit) {
+        return Err("不支持的指定分类".into());
+    }
+    let target = dir.join(explicit);
+    ensure_category(&target)?;
+    Ok(target)
+}
+
 fn ensure_category(target: &Path) -> Result<()> {
     if let Err(e) = fs::create_dir(target)
         && e.kind() != std::io::ErrorKind::AlreadyExists
