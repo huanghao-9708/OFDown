@@ -815,6 +815,50 @@ pub fn start(ui: &App) {
                 }
                 #[cfg(feature="bt")]
                 61 if ui.get_modal()==0 && !ui.get_busy()=>{
+                    ui.invoke_execute("settings".into(),"".into());
+                    assert_eq!(ui.get_modal(),3);
+                    assert!(!ui.get_seeding_enabled());
+                    ui.set_section(2);
+                    ui.set_section(12);
+                    ui.set_seeding_enabled(true);
+                    ui.set_seeding_while_dl(false);
+                    ui.set_seeding_after_finish(true);
+                    ui.set_seeding_upload_kib("512".into());
+                    ui.set_seeding_alt_upload_kib("128".into());
+                    ui.set_seeding_max_seeds("3".into());
+                    ui.set_seeding_slow_kib("15".into());
+                    ui.set_seeding_ratio_on(true);
+                    ui.set_seeding_ratio("2.00".into());
+                    ui.set_seeding_duration_on(true);
+                    ui.set_seeding_duration_min("180".into());
+                    ui.set_seeding_prevent_sleep(true);
+                    ui.set_seeding_listen_on(true);
+                    ui.set_seeding_listen_port("16881".into());
+                    shot("seeding-settings");
+                    ui.invoke_execute("save".into(),"".into());
+                }
+                #[cfg(feature="bt")]
+                62 if ui.get_modal()==0 && !ui.get_busy()=>{
+                    ui.invoke_execute("settings".into(),"".into());
+                    assert_eq!(ui.get_modal(),3);
+                    assert!(ui.get_seeding_enabled());
+                    assert!(ui.get_seeding_after_finish());
+                    assert_eq!(ui.get_seeding_upload_kib(),"512");
+                    assert_eq!(ui.get_seeding_alt_upload_kib(),"128");
+                    assert_eq!(ui.get_seeding_max_seeds(),"3");
+                    assert_eq!(ui.get_seeding_slow_kib(),"15");
+                    assert!(ui.get_seeding_ratio_on());
+                    assert_eq!(ui.get_seeding_ratio(),"2.00");
+                    assert!(ui.get_seeding_duration_on());
+                    assert_eq!(ui.get_seeding_duration_min(),"180");
+                    assert!(ui.get_seeding_prevent_sleep());
+                    assert!(ui.get_seeding_listen_on());
+                    assert_eq!(ui.get_seeding_listen_port(),"16881");
+                    ui.set_seeding_enabled(false);
+                    ui.invoke_execute("save".into(),"".into());
+                }
+                #[cfg(feature="bt")]
+                63 if ui.get_modal()==0 && !ui.get_busy()=>{
                     let _=slint::quit_event_loop();
                 }
                 _ => return,

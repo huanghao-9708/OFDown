@@ -34,42 +34,39 @@ struct Layout {
     hashes: bytes::Bytes,
 }
 
-fn layout(list: &ListOnlyResponse) -> Result<Layout> {
+fn layout_entries<I>(files: I, piece_len: u32, hashes: bytes::Bytes) -> Result<Layout>
+where
+    I: Iterator<Item = (PathBuf, u64, u64, bool, bool)>,
+{
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     let mut total = 0u64;
-    for (index, item) in list.info.iter_file_details_ext().enumerate() {
-        let attr = item.details.attrs();
-        let name = item.details.filename.to_pathbuf();
-        if attr.symlink
-            || item.details.symlink_path.is_some()
+    for (index, (name, len, offset, symlink, pad)) in files.enumerate() {
+        if symlink
             || name.as_os_str().is_empty()
             || name.components().count() > 64
             || name
                 .components()
-                .any(|c| !matches!(c,Component::Normal(n) if n.to_str().is_some_and(valid_name)))
-            || (!attr.padding && !seen.insert(name.to_string_lossy().to_lowercase()))
+                .any(|c| !matches!(c, Component::Normal(n) if n.to_str().is_some_and(valid_name)))
+            || (!pad && !seen.insert(name.to_string_lossy().to_lowercase()))
         {
             return Err("种子中包含无效、冲突或不安全的文件路径".into());
         }
         if entries.len() >= 20000 {
             return Err("单个种子最多包含 20000 个文件".into());
         }
-        if item.offset != total {
+        if offset != total {
             return Err("种子文件偏移异常".into());
         }
         entries.push(Entry {
             index,
             name,
             start: total,
-            len: item.details.len,
-            pad: attr.padding,
+            len,
+            pad,
         });
-        total = total.checked_add(item.details.len).ok_or("种子大小溢出")?;
+        total = total.checked_add(len).ok_or("种子大小溢出")?;
     }
-    let info = list.info.info();
-    let piece_len = info.piece_length;
-    let hashes = info.pieces.0.clone();
     if entries.iter().filter(|entry| !entry.pad).any(|entry| {
         entry.name.ancestors().skip(1).any(|parent| {
             !parent.as_os_str().is_empty()
@@ -91,6 +88,48 @@ fn layout(list: &ListOnlyResponse) -> Result<Layout> {
         piece_len,
         hashes,
     })
+}
+
+fn layout(list: &ListOnlyResponse) -> Result<Layout> {
+    let info = list.info.info();
+    layout_entries(
+        list.info.iter_file_details_ext().map(|item| {
+            let attr = item.details.attrs();
+            (
+                item.details.filename.to_pathbuf(),
+                item.details.len,
+                item.offset,
+                attr.symlink || item.details.symlink_path.is_some(),
+                attr.padding,
+            )
+        }),
+        info.piece_length,
+        info.pieces.0.clone(),
+    )
+}
+
+fn layout_from_meta<B: AsRef<[u8]>>(meta: librqbit::TorrentMetaV1<B>) -> Result<Layout> {
+    let validated = meta
+        .info
+        .data
+        .validate()
+        .map_err(|_| "做种元数据校验失败")?;
+    let info = validated.info();
+    let iter = validated.iter_file_details_ext().map(|item| {
+        let attr = item.details.attrs();
+        (
+            item.details.filename.to_pathbuf(),
+            item.details.len,
+            item.offset,
+            attr.symlink || item.details.symlink_path.is_some(),
+            attr.padding,
+        )
+    });
+    layout_entries(
+        iter,
+        info.piece_length,
+        bytes::Bytes::copy_from_slice(info.pieces.as_ref()),
+    )
 }
 
 fn input(protocol: Protocol, url: Url) -> Result<sources::Source> {
@@ -287,12 +326,16 @@ impl Transfer<'_> {
         let mut synced_verified = j.bytes;
         let mut synced_received = 0u64;
         let mut meter = metrics::Throughput::new(saved);
+        let mut up_meter = metrics::Throughput::new(saved);
+        let base_uploaded = j.uploaded_bytes;
+        let mut session_uploaded = 0u64;
         let mut peers = metrics::Peers::default();
         let mut trend = metrics::Trend::new(saved);
         let mut slow = crate::queue::SlowTransfer::new(saved);
         let mut unpaid = 0.;
         let mut peer_sample = None;
         let mut cap = self.limits.peer_rate();
+        let mut up_cap = self.limits.peer_upload_rate();
         loop {
             let state = handle.stats();
             if state.error.is_some() || matches!(state.state, TorrentStatsState::Error) {
@@ -302,6 +345,13 @@ impl Transfer<'_> {
             if new_cap != cap {
                 session.ratelimits.set_download_bps(new_cap);
                 cap = new_cap;
+            }
+            if stats.upload_enabled {
+                let new_up = self.limits.peer_upload_rate();
+                if new_up != up_cap {
+                    session.ratelimits.set_upload_bps(new_up);
+                    up_cap = new_up;
+                }
             }
             let now = Instant::now();
             let signal = self
@@ -313,15 +363,32 @@ impl Transfer<'_> {
             let next_tick = tokio::time::Instant::now() + metrics::POLL;
             if matches!(state.state, TorrentStatsState::Initializing { .. }) {
                 meter = metrics::Throughput::new(now);
+                up_meter = metrics::Throughput::new(now);
                 trend = metrics::Trend::new(now);
                 slow = crate::queue::SlowTransfer::new(now);
                 j.bt_can_yield = false;
             } else {
                 j.phase = Phase::Running;
-                j.strategy = "BT · 按节点获取分块并校验".into();
+                j.strategy = if stats.upload_enabled {
+                    "BT · 边下边传并校验"
+                } else {
+                    "BT · 按节点获取分块并校验"
+                }
+                .into();
                 // Verified pieces determine progress, restart and publication.
                 // Fetched bytes arrive at chunk granularity even with large pieces.
                 j.bytes = selected.progress(&state);
+                if stats.upload_enabled {
+                    let now_up = state.uploaded_bytes;
+                    if now_up > session_uploaded {
+                        session_uploaded = now_up;
+                        j.uploaded_bytes = base_uploaded.saturating_add(now_up);
+                    }
+                    let (_, up_rate) = up_meter.observe(now, now_up);
+                    j.upload_rate = up_rate;
+                } else {
+                    j.upload_rate = 0.;
+                }
                 if let Some(live) = &state.live {
                     let received = live.snapshot.fetched_bytes;
                     let (delta, rate) = meter.observe(now, received);
@@ -329,6 +396,8 @@ impl Transfer<'_> {
                     unpaid += delta as f64;
                     let bt = j.bt.get_or_insert(*stats);
                     bt.received_bytes = received;
+                    bt.uploaded_bytes = j.uploaded_bytes;
+                    bt.upload_bps = j.upload_rate as u64;
                     bt.connecting_peers = live.snapshot.peer_stats.connecting;
                     if (peer_sample
                         .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1))
@@ -577,6 +646,9 @@ pub(super) async fn run(
     if *stop.borrow() {
         return Ok(());
     }
+    if !selected.partial() && save_seed_cache(db.root(), &j.id, &ready.list.torrent_bytes).is_ok() {
+        j.seed_ready = true;
+    }
     if j.directory {
         tree::publish(db, j, file, &plan, &selected, stop, notify)
     } else if plan.entries.len() != 1 || selected.partial() {
@@ -602,4 +674,369 @@ pub(super) async fn run(
         db.save(j)?;
     }
     Ok(())
+}
+
+fn seed_cache_path(root: &Path, id: &str) -> PathBuf {
+    root.join("seeds").join(format!("{id}.seed"))
+}
+
+pub(crate) fn save_seed_cache(root: &Path, id: &str, torrent_bytes: &[u8]) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || torrent_bytes.is_empty()
+        || torrent_bytes.len() as u64 > TORRENT_MAX
+    {
+        return Err("无效的做种元数据参数".into());
+    }
+    let dir = root.join("seeds");
+    if dir.exists()
+        && fs::symlink_metadata(&dir)
+            .map_err(io)?
+            .file_type()
+            .is_symlink()
+    {
+        return Err("做种缓存目录不可为符号链接".into());
+    }
+    fs::create_dir_all(&dir).map_err(io)?;
+    let sealed = store::crypt(root, torrent_bytes, true)?;
+    let path = seed_cache_path(root, id);
+    if path.exists()
+        && fs::symlink_metadata(&path)
+            .map_err(io)?
+            .file_type()
+            .is_symlink()
+    {
+        return Err("做种缓存文件不可为符号链接".into());
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(io)?;
+    tmp.write_all(&sealed).map_err(io)?;
+    tmp.as_file().sync_all().map_err(io)?;
+    let _ = tmp.persist(&path).map_err(|e| io(e.error))?;
+    Ok(())
+}
+
+fn load_seed_cache(root: &Path, id: &str) -> Result<Vec<u8>> {
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err("任务编号无效".into());
+    }
+    let path = seed_cache_path(root, id);
+    let meta = fs::symlink_metadata(&path)
+        .map_err(|_| "未找到做种元数据（仅本版本完整下载的 BT 任务支持独立做种）")?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > TORRENT_MAX + 4096 {
+        return Err("做种元数据文件无效或已被替换".into());
+    }
+    let sealed = fs::read(&path).map_err(io)?;
+    store::crypt(root, &sealed, false)
+}
+
+fn open_readonly_regular(path: &Path, expected_len: u64) -> Result<fs::File> {
+    let meta = fs::symlink_metadata(path).map_err(|_| "做种文件不存在或已被移除，已停止做种")?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("做种目标不能是符号链接或非常规文件".into());
+    }
+    if meta.len() != expected_len {
+        return Err(format!(
+            "做种文件大小已变更（预期 {expected_len} 字节，实际 {} 字节），已安全拒绝做种",
+            meta.len()
+        ));
+    }
+    fs::OpenOptions::new()
+        .read(true)
+        .write(false)
+        .open(path)
+        .map_err(io)
+}
+
+fn open_readonly_seed_slots(j: &Job, plan: &Layout) -> Result<Vec<storage::SeedFileSlot>> {
+    let real_count = plan.entries.iter().filter(|e| !e.pad).count();
+    if !j.directory {
+        if real_count != 1 {
+            return Err("多文件目录与单文件布局不匹配，无法独立做种".into());
+        }
+        let target = j.target();
+        let mut slots = Vec::with_capacity(plan.entries.len());
+        let mut opened = None;
+        for entry in &plan.entries {
+            if entry.pad {
+                slots.push(storage::SeedFileSlot {
+                    file: None,
+                    len: entry.len,
+                });
+            } else {
+                let file = match opened.take() {
+                    Some(f) => f,
+                    None => Arc::new(open_readonly_regular(&target, entry.len)?),
+                };
+                slots.push(storage::SeedFileSlot {
+                    file: Some(file),
+                    len: entry.len,
+                });
+            }
+        }
+        return Ok(slots);
+    }
+
+    let root_dir = j.target();
+    let root_meta =
+        fs::symlink_metadata(&root_dir).map_err(|_| "做种目录不存在或已被移除，已停止做种")?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err("做种根目录不可为符号链接或非目录".into());
+    }
+    let mut slots = Vec::with_capacity(plan.entries.len());
+    for entry in &plan.entries {
+        if entry.pad {
+            slots.push(storage::SeedFileSlot {
+                file: None,
+                len: entry.len,
+            });
+            continue;
+        }
+        let mut cur = root_dir.clone();
+        if let Some(parent) = entry.name.parent() {
+            for comp in parent.components() {
+                cur.push(comp.as_os_str());
+                let m = fs::symlink_metadata(&cur).map_err(|_| "做种目录子目录缺失，无法做种")?;
+                if m.file_type().is_symlink() || !m.is_dir() {
+                    return Err("做种目录包含符号链接，已安全拒绝".into());
+                }
+            }
+        }
+        cur.push(entry.name.file_name().ok_or("种子文件名无效")?);
+        let file = Arc::new(open_readonly_regular(&cur, entry.len)?);
+        slots.push(storage::SeedFileSlot {
+            file: Some(file),
+            len: entry.len,
+        });
+    }
+    Ok(slots)
+}
+
+pub(super) async fn seed(
+    j: &mut Job,
+    db: &Db,
+    limits: &Limits,
+    stop: &mut watch::Receiver<bool>,
+    notify: &dyn Fn(&Job),
+) -> Result<()> {
+    let raw_torrent = load_seed_cache(db.root(), &j.id)?;
+    let meta = librqbit::torrent_from_bytes(&raw_torrent).map_err(|_| "做种元数据格式无效")?;
+    let info_hash = meta.info_hash.as_string();
+    let plan = layout_from_meta(meta)?;
+    let slots = open_readonly_seed_slots(j, &plan)?;
+    let downloaded_base = plan
+        .entries
+        .iter()
+        .filter(|e| !e.pad)
+        .map(|e| e.len)
+        .sum::<u64>()
+        .max(1);
+    let default_policy = sources::BtPolicy::default();
+    let policy = limits.bt_policy.as_ref().unwrap_or(&default_policy);
+    if !policy.upload_enabled || !j.allow_upload {
+        j.phase = Phase::Done;
+        return Err("尚未开启全局或本任务做种授权".into());
+    }
+    if policy
+        .seeding
+        .ratio_reached(j.uploaded_bytes, downloaded_base)
+        || policy.seeding.duration_reached(j.seeding_seconds)
+    {
+        j.phase = Phase::Done;
+        j.rate = 0.;
+        j.upload_rate = 0.;
+        j.message = "做种已达上限（分享率或时长阈值）".into();
+        db.save(j)?;
+        return Ok(());
+    }
+
+    j.phase = Phase::Checking;
+    j.rate = 0.;
+    j.upload_rate = 0.;
+    j.strategy = "做种 · 正在校验本地只读成品".into();
+    notify(j);
+
+    let ready = tokio::select! {
+        biased;
+        _ = stop.changed() => {
+            j.phase = Phase::Done;
+            db.save(j)?;
+            return Ok(());
+        }
+        res = sources::seed_session(j, &raw_torrent, db, limits, policy, notify) => res?
+    };
+    if let Some(logger) = &limits.logger {
+        logger.record(
+            "SEED",
+            Some(&j.id),
+            &format!(
+                "启动只读做种 listen_port={:?} ratio_limit={} duration_limit_min={}",
+                ready.stats.listen_port,
+                if policy.seeding.ratio_limit_enabled {
+                    policy.seeding.ratio_limit_milli
+                } else {
+                    0
+                },
+                if policy.seeding.duration_limit_enabled {
+                    policy.seeding.duration_limit_minutes
+                } else {
+                    0
+                },
+            ),
+        );
+    }
+
+    let cancel = ready.session.cancellation_token().clone().drop_guard();
+    let storage = storage::ReadOnlyFactory { info_hash, slots };
+    let result = ready
+        .session
+        .add_torrent(
+            AddTorrent::from_bytes(ready.transfer_bytes),
+            Some(AddTorrentOptions {
+                output_folder: Some(j.folder.to_string_lossy().into_owned()),
+                trackers: Some(ready.extra),
+                storage_factory: Some(storage.boxed()),
+                overwrite: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .map_err(|_| "无法初始化只读做种会话")?;
+    let handle = result.into_handle().ok_or("未创建做种任务")?;
+
+    let base_uploaded = j.uploaded_bytes;
+    let base_seconds = j.seeding_seconds;
+    let mut session_uploaded = 0u64;
+    let mut up_meter = metrics::Throughput::new(Instant::now());
+    let mut saved = Instant::now();
+    let mut active_started = None::<Instant>;
+    let mut up_cap = limits.peer_upload_rate();
+    let mut stop_reason: Option<String> = None;
+
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        let state = handle.stats();
+        if state.error.is_some() || matches!(state.state, TorrentStatsState::Error) {
+            ready.session.stop().await;
+            cancel.disarm();
+            j.phase = Phase::Done;
+            j.rate = 0.;
+            j.upload_rate = 0.;
+            j.bt = None;
+            let _ = db.save(j);
+            return Err("只读做种会话异常中止，已保留本地完成文件".into());
+        }
+        let new_up = limits.peer_upload_rate();
+        if new_up != up_cap {
+            ready.session.ratelimits.set_upload_bps(new_up);
+            up_cap = new_up;
+        }
+
+        let now = Instant::now();
+        if matches!(state.state, TorrentStatsState::Initializing { .. }) {
+            up_meter = metrics::Throughput::new(now);
+            j.phase = Phase::Checking;
+            j.strategy = "做种 · 正在校验本地只读成品".into();
+        } else {
+            if !state.finished {
+                ready.session.stop().await;
+                cancel.disarm();
+                j.phase = Phase::Done;
+                j.rate = 0.;
+                j.upload_rate = 0.;
+                j.bt = None;
+                let _ = db.save(j);
+                return Err("磁盘文件校验未通过完整分块检查，已拒绝对外做种".into());
+            }
+            if active_started.is_none() {
+                active_started = Some(now);
+            }
+            if j.phase != Phase::Seeding {
+                j.phase = Phase::Seeding;
+                j.strategy = match ready.stats.listen_port {
+                    Some(p) => format!("BT · 做种中（端口 {p}）"),
+                    None => "BT · 做种中（出站连接）".into(),
+                };
+                db.save(j)?;
+            }
+            let now_up = state.uploaded_bytes;
+            if now_up > session_uploaded {
+                session_uploaded = now_up;
+                j.uploaded_bytes = base_uploaded.saturating_add(now_up);
+            }
+            let (_, up_rate) = up_meter.observe(now, now_up);
+            j.upload_rate = up_rate;
+            if let Some(t0) = active_started {
+                j.seeding_seconds = base_seconds.saturating_add(t0.elapsed().as_secs());
+            }
+            let mut bt = ready.stats;
+            bt.activity = BtActivity::Seeding;
+            bt.uploaded_bytes = j.uploaded_bytes;
+            bt.upload_bps = up_rate as u64;
+            if let Some(live) = &state.live {
+                bt.connected_peers = live.snapshot.peer_stats.live;
+                bt.connecting_peers = live.snapshot.peer_stats.connecting;
+            }
+            j.bt = Some(bt);
+
+            if policy
+                .seeding
+                .ratio_reached(j.uploaded_bytes, downloaded_base)
+            {
+                stop_reason = Some(format!(
+                    "已达到分享率上限（{:.2}×），做种自动停止",
+                    policy.seeding.ratio_limit_milli as f64 / 1000.0
+                ));
+                break;
+            }
+            if policy.seeding.duration_reached(j.seeding_seconds) {
+                stop_reason = Some(format!(
+                    "已达到做种时长上限（{} 分钟），做种自动停止",
+                    policy.seeding.duration_limit_minutes
+                ));
+                break;
+            }
+            if saved.elapsed() >= Duration::from_secs(5) {
+                db.save(j)?;
+                saved = now;
+            }
+        }
+        notify(j);
+        let tick = tokio::time::sleep(Duration::from_millis(500));
+        tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            _ = tick => {}
+        }
+    }
+
+    ready.session.stop().await;
+    cancel.disarm();
+    j.phase = Phase::Done;
+    j.rate = 0.;
+    j.upload_rate = 0.;
+    j.bt = None;
+    if let Some(reason) = stop_reason {
+        if policy.seeding.limit_action == crate::SeedingLimitAction::PauseSeeding {
+            j.message = format!("{reason}（已停顿）");
+        } else {
+            j.message = reason.clone();
+        }
+        if let Some(logger) = &limits.logger {
+            logger.record("SEED", Some(&j.id), &reason);
+        }
+    } else if let Some(logger) = &limits.logger {
+        logger.record(
+            "SEED",
+            Some(&j.id),
+            &format!(
+                "已停止做种 uploaded={} seeding_s={}",
+                j.uploaded_bytes, j.seeding_seconds
+            ),
+        );
+    }
+    db.save(j)
 }

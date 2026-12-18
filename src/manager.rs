@@ -48,6 +48,13 @@ pub enum Command {
         new_password: Option<String>,
     },
     SetWebEnabled(bool),
+    SaveSeeding(Box<crate::SeedingOptions>),
+    SetUploadAllowed {
+        id: String,
+        allowed: bool,
+    },
+    Seed(String),
+    StopSeed(String),
     RefreshRss {
         run_rules: bool,
         allow_disabled_feeds: bool,
@@ -168,6 +175,10 @@ pub(crate) enum Event {
         tokio::sync::oneshot::Sender<Result<serde_json::Value>>,
     ),
     WebRpc(WebControl, tokio::sync::oneshot::Sender<Result<WebStatus>>),
+    SeedingControl(
+        crate::SeedingControl,
+        tokio::sync::oneshot::Sender<Result<crate::SeedingOptions>>,
+    ),
     RssFetched {
         results: Vec<(String, i64, Result<Vec<crate::automation::RssArticle>>)>,
         run_rules: bool,
@@ -306,6 +317,7 @@ impl Service {
         let handle = thread::spawn(move || {
             let _lock = lock;
             let download_limit = settings.active_download_limit();
+            let upload_limit = settings.active_upload_limit();
             let mut state = Manager {
                 db,
                 jobs,
@@ -323,6 +335,7 @@ impl Service {
                 settings,
                 destinations,
                 global: Bucket::new(download_limit.0),
+                upload_global: Bucket::new(0),
                 automation,
                 automation_state,
                 watch_candidates,
@@ -337,8 +350,11 @@ impl Service {
                 events: events.clone(),
                 runtime: mgr_runtime,
                 download_limit,
+                upload_limit,
+                upload_session_kib: 0,
                 waiting: HashMap::new(),
             };
+            let _ = state.refresh_upload_limit();
             if delivery != Delivery::Headless
                 && state.web_profile.options.enabled
                 && let Err(e) = state.start_web_server()
@@ -391,6 +407,7 @@ impl Service {
                             | Command::SaveProfile { .. }
                             | Command::SaveWeb { .. }
                             | Command::SetWebEnabled(..)
+                            | Command::SaveSeeding(..)
                             | Command::Limit(..)
                     )
                 );
@@ -401,6 +418,7 @@ impl Service {
                 let read_only = matches!(
                     &event,
                     Event::Control(Control::List { .. } | Control::Status(_), _)
+                        | Event::SeedingControl(crate::SeedingControl::Get, _)
                 ) && delivery == Delivery::Incremental;
                 let mut created = None;
                 let finished = match &event {
@@ -432,8 +450,10 @@ impl Service {
                         error = e;
                     }
                 }
-                let due =
-                    state.wake_due() | state.wake_automation() | state.refresh_download_limit();
+                let due = state.wake_due()
+                    | state.wake_automation()
+                    | state.refresh_download_limit()
+                    | state.refresh_upload_limit();
                 state.offer_yield();
                 if !due
                     && !state.shutdown
@@ -468,15 +488,29 @@ impl Service {
                         continue;
                     }
                 }
+                let mut spawned = false;
                 while let Some(pos) = state.queue_candidate(None) {
                     let id = state.queue.remove(pos).unwrap();
-                    let _active_bt =
-                        state.workers.values().filter(|w| w.protocol.p2p()).count() + 1;
+                    let _active_bt = state
+                        .workers
+                        .values()
+                        .filter(|w| !w.seeding && w.protocol.p2p())
+                        .count()
+                        + 1;
                     let Some(job) = state.jobs.iter_mut().find(|j| j.id == id) else {
                         continue;
                     };
-                    let selected = if job.host == "demo.ofdown.invalid"
-                        && job.url().as_deref() == Ok(sample::URL)
+                    let is_seeding = job.is_seeding_task();
+                    if is_seeding && (!state.settings.seeding.enabled || !job.allow_upload) {
+                        job.phase = Phase::Done;
+                        job.queue_position = 0;
+                        job.upload_rate = 0.;
+                        let _ = state.db.save(job);
+                        continue;
+                    }
+                    let selected = if is_seeding
+                        || (job.host == "demo.ofdown.invalid"
+                            && job.url().as_deref() == Ok(sample::URL))
                     {
                         cached_client(&mut local, "direct", None, None)
                     } else {
@@ -492,31 +526,57 @@ impl Service {
                     };
                     #[cfg(feature = "bt")]
                     let bt_policy = if job.protocol.p2p() {
-                        Some(crate::engine::bt::sources::BtPolicy {
-                            peer_limit: state.settings.network.effective_bt_peer_limit(_active_bt),
-                            proxy_url: match state.settings.network.bt_proxy_url(&state.credentials)
-                            {
-                                Ok(url) => url,
-                                Err(e) => {
-                                    job.phase = Phase::Problem;
-                                    job.message = e.clone();
-                                    error = state.db.save(job).err().unwrap_or(e);
-                                    continue;
-                                }
-                            },
-                            blocklist_url: state.compiled_blocklist.clone(),
-                            ip_filter: state.ip_filter.clone(),
-                            filter_trackers: state.settings.network.ip_filter_enabled
-                                && state.settings.network.ip_filter_trackers,
-                            socks5h: state.settings.network.bt_proxy == BtProxyMode::Socks5h,
-                        })
+                        let upload_now = job.allow_upload
+                            && (is_seeding || state.settings.seeding.allow_while_downloading);
+                        Some(
+                            crate::engine::bt::sources::BtPolicy {
+                                peer_limit: state
+                                    .settings
+                                    .network
+                                    .effective_bt_peer_limit(_active_bt),
+                                proxy_url: match state
+                                    .settings
+                                    .network
+                                    .bt_proxy_url(&state.credentials)
+                                {
+                                    Ok(url) => url,
+                                    Err(e) => {
+                                        job.phase = if is_seeding {
+                                            Phase::Done
+                                        } else {
+                                            Phase::Problem
+                                        };
+                                        job.message = e.clone();
+                                        error = state.db.save(job).err().unwrap_or(e);
+                                        continue;
+                                    }
+                                },
+                                blocklist_url: state.compiled_blocklist.clone(),
+                                ip_filter: state.ip_filter.clone(),
+                                filter_trackers: state.settings.network.ip_filter_enabled
+                                    && state.settings.network.ip_filter_trackers,
+                                socks5h: state.settings.network.bt_proxy == BtProxyMode::Socks5h,
+                                upload_enabled: false,
+                                listen_port: None,
+                                seeding: crate::SeedingOptions::default(),
+                            }
+                            .with_seeding(
+                                &state.settings.seeding,
+                                upload_now,
+                                job.last_listen_port,
+                            ),
+                        )
                     } else {
                         None
                     };
                     let client = match selected {
                         Ok(client) => client,
                         Err(e) => {
-                            job.phase = Phase::Problem;
+                            job.phase = if is_seeding {
+                                Phase::Done
+                            } else {
+                                Phase::Problem
+                            };
                             job.message = e.clone();
                             error = state.db.save(job).err().unwrap_or(e);
                             continue;
@@ -525,19 +585,28 @@ impl Service {
                     let db = match Db::open(&root) {
                         Ok(db) => db,
                         Err(e) => {
-                            job.phase = Phase::Problem;
+                            job.phase = if is_seeding {
+                                Phase::Done
+                            } else {
+                                Phase::Problem
+                            };
                             job.message = e.clone();
                             error = e;
                             continue;
                         }
                     };
-                    job.phase = Phase::Connecting;
+                    job.phase = if is_seeding {
+                        Phase::Checking
+                    } else {
+                        Phase::Connecting
+                    };
                     job.queue_position = 0;
                     state.logger.record(
                         "TASK",
                         Some(&job.id),
                         &format!(
-                            "开始连接 protocol={:?} source={}",
+                            "开始{} protocol={:?} source={}",
+                            if is_seeding { "做种" } else { "连接" },
                             job.protocol,
                             job.url()
                                 .map(|u| logging::sanitize_source(&u))
@@ -552,6 +621,8 @@ impl Service {
                     let limits = Limits {
                         local: Bucket::new(job.limit_kib),
                         global: state.global.clone(),
+                        upload_local: Bucket::new(job.upload_limit_kib),
+                        upload_global: state.upload_global.clone(),
                         #[cfg(feature = "bt")]
                         bt_queue: Some(bt_queue),
                         #[cfg(feature = "bt")]
@@ -568,9 +639,11 @@ impl Service {
                             yield_signal,
                             protocol: job.protocol,
                             host: job.host.clone(),
-                            probing: job.protocol == Protocol::Magnet,
+                            probing: !is_seeding && job.protocol == Protocol::Magnet,
+                            seeding: is_seeding,
                         },
                     );
+                    spawned = true;
                     let mut j = job.clone();
                     let events = events.clone();
                     let handle = rt.handle().clone();
@@ -591,23 +664,34 @@ impl Service {
                             ))
                         });
                         j.rate = 0.;
+                        j.upload_rate = 0.;
                         j.lanes = 0;
                         j.bt = None;
                         j.bt_can_yield = false;
-                        match result {
-                            Ok(()) if j.phase != Phase::Done => {
-                                j.phase = Phase::Paused;
-                                j.message.clear()
+                        if is_seeding {
+                            j.phase = Phase::Done;
+                            if let Err(e) = result {
+                                j.message = e;
                             }
-                            Err(e) if j.phase != Phase::Done => {
-                                j.phase = Phase::Problem;
-                                j.message = e
+                        } else {
+                            match result {
+                                Ok(()) if j.phase != Phase::Done => {
+                                    j.phase = Phase::Paused;
+                                    j.message.clear()
+                                }
+                                Err(e) if j.phase != Phase::Done => {
+                                    j.phase = Phase::Problem;
+                                    j.message = e
+                                }
+                                Err(e) => j.message = e,
+                                _ => {}
                             }
-                            Err(e) => j.message = e,
-                            _ => {}
                         }
                         let _ = events.send(Event::Finish(Box::new(j)));
                     });
+                }
+                if spawned {
+                    let _ = state.refresh_upload_limit();
                 }
                 if state.shutdown && state.workers.is_empty() {
                     break;
@@ -663,6 +747,7 @@ impl Service {
         let tx = self.tx.clone();
         let auto_tx = self.tx.clone();
         let web_tx = self.tx.clone();
+        let seed_tx = self.tx.clone();
         bridge::listen(
             &self.root,
             accept,
@@ -674,6 +759,9 @@ impl Service {
             },
             move |cmd, reply| {
                 let _ = web_tx.try_send(Event::WebRpc(cmd, reply));
+            },
+            move |cmd, reply| {
+                let _ = seed_tx.try_send(Event::SeedingControl(cmd, reply));
             },
         )
         .map_err(io)
@@ -699,6 +787,13 @@ impl Service {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.tx
             .try_send(Event::WebRpc(cmd, tx))
+            .map_err(|_| "任务管理器忙或已退出")?;
+        rx.await.map_err(|_| "任务管理器已退出")?
+    }
+    pub async fn seeding(&self, cmd: crate::SeedingControl) -> Result<crate::SeedingOptions> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.tx
+            .try_send(Event::SeedingControl(cmd, tx))
             .map_err(|_| "任务管理器忙或已退出")?;
         rx.await.map_err(|_| "任务管理器已退出")?
     }
@@ -805,7 +900,10 @@ struct Manager {
     settings: Settings,
     destinations: Arc<SaveOptions>,
     global: Bucket,
+    upload_global: Bucket,
     download_limit: (u32, bool),
+    upload_limit: (u32, bool),
+    upload_session_kib: u32,
     waiting: HashMap<String, Instant>,
     db: Db,
     jobs: Vec<Job>,
@@ -821,6 +919,7 @@ struct Worker {
     protocol: Protocol,
     host: String,
     probing: bool,
+    seeding: bool,
 }
 
 #[cfg(test)]
@@ -895,6 +994,7 @@ fn queue_limits_and_manual_priority_respect_cooldown() {
         settings: Settings::default(),
         destinations: Arc::default(),
         global: Bucket::new(0),
+        upload_global: Bucket::new(0),
         automation: Default::default(),
         automation_state: Default::default(),
         watch_candidates: Vec::new(),
@@ -913,6 +1013,8 @@ fn queue_limits_and_manual_priority_respect_cooldown() {
             .handle()
             .clone(),
         download_limit: (0, false),
+        upload_limit: (0, false),
+        upload_session_kib: 0,
         waiting: HashMap::new(),
         db,
         jobs: vec![running, queued, http],
@@ -926,6 +1028,7 @@ fn queue_limits_and_manual_priority_respect_cooldown() {
                 protocol: Protocol::Magnet,
                 host: String::new(),
                 probing: false,
+                seeding: false,
             },
         )]),
         shutdown: false,
@@ -1000,18 +1103,25 @@ impl Manager {
                 sha256,
                 single,
                 at,
-            } => self
-                .handle(Event::Input(
-                    Command::Add {
-                        url: input,
-                        folder,
-                        name,
-                        expected: sha256,
-                        single,
-                    }
-                    .at(at),
-                ))?
-                .ok_or("未创建任务")?,
+                seed,
+            } => {
+                let id = self
+                    .handle(Event::Input(
+                        Command::Add {
+                            url: input,
+                            folder,
+                            name,
+                            expected: sha256,
+                            single,
+                        }
+                        .at(at),
+                    ))?
+                    .ok_or("未创建任务")?;
+                if seed {
+                    self.set_upload_allowed(&id, true)?;
+                }
+                id
+            }
             Control::AddBt {
                 input,
                 folder,
@@ -1021,20 +1131,27 @@ impl Manager {
                 public,
                 paused,
                 at,
-            } => self
-                .handle(Event::Input(
-                    Command::AddBt {
-                        url: input,
-                        folder,
-                        name,
-                        expected: sha256,
-                        selection,
-                        public,
-                        paused,
-                    }
-                    .at(at),
-                ))?
-                .ok_or("未创建任务")?,
+                seed,
+            } => {
+                let id = self
+                    .handle(Event::Input(
+                        Command::AddBt {
+                            url: input,
+                            folder,
+                            name,
+                            expected: sha256,
+                            selection,
+                            public,
+                            paused,
+                        }
+                        .at(at),
+                    ))?
+                    .ok_or("未创建任务")?;
+                if seed {
+                    self.set_upload_allowed(&id, true)?;
+                }
+                id
+            }
             Control::AddHttp {
                 input,
                 folder,
@@ -1060,23 +1177,52 @@ impl Manager {
                 self.update_positions();
                 id
             }
+            Control::SetUploadAllowed { id, allowed } => {
+                self.handle(Event::Input(Command::SetUploadAllowed {
+                    id: id.clone(),
+                    allowed,
+                }))?;
+                id
+            }
+            Control::Seed(id) => {
+                self.handle(Event::Input(Command::Seed(id.clone())))?;
+                id
+            }
+            Control::StopSeed(id) => {
+                self.handle(Event::Input(Command::StopSeed(id.clone())))?;
+                id
+            }
             Control::Pause(ref id) | Control::Resume(ref id) => {
                 let j = self.jobs.iter().find(|j| j.id == *id).ok_or("未找到任务")?;
                 let pause = matches!(cmd, Control::Pause(_));
-                match (pause, j.phase) {
-                    (
-                        true,
-                        Phase::Running
-                        | Phase::Queued
-                        | Phase::Connecting
-                        | Phase::RetryWait
-                        | Phase::Scheduled,
-                    ) if !j.needs_restart() => (),
-                    (false, Phase::Paused | Phase::Problem) => (),
-                    _ => return Err("该状态无法安全执行此操作".into()),
+                if j.is_seeding_task() {
+                    if pause
+                        && matches!(
+                            j.phase,
+                            Phase::Seeding | Phase::Queued | Phase::Checking | Phase::Connecting
+                        )
+                    {
+                        self.handle(Event::Input(Command::StopSeed(id.clone())))?;
+                        id.clone()
+                    } else {
+                        return Err("已完成任务请使用做种控制命令".into());
+                    }
+                } else {
+                    match (pause, j.phase) {
+                        (
+                            true,
+                            Phase::Running
+                            | Phase::Queued
+                            | Phase::Connecting
+                            | Phase::RetryWait
+                            | Phase::Scheduled,
+                        ) if !j.needs_restart() => (),
+                        (false, Phase::Paused | Phase::Problem) => (),
+                        _ => return Err("该状态无法安全执行此操作".into()),
+                    }
+                    self.handle(Event::Input(Command::Toggle(id.clone())))?;
+                    id.clone()
                 }
-                self.handle(Event::Input(Command::Toggle(id.clone())))?;
-                id.clone()
             }
         };
         self.jobs
@@ -1115,14 +1261,7 @@ impl Manager {
         }
     }
     fn queue_candidate(&self, freed: Option<&str>) -> Option<usize> {
-        if self.shutdown
-            || self.queue.is_empty()
-            || self
-                .workers
-                .len()
-                .saturating_sub(usize::from(freed.is_some()))
-                >= self.settings.concurrent as usize
-        {
+        if self.shutdown || self.queue.is_empty() {
             return None;
         }
         let active = self
@@ -1131,22 +1270,37 @@ impl Manager {
             .filter(|(id, _)| freed != Some(id.as_str()))
             .map(|(_, worker)| worker)
             .collect::<Vec<_>>();
-        let bt = active.iter().filter(|w| w.protocol.p2p()).count();
-        let probes = active.iter().filter(|w| w.probing).count();
+        let dl_total = active.iter().filter(|w| !w.seeding).count();
+        let dl_bt = active
+            .iter()
+            .filter(|w| !w.seeding && w.protocol.p2p())
+            .count();
+        let probes = active.iter().filter(|w| !w.seeding && w.probing).count();
+        let active_seeds = active.iter().filter(|w| w.seeding).count();
         let options = self.settings.queue;
         self.queue.iter().position(|id| {
             let Some(job) = self.jobs.iter().find(|j| j.id == *id) else {
                 return true;
             };
-            if job.protocol.p2p() {
-                (options.bt_jobs == 0 || bt < options.bt_jobs as usize)
-                    && (job.protocol != Protocol::Magnet || probes < options.magnet_probes as usize)
+            if job.is_seeding_task() {
+                self.settings.seeding.enabled
+                    && job.allow_upload
+                    && active_seeds < self.settings.seeding.max_active_seeds as usize
             } else {
-                active
-                    .iter()
-                    .filter(|w| !w.protocol.p2p() && w.host == job.host)
-                    .count()
-                    < 2
+                if dl_total >= self.settings.concurrent as usize {
+                    return false;
+                }
+                if job.protocol.p2p() {
+                    (options.bt_jobs == 0 || dl_bt < options.bt_jobs as usize)
+                        && (job.protocol != Protocol::Magnet
+                            || probes < options.magnet_probes as usize)
+                } else {
+                    active
+                        .iter()
+                        .filter(|w| !w.seeding && !w.protocol.p2p() && w.host == job.host)
+                        .count()
+                        < 2
+                }
             }
         })
     }
@@ -1197,6 +1351,194 @@ impl Manager {
         }
         self.download_limit = active;
         true
+    }
+    fn active_upload_session_kib(&self, active_upload_limit_kib: u32) -> u32 {
+        if active_upload_limit_kib == 0 || !self.settings.seeding.enabled {
+            return 0;
+        }
+        let active_uploaders = self
+            .jobs
+            .iter()
+            .filter(|j| {
+                self.workers.get(&j.id).is_some_and(|w| {
+                    j.allow_upload && (w.seeding || self.settings.seeding.allow_while_downloading)
+                })
+            })
+            .count();
+        if active_uploaders <= 1 {
+            active_upload_limit_kib
+        } else {
+            crate::SeedingOptions::per_session_upload_bps(active_upload_limit_kib, active_uploaders)
+                .map(|n| (n.get() / 1024).max(4))
+                .unwrap_or(0)
+        }
+    }
+    fn refresh_upload_limit(&mut self) -> bool {
+        let active = self.settings.active_upload_limit();
+        let desired_kib = self.active_upload_session_kib(active.0);
+        let changed = active != self.upload_limit || self.upload_session_kib != desired_kib;
+        if self.upload_session_kib != desired_kib {
+            self.upload_global.change(desired_kib);
+            self.upload_session_kib = desired_kib;
+        }
+        self.upload_limit = active;
+        changed
+    }
+    fn find_or_load_job_index(&mut self, id: &str) -> Result<usize> {
+        if let Some(pos) = self.jobs.iter().position(|j| j.id == id) {
+            return Ok(pos);
+        }
+        if let Some(job) = self.db.get(id) {
+            self.jobs.push(job);
+            return Ok(self.jobs.len() - 1);
+        }
+        Err("未找到任务".into())
+    }
+    fn set_upload_allowed(&mut self, id: &str, allowed: bool) -> Result<()> {
+        let idx = self.find_or_load_job_index(id)?;
+        if !self.jobs[idx].protocol.p2p() {
+            return Err("仅 BT / 磁力任务支持设置上传与做种权限".into());
+        }
+        let mut updated = self.jobs[idx].clone();
+        updated.allow_upload = allowed;
+        self.db.save(&updated)?;
+        self.jobs[idx] = updated;
+        self.logger.record(
+            "SEED",
+            Some(id),
+            &format!("更新任务上传权限 allow_upload={allowed}"),
+        );
+        if !allowed
+            && (self.workers.get(id).is_some_and(|w| w.seeding)
+                || (self.jobs[idx].is_seeding_task() && self.jobs[idx].phase == Phase::Queued))
+        {
+            self.stop_seeding(id)?;
+        }
+        let _ = self.refresh_upload_limit();
+        Ok(())
+    }
+    fn start_seeding(&mut self, id: &str) -> Result<()> {
+        if !self.settings.seeding.enabled {
+            return Err("请先在「设置 -> BT 与磁力 -> 做种设置」中启用做种与上传开关".into());
+        }
+        let idx = self.find_or_load_job_index(id)?;
+        let job = &self.jobs[idx];
+        if !job.protocol.p2p() {
+            return Err("仅 BT / 磁力任务支持做种".into());
+        }
+        if job.completed_at.is_none() {
+            return Err("任务尚未下载完成，无法启动只读做种".into());
+        }
+        if !job.seed_ready {
+            return Err("该任务为部分选文件或旧版历史记录，缺少完整种子做种缓存".into());
+        }
+        if self.workers.get(id).is_some_and(|w| w.seeding) || self.queue.iter().any(|x| x == id) {
+            return Ok(());
+        }
+        if job.phase != Phase::Done {
+            return Err("当前任务状态无法启动做种".into());
+        }
+        let mut updated = job.clone();
+        updated.allow_upload = true;
+        updated.phase = Phase::Queued;
+        updated.rate = 0.;
+        updated.upload_rate = 0.;
+        updated.message.clear();
+        self.db.save(&updated)?;
+        self.jobs[idx] = updated;
+        self.queue.push_back(id.to_owned());
+        self.logger.record("SEED", Some(id), "手动加入做种队列");
+        Ok(())
+    }
+    fn stop_seeding(&mut self, id: &str) -> Result<()> {
+        let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) else {
+            return Err("未找到任务".into());
+        };
+        if let Some(worker) = self.workers.get(id) {
+            if !worker.seeding {
+                return Err("该任务当前并非独立做种状态".into());
+            }
+            job.phase = Phase::Pausing;
+            job.rate = 0.;
+            job.upload_rate = 0.;
+            job.bt = None;
+            let _ = worker.stop.send(true);
+            return Ok(());
+        }
+        if job.is_seeding_task() && job.phase == Phase::Queued {
+            self.queue.retain(|x| x != id);
+            job.queue_position = 0;
+            job.phase = Phase::Done;
+            job.rate = 0.;
+            job.upload_rate = 0.;
+            job.message = "已停止做种".into();
+            self.db.save(job)?;
+            return Ok(());
+        }
+        if job.is_seeding_task() && matches!(job.phase, Phase::Done | Phase::Pausing) {
+            return Ok(());
+        }
+        Err("该任务当前未在做种".into())
+    }
+    fn save_seeding_options(
+        &mut self,
+        opts: crate::SeedingOptions,
+    ) -> Result<crate::SeedingOptions> {
+        opts.validate()?;
+        let mut updated = self.settings.clone();
+        updated.seeding = opts;
+        self.db.configure(updated.clone(), &self.proxy)?;
+        self.settings = updated;
+        self.reconcile_seeding()?;
+        self.logger.record(
+            "SEED",
+            None,
+            &format!(
+                "保存做种设置 enabled={} while_dl={} after_finish={} up_kib={} alt_up_kib={} max_seeds={} listen={} port={}",
+                self.settings.seeding.enabled,
+                self.settings.seeding.allow_while_downloading,
+                self.settings.seeding.seed_after_finish,
+                self.settings.seeding.global_upload_kib,
+                self.settings.seeding.alternate_upload_kib,
+                self.settings.seeding.max_active_seeds,
+                self.settings.seeding.listen_enabled,
+                self.settings.seeding.listen_port,
+            ),
+        );
+        Ok(self.settings.seeding.clone())
+    }
+    fn reconcile_seeding(&mut self) -> Result<()> {
+        if !self.settings.seeding.enabled {
+            let queued_seeds: Vec<String> = self
+                .jobs
+                .iter()
+                .filter(|j| j.is_seeding_task() && j.phase == Phase::Queued)
+                .map(|j| j.id.clone())
+                .collect();
+            for id in queued_seeds {
+                self.queue.retain(|x| x != &id);
+                if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+                    job.queue_position = 0;
+                    job.phase = Phase::Done;
+                    job.upload_rate = 0.;
+                    job.message = "已关闭全局做种，自动停止做种".into();
+                    self.db.save(job)?;
+                }
+            }
+            for job in &mut self.jobs {
+                if let Some(worker) = self.workers.get(&job.id)
+                    && worker.seeding
+                {
+                    job.phase = Phase::Pausing;
+                    job.rate = 0.;
+                    job.upload_rate = 0.;
+                    job.bt = None;
+                    let _ = worker.stop.send(true);
+                }
+            }
+        }
+        let _ = self.refresh_upload_limit();
+        Ok(())
     }
     fn next_wake(&self) -> Option<Duration> {
         if self.shutdown {
@@ -1656,6 +1998,7 @@ impl Manager {
                 if !matches!(
                     j.phase,
                     Phase::Running
+                        | Phase::Seeding
                         | Phase::Queued
                         | Phase::Connecting
                         | Phase::RetryWait
@@ -1664,7 +2007,11 @@ impl Manager {
                 {
                     return Err("当前状态不可暂停".into());
                 }
-                self.handle(Event::Input(Command::Toggle(id.clone())))?;
+                if j.is_seeding_task() {
+                    self.handle(Event::Input(Command::StopSeed(id.clone())))?;
+                } else {
+                    self.handle(Event::Input(Command::Toggle(id.clone())))?;
+                }
                 Ok(serde_json::json!({ "ok": true, "id": id }))
             }
             WebCommand::Resume(id) => {
@@ -1784,6 +2131,15 @@ impl Manager {
                     let _ = reply.send(res);
                 }
             }
+            Event::SeedingControl(cmd, reply) => {
+                let res = match cmd {
+                    crate::SeedingControl::Get => Ok(self.settings.seeding.clone()),
+                    crate::SeedingControl::Save(opts) => self.save_seeding_options(*opts),
+                };
+                if !reply.is_closed() {
+                    let _ = reply.send(res);
+                }
+            }
             Event::Input(Command::SaveWeb {
                 options,
                 new_password,
@@ -1795,6 +2151,18 @@ impl Manager {
             }
             Event::Input(Command::SetWebEnabled(enabled)) => {
                 self.handle_web_rpc(WebControl::SetEnabled(enabled))?;
+            }
+            Event::Input(Command::SaveSeeding(opts)) => {
+                self.save_seeding_options(*opts)?;
+            }
+            Event::Input(Command::SetUploadAllowed { id, allowed }) => {
+                self.set_upload_allowed(&id, allowed)?;
+            }
+            Event::Input(Command::Seed(id)) => {
+                self.start_seeding(&id)?;
+            }
+            Event::Input(Command::StopSeed(id)) => {
+                self.stop_seeding(&id)?;
             }
             Event::RssFetched {
                 results,
@@ -1983,6 +2351,7 @@ impl Manager {
                 self.settings = settings;
                 self.extra.change(self.settings.range_limit);
                 self.client = None;
+                self.reconcile_seeding()?;
             }
             Event::Input(Command::ReloadIpFilter {
                 enabled,
@@ -2088,6 +2457,7 @@ impl Manager {
                     self.destinations = Arc::new(paths);
                 }
                 self.extra.change(self.settings.range_limit);
+                self.reconcile_seeding()?;
                 self.logger.record(
                     "SETTINGS",
                     None,
@@ -2167,7 +2537,21 @@ impl Manager {
                     let _ = worker.stop.send(true);
                 }
                 for j in &mut self.jobs {
-                    if matches!(j.phase, Phase::Queued | Phase::RetryWait) {
+                    if j.is_seeding_task()
+                        && matches!(
+                            j.phase,
+                            Phase::Queued
+                                | Phase::Connecting
+                                | Phase::Checking
+                                | Phase::Seeding
+                                | Phase::Pausing
+                        )
+                    {
+                        j.phase = Phase::Done;
+                        j.queue_position = 0;
+                        j.upload_rate = 0.;
+                        self.db.save(j)?;
+                    } else if matches!(j.phase, Phase::Queued | Phase::RetryWait) {
                         j.phase = Phase::Paused;
                         self.db.save(j)?
                     }
@@ -2334,8 +2718,25 @@ impl Manager {
                 if let Some(worker) = self.workers.get(&id) {
                     job.phase = Phase::Pausing;
                     job.rate = 0.;
+                    job.upload_rate = 0.;
                     job.bt = None;
                     let _ = worker.stop.send(true);
+                } else if job.is_seeding_task()
+                    && matches!(
+                        job.phase,
+                        Phase::Queued | Phase::RetryWait | Phase::Scheduled
+                    )
+                {
+                    job.start_at = None;
+                    job.queue_position = 0;
+                    self.waiting.remove(&id);
+                    self.queue.retain(|x| *x != id);
+                    job.phase = Phase::Done;
+                    job.yielded = false;
+                    job.remaining = 0;
+                    job.upload_rate = 0.;
+                    job.message = "已停止做种".into();
+                    self.db.save(job)?;
                 } else if matches!(
                     job.phase,
                     Phase::Queued | Phase::RetryWait | Phase::Scheduled
@@ -2362,10 +2763,18 @@ impl Manager {
                 }
             }
             Event::Input(Command::Remove(id)) => {
-                if self.workers.contains_key(&id) {
-                    return Err("请先暂停下载".into());
+                if let Some(worker) = self.workers.get(&id) {
+                    return Err(if worker.seeding {
+                        "请先停止做种"
+                    } else {
+                        "请先暂停下载"
+                    }
+                    .into());
                 }
                 if let Some(job) = self.jobs.iter().find(|j| j.id == id) {
+                    if job.is_seeding_task() && job.phase == Phase::Queued {
+                        return Err("请先停止做种".into());
+                    }
                     let done = job.phase == Phase::Done;
                     engine::clean(job)?;
                     self.db.remove(&id)?;
@@ -2378,7 +2787,7 @@ impl Manager {
                 }
             }
             Event::Progress(j) => {
-                if matches!(j.phase, Phase::Checking | Phase::Running)
+                if matches!(j.phase, Phase::Checking | Phase::Running | Phase::Seeding)
                     && let Some(worker) = self.workers.get_mut(&j.id)
                 {
                     worker.probing = false;
@@ -2387,47 +2796,79 @@ impl Manager {
                     && job.phase != Phase::Pausing
                 {
                     let limit = job.limit_kib;
+                    let upload_limit = job.upload_limit_kib;
+                    let allow_upload = job.allow_upload;
                     *job = *j;
                     job.limit_kib = limit;
+                    job.upload_limit_kib = upload_limit;
+                    job.allow_upload = allow_upload;
                 }
             }
             Event::Finish(j) => {
-                self.workers.remove(&j.id);
+                let finished_worker = self.workers.remove(&j.id);
+                let mut auto_seed_id = None;
                 if let Some(job) = self.jobs.iter_mut().find(|x| x.id == j.id) {
                     let limit = job.limit_kib;
+                    let upload_limit = job.upload_limit_kib;
+                    let allow_upload = job.allow_upload;
                     let pausing = job.phase == Phase::Pausing;
                     *job = *j;
                     job.limit_kib = limit;
-                    if job.yielded {
-                        if job.phase == Phase::Paused && !self.shutdown && !pausing {
-                            let delay = [5, 15, 30, 60][usize::from(job.yield_count.min(3))];
-                            job.yield_count = job.yield_count.saturating_add(1);
-                            job.phase = Phase::RetryWait;
-                            job.remaining = delay;
-                            job.message = "BT 传输已让出并发位置，分块进度已保存".into();
-                            self.waiting.insert(
-                                job.id.clone(),
-                                Instant::now() + Duration::from_secs(delay),
-                            );
-                        } else {
-                            job.yielded = false;
+                    job.upload_limit_kib = upload_limit;
+                    job.allow_upload = allow_upload;
+                    let finished_seeding = finished_worker.as_ref().is_some_and(|w| w.seeding);
+                    if finished_seeding {
+                        job.phase = Phase::Done;
+                        job.rate = 0.;
+                        job.upload_rate = 0.;
+                        job.bt = None;
+                    } else {
+                        if job.yielded {
+                            if job.phase == Phase::Paused && !self.shutdown && !pausing {
+                                let delay = [5, 15, 30, 60][usize::from(job.yield_count.min(3))];
+                                job.yield_count = job.yield_count.saturating_add(1);
+                                job.phase = Phase::RetryWait;
+                                job.remaining = delay;
+                                job.message = "BT 传输已让出并发位置，分块进度已保存".into();
+                                self.waiting.insert(
+                                    job.id.clone(),
+                                    Instant::now() + Duration::from_secs(delay),
+                                );
+                            } else {
+                                job.yielded = false;
+                            }
                         }
-                    }
-                    if job.phase == Phase::Problem
-                        && let Some(minimum) = job.retry_after
-                        && !job.needs_restart()
-                        && !job.eof
-                    {
-                        if self.shutdown || pausing {
-                            job.phase = Phase::Paused;
-                        } else if job.attempts < self.settings.retries {
-                            let delay = [2, 5, 15, 30, 60][job.attempts as usize].max(minimum);
-                            job.attempts += 1;
-                            job.phase = Phase::RetryWait;
-                            self.waiting.insert(
-                                job.id.clone(),
-                                Instant::now() + Duration::from_secs(delay),
-                            );
+                        if job.phase == Phase::Problem
+                            && let Some(minimum) = job.retry_after
+                            && !job.needs_restart()
+                            && !job.eof
+                        {
+                            if self.shutdown || pausing {
+                                job.phase = Phase::Paused;
+                            } else if job.attempts < self.settings.retries {
+                                let delay = [2, 5, 15, 30, 60][job.attempts as usize].max(minimum);
+                                job.attempts += 1;
+                                job.phase = Phase::RetryWait;
+                                self.waiting.insert(
+                                    job.id.clone(),
+                                    Instant::now() + Duration::from_secs(delay),
+                                );
+                            }
+                        }
+                        if job.phase == Phase::Done
+                            && job.is_seeding_task()
+                            && self.settings.seeding.enabled
+                            && self.settings.seeding.seed_after_finish
+                            && job.allow_upload
+                            && !self.shutdown
+                            && !pausing
+                        {
+                            job.phase = Phase::Queued;
+                            job.rate = 0.;
+                            job.upload_rate = 0.;
+                            job.queue_position = 0;
+                            job.message = "下载完成，自动转入只读做种队列".into();
+                            auto_seed_id = Some(job.id.clone());
                         }
                     }
                     self.db.save(job)?;
@@ -2435,11 +2876,15 @@ impl Manager {
                         "FINISH",
                         Some(&job.id),
                         &format!(
-                            "结束状态={:?} bytes={} msg={}",
-                            job.phase, job.bytes, job.message
+                            "结束状态={:?} bytes={} uploaded={} msg={}",
+                            job.phase, job.bytes, job.uploaded_bytes, job.message
                         ),
                     );
                 }
+                if let Some(id) = auto_seed_id {
+                    self.queue.push_back(id);
+                }
+                let _ = self.refresh_upload_limit();
             }
         }
         Ok(None)

@@ -2,6 +2,7 @@ mod advanced_settings;
 mod automation;
 mod discovery;
 mod preferences;
+mod seeding_settings;
 mod torrent;
 mod transfer_settings;
 mod web_settings;
@@ -69,8 +70,10 @@ fn source_hint(ui: &App, raw: &str) {
 
 fn task(j: &Job) -> Task {
     let done = j.phase == Phase::Done;
+    let seeding_active = j.phase == Phase::Seeding || (j.is_seeding_task() && !done);
+    let done_like = done || j.is_seeding_task();
     let units = j.total.is_none() && j.units_total > 0;
-    let ratio = if done {
+    let ratio = if done_like {
         1.
     } else if units {
         j.units_done as f32 / j.units_total as f32
@@ -79,25 +82,43 @@ fn task(j: &Job) -> Task {
             .filter(|t| *t != 0)
             .map_or(0., |n| j.bytes as f32 / n as f32)
     };
-    let percent = if done || j.total.is_some() || units {
+    let percent = if done_like || j.total.is_some() || units {
         format!("{}%", (ratio * 100.) as i32)
     } else {
         "—".into()
     };
-    let speed = if j.rate > 0. {
+    let up_speed = if j.upload_rate > 0. {
+        format!("↑ {}/s", size(j.upload_rate as u64))
+    } else {
+        String::new()
+    };
+    let speed = if j.phase == Phase::Seeding {
+        if up_speed.is_empty() {
+            "↑ 0 B/s".into()
+        } else {
+            up_speed.clone()
+        }
+    } else if j.rate > 0. {
         format!("{}/s", size(j.rate as u64))
     } else {
         String::new()
     };
-    let bt = j.bt.filter(|_| j.phase == Phase::Running);
-    let state = match bt {
-        Some(p) if p.activity == ofdown::BtActivity::Connecting && j.rate <= 0. => "连接节点",
-        Some(p) if j.rate <= 0. && p.connected_peers == 0 => "寻找节点",
-        Some(_) if j.rate <= 0. => "等待数据",
-        _ if j.yielded && j.phase == Phase::RetryWait => "让位等待",
-        _ => j.phase.label(),
+    let bt =
+        j.bt.filter(|_| matches!(j.phase, Phase::Running | Phase::Seeding));
+    let state = if j.phase == Phase::Seeding {
+        "做种中"
+    } else {
+        match bt {
+            Some(p) if p.activity == ofdown::BtActivity::Connecting && j.rate <= 0. => "连接节点",
+            Some(p) if j.rate <= 0. && p.connected_peers == 0 => "寻找节点",
+            Some(_) if j.rate <= 0. => "等待数据",
+            _ if j.yielded && j.phase == Phase::RetryWait => "让位等待",
+            _ => j.phase.label(),
+        }
     };
-    let eta = if j.queue_position > 0 {
+    let eta = if j.phase == Phase::Seeding {
+        format!("已传 {}", size(j.uploaded_bytes))
+    } else if j.queue_position > 0 {
         format!("队列第 {} 位", j.queue_position)
     } else if j.yielded && j.phase == Phase::RetryWait {
         format!("{} 秒后重新排队", j.remaining)
@@ -121,24 +142,32 @@ fn task(j: &Job) -> Task {
     } else {
         String::new()
     };
-    let bytes = if units && !done {
+    let bytes = if units && !done_like {
         format!("{} · {}/{} 段", size(j.bytes), j.units_done, j.units_total)
     } else if let Some(total) = j.total
-        && !done
+        && !done_like
     {
         format!("{} / {}", size(j.bytes), size(total))
     } else {
         size(j.bytes)
     };
-    let action = match j.phase {
-        Phase::Done => "定位",
-        Phase::Problem | Phase::Paused if j.needs_restart() => "新建",
-        Phase::Problem => "重试",
-        Phase::Paused => "继续",
-        Phase::Checking | Phase::Publishing | Phase::Pausing => "",
-        _ => "暂停",
+    let action = if j.is_seeding_task() && !done {
+        if j.phase == Phase::Pausing {
+            ""
+        } else {
+            "停止做种"
+        }
+    } else {
+        match j.phase {
+            Phase::Done => "定位",
+            Phase::Problem | Phase::Paused if j.needs_restart() => "新建",
+            Phase::Problem => "重试",
+            Phase::Paused => "继续",
+            Phase::Checking | Phase::Publishing | Phase::Pausing => "",
+            _ => "暂停",
+        }
     };
-    let resume = if done {
+    let resume = if done_like {
         "—"
     } else if j.needs_restart() {
         "需要新建"
@@ -150,19 +179,25 @@ fn task(j: &Job) -> Task {
         "不可安全续传"
     };
     let check = if j.expected.is_empty() {
-        if done {
+        if done_like {
             "复制摘要"
         } else {
             "未提供校验值"
         }
-    } else if done {
+    } else if done_like {
         "已通过 · 复制"
     } else if j.phase == Phase::Problem && j.message.contains("SHA-256") {
         "不匹配 · 复制"
     } else {
         "待校验"
     };
-    let mut note = if j.phase == Phase::RetryWait && j.yielded {
+    let mut note = if j.phase == Phase::Seeding {
+        format!(
+            "只读成品做种中（累计上传 {} · 耗时 {} 分），不改动本地文件，禁用 UPnP 映射。",
+            size(j.uploaded_bytes),
+            j.seeding_seconds / 60
+        )
+    } else if j.phase == Phase::RetryWait && j.yielded {
         format!(
             "{}。可从任务菜单优先下载，或暂停以取消自动恢复。",
             j.message
@@ -178,6 +213,12 @@ fn task(j: &Job) -> Task {
         "来源不支持安全续传，中断后需要新建下载。".into()
     } else if done && j.directory {
         "目录已保存。SHA-256 对应种子中的完整字节流，含填充数据。".into()
+    } else if done && j.uploaded_bytes > 0 {
+        format!(
+            "已完成（累计做种上传 {} · {} 分）。点击保存位置可打开目录。",
+            size(j.uploaded_bytes),
+            j.seeding_seconds / 60
+        )
     } else if done {
         "点击保存位置可打开目录，点击 SHA-256 可复制结果。".into()
     } else if j.phase == Phase::Scheduled {
@@ -248,7 +289,7 @@ fn task(j: &Job) -> Task {
                 }
             })
     };
-    let caption = if j.total.is_none() && j.bytes == 0 && !done {
+    let caption = if j.total.is_none() && j.bytes == 0 && !done_like {
         format!("{scheme}  ·  {kind}")
     } else if j.protocol == Protocol::Http {
         bytes.clone()
@@ -256,6 +297,10 @@ fn task(j: &Job) -> Task {
         format!("{scheme}  ·  {bytes}")
     };
     Task {
+        bt: j.protocol.p2p(),
+        allow_upload: j.allow_upload,
+        can_seed: j.is_seeding_task(),
+        seeding: seeding_active,
         caption: caption.into(),
         peers: bt
             .map(|p| format!("{} 活跃 · {} 已连接", p.active_peers, p.connected_peers))
@@ -292,7 +337,13 @@ fn task(j: &Job) -> Task {
         .into(),
         key: j.id.clone().into(),
         name: j.name.clone().into(),
-        host: if bt.is_some() && !speed.is_empty() {
+        host: if j.phase == Phase::Seeding {
+            if up_speed.is_empty() {
+                "做种待命  ·  只读".into()
+            } else {
+                format!("上传速度  ·  {up_speed}").into()
+            }
+        } else if bt.is_some() && !speed.is_empty() {
             format!("接收速度  ·  {speed}").into()
         } else if j.host == "demo.ofdown.invalid" {
             "本地示例 · 16 MiB".into()
@@ -381,19 +432,35 @@ impl View {
     }
     fn summary(&self, ui: &App) {
         let mut rate = 0.;
+        let mut up_rate = 0.;
         let mut active = 0;
+        let mut seeds = 0;
         for j in &self.jobs {
             if j.phase == Phase::Running {
                 rate += j.rate;
+                up_rate += j.upload_rate;
                 active += 1;
+            } else if j.phase == Phase::Seeding {
+                up_rate += j.upload_rate;
+                seeds += 1;
             }
         }
         ui.set_summary(
-            format!(
-                "↓  {}/s        {} 个任务正在传输",
-                size(rate as u64),
-                active
-            )
+            if seeds > 0 || up_rate > 0. {
+                format!(
+                    "↓  {}/s   ↑  {}/s        {} 下载 · {} 做种",
+                    size(rate as u64),
+                    size(up_rate as u64),
+                    active,
+                    seeds
+                )
+            } else {
+                format!(
+                    "↓  {}/s        {} 个任务正在传输",
+                    size(rate as u64),
+                    active
+                )
+            }
             .into(),
         );
     }
@@ -614,6 +681,7 @@ impl View {
                 transfer_settings::load(ui, &self.settings);
                 preferences::load(ui, self.settings.desktop, &self.destinations);
                 advanced_settings::load(ui, self);
+                seeding_settings::load(ui, &self.settings.seeding);
                 ui.set_single(self.settings.single);
                 ui.set_warning("".into());
                 ui.set_busy(false);
@@ -676,6 +744,13 @@ impl View {
                                 return;
                             }
                         };
+                    let seeding = match seeding_settings::read(ui) {
+                        Ok(values) => values,
+                        Err(e) => {
+                            ui.set_warning(e.into());
+                            return;
+                        }
+                    };
                     let settings = Settings {
                         categorize: ui.get_categorize(),
                         notify: ui.get_notify(),
@@ -690,6 +765,7 @@ impl View {
                         desktop,
                         logging,
                         network,
+                        seeding,
                     };
                     if let Err(e) = settings.clone().validate() {
                         ui.set_section(0);
@@ -1009,6 +1085,16 @@ impl View {
                 match cmd {
                     "priority" => service.send(Command::Prioritize(j.id)),
                     "switch-mode" => service.send(Command::SetSingle(j.id, !j.single)),
+                    "toggle-upload" => {
+                        service.send(Command::SetUploadAllowed {
+                            id: j.id,
+                            allowed: !j.allow_upload,
+                        });
+                    }
+                    "seed-start" => service.send(Command::Seed(j.id)),
+                    "act" if j.is_seeding_task() && j.phase != Phase::Done => {
+                        service.send(Command::StopSeed(j.id));
+                    }
                     "magnet-sources" if j.can_change_magnet_sources() => {
                         if j.public_magnet {
                             service.send(Command::SetPublicMagnet(j.id, false));
@@ -1364,13 +1450,21 @@ pub fn run() -> Result<(), String> {
             {
                 tray_icon.get_or_init(|| tray(&ui));
             }
-            let prevent_sleep = snap.settings.desktop.prevent_sleep
+            let dl_sleep = snap.settings.desktop.prevent_sleep
                 && snap.jobs.iter().any(|j| {
-                    matches!(
-                        j.phase,
-                        Phase::Connecting | Phase::Running | Phase::Checking | Phase::Publishing
-                    )
+                    !j.is_seeding_task()
+                        && matches!(
+                            j.phase,
+                            Phase::Connecting
+                                | Phase::Running
+                                | Phase::Checking
+                                | Phase::Publishing
+                        )
                 });
+            let seed_sleep = snap.settings.seeding.enabled
+                && snap.settings.seeding.prevent_sleep_while_seeding
+                && snap.jobs.iter().any(|j| j.phase == Phase::Seeding);
+            let prevent_sleep = dl_sleep || seed_sleep;
             if !v.awake.update(prevent_sleep) && snap.saved {
                 ui.set_info("系统未授予防休眠请求".into());
             }

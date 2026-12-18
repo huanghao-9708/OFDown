@@ -41,7 +41,10 @@ pub(crate) fn file_id(file: &fs::File) -> Result<String> {
 }
 
 pub fn clean(j: &Job) -> Result<()> {
-    if j.phase != Phase::Done && j.part().try_exists().map_err(io)? {
+    if j.completed_at.is_none()
+        && !matches!(j.phase, Phase::Done | Phase::Seeding)
+        && j.part().try_exists().map_err(io)?
+    {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
             DELETE, FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,

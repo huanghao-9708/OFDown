@@ -380,6 +380,7 @@ impl Db {
         self.0
             .execute("DELETE FROM tasks WHERE id=?1", [id])
             .map_err(db_err)?;
+        clean_seed_cache(&self.1, id);
         Ok(())
     }
     pub fn load(&self) -> Result<Vec<Job>> {
@@ -405,6 +406,16 @@ impl Db {
                     .is_some_and(|t| t > chrono::Utc::now().timestamp())
             {
                 jobs.push(job);
+                continue;
+            }
+            if job.phase == Phase::Seeding || (job.phase.group() == 1 && job.is_seeding_task()) {
+                job.phase = Phase::Done;
+                job.rate = 0.;
+                job.upload_rate = 0.;
+                job.queue_position = 0;
+                job.bt = None;
+                job.message = "上次做种未正常退出，已恢复完成状态".into();
+                recovered.push(job);
                 continue;
             }
             if job.phase.group() == 1 {
@@ -503,7 +514,20 @@ impl Db {
             )
             .map_err(db_err)?;
         }
-        tx.commit().map_err(db_err)
+        tx.commit().map_err(db_err)?;
+        for id in ids {
+            clean_seed_cache(&self.1, id);
+        }
+        Ok(())
+    }
+}
+
+fn clean_seed_cache(root: &Path, id: &str) {
+    if !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        let _ = fs::remove_file(root.join("seeds").join(format!("{id}.seed")));
     }
 }
 

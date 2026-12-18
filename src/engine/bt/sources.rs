@@ -14,6 +14,9 @@ pub(crate) struct BtPolicy {
     pub ip_filter: IpFilterSet,
     pub filter_trackers: bool,
     pub socks5h: bool,
+    pub upload_enabled: bool,
+    pub listen_port: Option<u16>,
+    pub seeding: crate::SeedingOptions,
 }
 
 impl Default for BtPolicy {
@@ -25,6 +28,9 @@ impl Default for BtPolicy {
             ip_filter: IpFilterSet::default(),
             filter_trackers: false,
             socks5h: false,
+            upload_enabled: false,
+            listen_port: None,
+            seeding: crate::SeedingOptions::default(),
         }
     }
 }
@@ -55,7 +61,24 @@ impl BtPolicy {
             ip_filter,
             filter_trackers: net.ip_filter_enabled && net.ip_filter_trackers,
             socks5h: net.bt_proxy == crate::BtProxyMode::Socks5h,
+            upload_enabled: false,
+            listen_port: None,
+            seeding: crate::SeedingOptions::default(),
         })
+    }
+
+    pub fn with_seeding(
+        mut self,
+        seeding: &crate::SeedingOptions,
+        upload_enabled: bool,
+        last_listen_port: Option<u16>,
+    ) -> Self {
+        let proxied = self.proxy_url.is_some();
+        let active = seeding.enabled && upload_enabled;
+        self.upload_enabled = active;
+        self.listen_port = seeding.effective_listen_port(proxied, active, last_listen_port);
+        self.seeding = seeding.clone();
+        self
     }
 
     pub async fn allows_tracker(&self, raw: &str) -> bool {
@@ -280,6 +303,7 @@ fn dht(mode: Dht, private: Option<bool>, confirmed: bool, fallback: bool) -> boo
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn session(
     folder: &Path,
     limits: &Limits,
@@ -287,8 +311,21 @@ async fn session(
     local: bool,
     extra: &[String],
     policy: &BtPolicy,
+    upload_active: bool,
+    listen_port: Option<u16>,
 ) -> Result<Arc<Session>> {
     let force_proxied = policy.proxy_url.is_some();
+    let listen = if !force_proxied && upload_active {
+        listen_port.map(|port| librqbit::ListenerOptions {
+            mode: librqbit::ListenerMode::TcpOnly,
+            listen_addr: SocketAddr::from(([0, 0, 0, 0], port)),
+            // 始终禁用 UPnP 自动外网映射，端口安全策略明确留作人为控制
+            enable_upnp_port_forwarding: false,
+            ..Default::default()
+        })
+    } else {
+        None
+    };
     Session::new_with_opts(
         folder.to_owned(),
         SessionOptions {
@@ -296,11 +333,11 @@ async fn session(
                 persistence: None,
                 ..Default::default()
             }),
-            disable_upload: true,
+            disable_upload: !upload_active,
             disable_local_service_discovery: force_proxied || !local,
             persistence: None,
             peer_limit: Some(policy.peer_limit),
-            listen: None,
+            listen,
             blocklist_url: policy.blocklist_url.clone(),
             connect: policy
                 .proxy_url
@@ -313,13 +350,13 @@ async fn session(
             trackers: extra.iter().filter_map(|t| Url::parse(t).ok()).collect(),
             ratelimits: librqbit::limits::LimitsConfig {
                 download_bps: limits.peer_rate(),
-                upload_bps: None,
+                upload_bps: upload_active.then(|| limits.peer_upload_rate()).flatten(),
             },
             ..Default::default()
         },
     )
     .await
-    .map_err(|_| "无法初始化 BT 引擎（请检查 BT 代理与 IP 过滤配置）".into())
+    .map_err(|_| "无法初始化 BT 引擎（请检查监听端口占用、BT 代理或 IP 过滤配置）".into())
 }
 
 async fn update(
@@ -360,6 +397,84 @@ pub(super) struct Ready {
     pub peers: Vec<SocketAddr>,
     pub extra: Vec<String>,
     pub stats: BtStats,
+}
+
+pub(super) struct SeedReady {
+    pub session: Arc<Session>,
+    pub transfer_bytes: bytes::Bytes,
+    pub extra: Vec<String>,
+    pub stats: BtStats,
+}
+
+pub(super) async fn seed_session(
+    j: &mut Job,
+    raw_torrent: &[u8],
+    db: &Db,
+    limits: &Limits,
+    policy: &BtPolicy,
+    notify: &dyn Fn(&Job),
+) -> Result<SeedReady> {
+    if !policy.upload_enabled || !j.allow_upload {
+        return Err("尚未授予全局或当前任务做种上传权限".into());
+    }
+    let source = Source::torrent(raw_torrent.to_vec())?;
+    let is_private = source.private.unwrap_or(false);
+    let proxied = policy.proxy_url.is_some();
+    let kept_original = source.filtered_trackers(policy).await;
+    let mut p = db.discovery()?;
+    let extra = if is_private {
+        Vec::new()
+    } else {
+        p = update(db, j, notify, p).await?;
+        filter_extras(&p, &source.trackers, policy).await
+    };
+    let use_dht = !proxied && !is_private && p.dht != discovery::Dht::Off;
+    let use_local = !proxied && !is_private && p.local;
+
+    let mut allowed = kept_original.clone();
+    allowed.extend(extra.iter().cloned());
+    if proxied && allowed.is_empty() {
+        return Err("已启用 BT 代理，做种任务缺少可用的 HTTP(S) Tracker".into());
+    }
+    let transfer_bytes = if proxied || (policy.filter_trackers && !policy.ip_filter.is_empty()) {
+        bytes::Bytes::from(rewrite_torrent_trackers(raw_torrent, &allowed)?)
+    } else {
+        bytes::Bytes::from(raw_torrent.to_vec())
+    };
+    let client = session(
+        &j.folder,
+        limits,
+        use_dht,
+        use_local,
+        &[],
+        policy,
+        true,
+        policy.listen_port,
+    )
+    .await?;
+    let actual_port = client.listen_addr().map(|a| a.port());
+    if let Some(port) = actual_port {
+        j.last_listen_port = Some(port);
+    }
+    let stats = BtStats {
+        private: is_private,
+        dht: client.get_dht().is_some(),
+        local_discovery: use_local,
+        original_trackers: kept_original.len() as u32,
+        extra_trackers: extra.len() as u32,
+        update_failed: !is_private && p.subscribe && p.update_failed(),
+        proxied,
+        upload_enabled: true,
+        listen_port: actual_port,
+        uploaded_bytes: j.uploaded_bytes,
+        ..Default::default()
+    };
+    Ok(SeedReady {
+        session: client,
+        transfer_bytes,
+        extra,
+        stats,
+    })
 }
 
 async fn filter_extras(
@@ -422,7 +537,10 @@ pub(super) async fn resolve(
     }
     .into();
     notify(j);
-    let mut client = session(&j.folder, limits, use_dht, local, &initial, policy).await?;
+    let mut client = session(
+        &j.folder, limits, use_dht, local, &initial, policy, false, None,
+    )
+    .await?;
     // A cancelled metadata request has no storage handles to flush.
     let guard = client.cancellation_token().clone().drop_guard();
     let list = metadata(&client, add, &peers, &j.folder).await?;
@@ -443,11 +561,21 @@ pub(super) async fn resolve(
     }
     let actual_dht = !proxied && dht(p.dht, Some(is_private), confirmed, fallback);
     let actual_local = !proxied && !is_private && p.local;
-    if actual_dht != use_dht || actual_local != local {
-        // Once privacy is known a previously restricted magnet may opt in
-        // to public-only DHT and passive local discovery.
+    let upload_now = policy.upload_enabled && j.allow_upload;
+    if actual_dht != use_dht || actual_local != local || upload_now {
+        // 确定隐私标记后按策略切换正式传输会话（默认禁用上传，仅明确授权时开启边下边传与可选监听）
         drop(guard);
-        client = session(&j.folder, limits, actual_dht, actual_local, &[], policy).await?;
+        client = session(
+            &j.folder,
+            limits,
+            actual_dht,
+            actual_local,
+            &[],
+            policy,
+            upload_now,
+            upload_now.then_some(policy.listen_port).flatten(),
+        )
+        .await?;
     } else {
         guard.disarm();
     }
@@ -477,6 +605,10 @@ pub(super) async fn resolve(
     } else {
         list.torrent_bytes.clone()
     };
+    let actual_port = client.listen_addr().map(|a| a.port());
+    if let Some(port) = actual_port {
+        j.last_listen_port = Some(port);
+    }
     let stats = BtStats {
         private: is_private,
         dht: client.get_dht().is_some(),
@@ -485,6 +617,9 @@ pub(super) async fn resolve(
         extra_trackers: (initial.len() + extra.len()) as u32,
         update_failed: !is_private && p.subscribe && p.update_failed(),
         proxied,
+        upload_enabled: upload_now,
+        listen_port: actual_port,
+        uploaded_bytes: j.uploaded_bytes,
         ..Default::default()
     };
     Ok(Ready {
@@ -558,11 +693,13 @@ pub(super) async fn preview(root: &Path, source: Source, public: bool) -> Result
     let limits = Limits {
         global: crate::limits::Bucket::new(0),
         local: crate::limits::Bucket::new(0),
+        upload_global: crate::limits::Bucket::new(0),
+        upload_local: crate::limits::Bucket::new(0),
         bt_queue: None,
         bt_policy: Some(policy.clone()),
         logger: None,
     };
-    let client = session(&folder, &limits, dht, local, &extra, &policy).await?;
+    let client = session(&folder, &limits, dht, local, &extra, &policy, false, None).await?;
     let _cancel = client.cancellation_token().clone().drop_guard();
     let list = metadata(&client, add, &source.peers, &folder).await?;
     if public && list.info.info().private {

@@ -1,6 +1,7 @@
 import { ListView, ScrollView, AboutSlint, Palette } from "std-widgets.slint";
 
 export struct Task {
+    bt: bool, allow-upload: bool, can-seed: bool, seeding: bool,
     change-magnet: bool, public-magnet: bool,
     transfer: string, manual: bool, limit: string, http: bool, when: string, kind: string, queued: bool, prioritize: bool,
     key: string, name: string, host: string, place: string,
@@ -245,6 +246,22 @@ export component App inherits Window {
     in-out property <bool> log-prune-old;
     in-out property <string> log-retain-value;
     in-out property <int> log-retain-unit;
+    in-out property <bool> seeding-enabled;
+    in-out property <bool> seeding-while-dl;
+    in-out property <bool> seeding-after-finish;
+    in-out property <string> seeding-upload-kib;
+    in-out property <string> seeding-alt-upload-kib;
+    in-out property <string> seeding-max-seeds;
+    in-out property <string> seeding-slow-kib;
+    in-out property <bool> seeding-ratio-on;
+    in-out property <string> seeding-ratio;
+    in-out property <bool> seeding-duration-on;
+    in-out property <string> seeding-duration-min;
+    in-out property <int> seeding-limit-action;
+    in-out property <bool> seeding-prevent-sleep;
+    in-out property <bool> seeding-listen-on;
+    in-out property <string> seeding-listen-port;
+    in-out property <int> seeding-port-mode;
     in-out property <int> section;
     in property <bool> bt-enabled;
     in-out property <bool> public-magnet;
@@ -583,7 +600,24 @@ export component App inherits Window {
             Rectangle {
                 x: 21px; width: parent.width - 42px;
                 Label { y: 26px; height: 24px; text: "任务详情"; font-size: 16px; font-weight: 600; }
-                if !root.current.change-magnet && (!root.current.http || (root.current.group != 2 && root.current.group != 3)): Hint { y: 26px; height: 24px; horizontal-alignment: right; text: root.current.transfer; }
+                if !root.current.change-magnet && (!root.current.http || (root.current.group != 2 && root.current.group != 3)) && !(root.current.bt && (root.current.group != 4 || root.current.can-seed)): Hint { y: 26px; height: 24px; horizontal-alignment: right; text: root.current.transfer; }
+                if root.current.bt && !root.current.change-magnet && root.current.group != 4 && !root.current.seeding: Btn {
+                    x: parent.width - 124px; y: 22px; width: 124px; height: 32px;
+                    label: root.current.allow-upload ? "允许上传 · 开" : "允许上传 · 关";
+                    outline: true; primary: root.current.allow-upload; enabled: root.free;
+                    clicked => { root.execute("toggle-upload", root.current.key); }
+                }
+                if root.current.bt && root.current.seeding: Btn {
+                    x: parent.width - 124px; y: 22px; width: 124px; height: 32px;
+                    label: "正在做种 · 仅上传";
+                    outline: true; primary: true; enabled: false;
+                }
+                if root.current.bt && root.current.group == 4 && root.current.can-seed: Btn {
+                    x: parent.width - 124px; y: 22px; width: 124px; height: 32px;
+                    label: "开始做种";
+                    outline: true; enabled: root.free;
+                    clicked => { root.execute("seed-start", root.current.key); }
+                }
                 if root.current.change-magnet: Btn {
                     x: parent.width - 124px; y:22px; width:124px; height:32px;
                     label:root.current.public-magnet?"提前找源 · 开":"提前找源 · 关";
@@ -1094,7 +1128,7 @@ export component App inherits Window {
                     if root.modal==3: Rectangle {
                         for name[i] in ["下载","代理","BT 与磁力","在线列表"]: Btn {
                             x:104px + 91px*i; y:24px; height:32px; width:87px;
-                            label:name; primary:root.section==i || (i==0 && ((root.section>=4 && root.section<=8) || root.section==11)) || (i==1 && root.section==9) || (i==2 && root.section==10); outline:true;
+                            label:name; primary:root.section==i || (i==0 && ((root.section>=4 && root.section<=8) || root.section==11)) || (i==1 && root.section==9) || (i==2 && (root.section==10 || root.section==12)); outline:true;
                             enabled:!root.busy && !root.refreshing && (i<2 || root.bt-enabled);
                             clicked=>{root.section=i;root.warning="";}
                         }
@@ -1281,10 +1315,45 @@ export component App inherits Window {
                         Hint { y:235px; height:26px; horizontal-alignment:right; text:"每行一条，最多 32 条"; }
                         TrackerList { y:269px; height:99px; value <=> root.manual-trackers; enabled:!root.busy;
                             hint:"支持 HTTP、HTTPS 和带端口的 UDP 地址"; }
-                        Hint { y:376px; width:root.warning==""?324px:parent.width; height:42px; wrap:word-wrap;
-                            text:root.warning!="" ? root.warning : "仅给公开任务补充来源。保存后对新建或恢复的任务生效。"; }
+                        Hint { y:376px; width:root.warning==""?222px:parent.width; height:42px; wrap:word-wrap;
+                            text:root.warning!="" ? root.warning : "仅给公开任务补充来源。保存后对新启动或恢复的任务生效。"; }
+                        if root.warning=="": Btn { x:parent.width - 232px; y:379px; width:96px; height:32px; label:"做种设置 ›"; outline:true; enabled:!root.busy;
+                            clicked=>{root.section=12;root.warning="";} }
                         if root.warning=="": Btn { x:parent.width - 130px; y:379px; width:130px; height:32px; label:"连接与过滤 ›"; outline:true; enabled:!root.busy;
                             clicked=>{root.section=10;root.warning="";} }
+                    }
+                    if root.modal==3 && root.section==12: Rectangle {
+                        Preference { x:0; y:66px; label:"允许 BT 做种与分块上传（默认关闭）"; checked <=> root.seeding-enabled; enabled:!root.busy; }
+                        Preference { x:0; y:106px; width:222px; label:"边下边传"; checked <=> root.seeding-while-dl; enabled:root.seeding-enabled && !root.busy; }
+                        Preference { x:242px; y:106px; width:222px; label:"完成后自动只读做种"; checked <=> root.seeding-after-finish; enabled:root.seeding-enabled && !root.busy; }
+                        Hint { x:0; y:148px; width:148px; height:20px; text:"常规上传 KiB/s (0不限)"; }
+                        Field { x:0; y:170px; width:148px; value <=> root.seeding-upload-kib; hint:"0"; enabled:root.seeding-enabled && !root.busy; }
+                        Hint { x:158px; y:148px; width:148px; height:20px; text:"备用上传 KiB/s"; }
+                        Field { x:158px; y:170px; width:148px; value <=> root.seeding-alt-upload-kib; hint:"0"; enabled:root.seeding-enabled && !root.busy; }
+                        Hint { x:316px; y:148px; width:148px; height:20px; text:"并发做种上限 (1–10)"; }
+                        Field { x:316px; y:170px; width:148px; value <=> root.seeding-max-seeds; hint:"2"; enabled:root.seeding-enabled && !root.busy; }
+                        Preference { x:0; y:214px; width:152px; label:"分享率上限"; checked <=> root.seeding-ratio-on; enabled:root.seeding-enabled && !root.busy; }
+                        Field { x:158px; y:216px; width:64px; height:36px; value <=> root.seeding-ratio; hint:"2.00"; enabled:root.seeding-enabled && root.seeding-ratio-on && !root.busy; }
+                        Preference { x:242px; y:214px; width:152px; label:"做种时长"; checked <=> root.seeding-duration-on; enabled:root.seeding-enabled && !root.busy; }
+                        Field { x:400px; y:216px; width:64px; height:36px; value <=> root.seeding-duration-min; hint:"分钟"; enabled:root.seeding-enabled && root.seeding-duration-on && !root.busy; }
+                        Hint { x:0; y:260px; width:140px; height:32px; text:"上传慢速阈值 KiB/s"; }
+                        Field { x:146px; y:258px; width:76px; height:36px; value <=> root.seeding-slow-kib; hint:"10"; enabled:root.seeding-enabled && !root.busy; }
+                        Preference { x:242px; y:256px; width:222px; label:"做种时防止睡眠"; checked <=> root.seeding-prevent-sleep; enabled:root.seeding-enabled && !root.busy; }
+                        Preference { x:0; y:298px; width:152px; label:"监听端口"; checked <=> root.seeding-listen-on; enabled:root.seeding-enabled && !root.busy; }
+                        Field { x:158px; y:300px; width:64px; height:36px; value <=> root.seeding-listen-port; hint:"6881"; enabled:root.seeding-enabled && root.seeding-listen-on && root.seeding-port-mode==0 && !root.busy; }
+                        for mode[i] in ["固定","随机","每次换"]: Btn {
+                            x:242px + i*75px; y:302px; width:72px; height:32px; outline:true; label:mode;
+                            primary:root.seeding-port-mode==i; enabled:root.seeding-enabled && root.seeding-listen-on && !root.busy;
+                            clicked=>{root.seeding-port-mode=i;}
+                        }
+                        Hint { x:0; y:342px; width:86px; height:30px; text:"达标后动作"; }
+                        for act[i] in ["停种","停顿"]: Btn {
+                            x:90px + i*68px; y:342px; width:62px; height:30px; outline:true; label:act;
+                            primary:root.seeding-limit-action==i; enabled:root.seeding-enabled && !root.busy;
+                            clicked=>{root.seeding-limit-action=i;}
+                        }
+                        Hint { x:242px; y:342px; width:222px; height:30px; text:"只读成品模式 · 禁用 UPnP 映射"; }
+                        Hint { y:376px; height:42px; wrap:word-wrap; text:root.warning!=""?root.warning:"默认零上传；启用 BT 代理时强制禁用入站监听防泄露。内置 Tracker 与底层上传槽/缓冲及淘汰策略沿用安全默认。"; }
                     }
                     if root.modal==3 && root.section==10: Rectangle {
                         Preference { x:0; y:70px; width:332px; label:"限制全局 BT 最大连接数"; checked <=> root.bt-global-limit-on; enabled:!root.busy; }
@@ -1399,7 +1468,7 @@ export component App inherits Window {
                     if root.modal!=9 && root.modal!=10 && root.modal!=11 && root.modal!=12 && root.modal!=13 && root.modal!=14: Btn { x: parent.width - 235px; y: parent.height - 62px; width: 89px; label: "返回"; enabled: !root.free && !root.busy;
                         clicked => {
                             if root.modal==3 && root.section>=4 {
-                                root.section = root.section==9 ? 1 : root.section==10 ? 2 : root.section==11 ? 7 : 0;
+                                root.section = root.section==9 ? 1 : (root.section==10 || root.section==12) ? 2 : root.section==11 ? 7 : 0;
                                 root.warning="";
                             } else { root.modal=0; }
                         } }

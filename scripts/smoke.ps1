@@ -12,7 +12,7 @@ try {
     $proc = Start-Process -FilePath (Resolve-Path (Join-Path $target 'release/ofdown.exe')) -PassThru -WindowStyle Hidden -RedirectStandardError "$out/error.log"
     $null = $proc.Handle
     if (!$proc.WaitForExit(90000)) { throw "UI test timed out. Check $out" }
-    if ($null -eq $proc.ExitCode -or $proc.ExitCode -ne 0 -or !(Test-Path "$out/mixed-dark.png") -or !(Test-Path "$out/about.png") -or !(Test-Path "$out/bt-proxy.png") -or !(Test-Path "$out/bt-connections-filter.png") -or !(Test-Path "$out/diagnostics-log.png") -or !(Test-Path "$out/rss-feeds.png") -or !(Test-Path "$out/rss-rules.png") -or !(Test-Path "$out/watch-folders.png") -or !(Test-Path "$out/web-general.png") -or !(Test-Path "$out/web-security.png") -or (Test-Path "$out/error.png")) {
+    if ($null -eq $proc.ExitCode -or $proc.ExitCode -ne 0 -or !(Test-Path "$out/mixed-dark.png") -or !(Test-Path "$out/about.png") -or !(Test-Path "$out/bt-proxy.png") -or !(Test-Path "$out/bt-connections-filter.png") -or !(Test-Path "$out/diagnostics-log.png") -or !(Test-Path "$out/rss-feeds.png") -or !(Test-Path "$out/rss-rules.png") -or !(Test-Path "$out/watch-folders.png") -or !(Test-Path "$out/web-general.png") -or !(Test-Path "$out/web-security.png") -or !(Test-Path "$out/seeding-settings.png") -or (Test-Path "$out/error.png")) {
         throw "UI test failed. Check $out"
     }
     $stream = [IO.File]::OpenRead("$out/OFDown-Sample.bin")

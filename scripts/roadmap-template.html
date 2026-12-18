@@ -98,12 +98,12 @@ dialog form{display:flex;align-items:center;justify-content:space-between;margin
 <body>
 <header><div class="top">
 <div class="brand"><svg aria-hidden="true" width="30" height="30" viewBox="0 0 30 30"><path d="M15 5v15M8 14l7 7 7-7M7 25h16" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>OFDown</div>
-<span class="muted">迭代路线</span><span class="version">1.8.0</span>
+<span class="muted">迭代路线</span><span class="version">1.9.0</span>
 <button id="export" title="导出当前筛选的设置">导出 CSV ↓</button>
 </div></header>
 <div class="layout">
 <aside>
-<div class="eyebrow">实施顺序　/　8 个阶段 + 1 个候选</div>
+<div class="eyebrow">实施顺序　/　9 个阶段 · 全量交付</div>
 <nav id="rail" aria-label="按阶段查看"></nav>
 <select id="stage" aria-label="选择阶段"></select>
 <p class="foot">P0 核心下载　 P1 日常效率<br>P2 条件增强　 P3 独立候选</p>
@@ -264,6 +264,10 @@ function displayStage(s){
     }
     if(s.key==="S08"){
       for (const [title,uri] of Object.entries(data.web)) screenshot(title,uri);
+      return;
+    }
+    if(s.key==="S09"){
+      for (const [title,uri] of Object.entries(data.seeding)) screenshot(title,uri);
       return;
     }
     if(s.key!=="S01")return;

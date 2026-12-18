@@ -1,5 +1,42 @@
 # OFDown 验证报告
 
+## 00　1.9.0 可选的做种与上传
+
+在本地隔离环境中分别验证：全局做种开关及单任务上传权限默认严格关闭，默认模式下载与完成后始终 `disable_upload = true` 且未开启入站监听端口（请求独立做种显式拒绝）；在同时开启全局 `SeedingOptions` 与单任务授权的回环双实例对传测试中，实例 A 完成后自动以 `ReadOnlyFactory` / `ReadOnlyPieces` 只读句柄映射成品并在随机受控端口做种，在移除原始初始种源后由保持默认禁传策略的实例 B 仅通过实例 A 监听端口拉取全量分块并校验 SHA-256 一致，实例 A 精确触发 `1.00x`（千分比 `1000`）分享率上限自动优雅停种回到 `Phase::Done`、释放监听端口且盘上只读成品字节分毫不改；同步验证了常规/备用上传限速时段切换、启用 BT 代理强制禁用入站端口防本机真实 IP 泄漏、部分选文件任务不产生 `.seed` 缓存且禁止独立做种、磁盘成品被外部篡改长度后拒绝启动做种且不删文件、`ReadOnlyPieces::pwrite_all` 显式报错拒写、做种中断崩溃重启后安全恢复 `Phase::Done`、删除完成记录仅清理 `seeds/<id>.seed` 而保留成品，以及 `ofdown-cli seeding-config` / `download --seed` / `seed` / `stop-seed` / `allow-upload` 全链路通过；确认路由器 UPnP 映射已禁止，内置 Tracker 服务端（`XD-09.15..09.16`）与引擎底层槽位/发送缓冲/淘汰算法（`XD-04.10..04.13`、`XD-09.25..09.29`、`XD-09.36..09.37`）沿用默认并在界面明示。
+
+Windows 在 `1.9.0` 最终定稿代码上已完成：`cargo fmt --check`、全特性与仅 BT 双配置 `cargo clippy -D warnings`、`--release` 全量 Rust 回归 `119` 项通过（38 项核心单测 + 4 项桌面单测 + 76 项集成测试含 `tests/seeding.rs` 5 项 + `recovery_matrix` 100 次异常退出矩阵 `[14, 12, 14, 10, 9, 16, 13, 12]`；跳过 `public_https`、`compare_sample` 与 `hundred_thousand_tasks` 3 项可选/大样本忽略项）、浏览器扩展（10/10）与系统注册脚本（1/1）；`smoke.ps1` 跑通 63 步交互并产出 50 张截图（`seeding-settings.png` 与 `bt-settings.png` 均经视觉复核无文字截断或按钮重叠）。`OFDown-1.9.0-Windows-x64.zip`（`17,262,370` 字节）与 `OFDown-1.9.0-Windows-x64.msi`（`13,774,848` 字节）均核对 28 项载荷文件，`test_archive.py`、`test_bt_release.py --previous dist/OFDown-1.8.0-Windows-x64`（自 `1.8.0` 暂停于 4,194,304 字节的任务在 `1.9.0` 原编号续传完成并复现 7.514 秒停发恢复，SHA-256 均为 `f1b564c9...ab15d8`）与 `roadmap.py --check` / `source.py` 全部通过。本机未安装 `playwright-core` / `marked` 且未做 Linux / macOS 交叉构建，故未执行 `tests/roadmap.cjs`、`tests/review.cjs`、`doc/v1/review.html` 离线重建及外部平台包构建。
+
+同环境连续 3 轮性能与资源中位对照（`dist/OFDown-1.8.0-Windows-x64` → `dist/OFDown-1.9.0-Windows-x64`）：
+
+| 测试项 | 1.8.0 实测 | 1.9.0 实测 | 关键说明 |
+|---|---:|---:|---|
+| `multi-http`（10 × 4 MiB） | 1.0522 s / CPU 0.2812 s / 497 writes | 1.2195 s / CPU 0.2656 s / 495 writes | 峰值工作集 15.802 MB，失败 0 |
+| `small-http`（60 × 32 KiB） | 5.7918 s / CPU 0.5938 s / 1876 writes / 5.374 MB | 6.7132 s / CPU 0.5469 s / 1876 writes / 5.374 MB | 峰值工作集 14.647 MB，失败 0 |
+| `mixed-bt`（多文件 BT） | 1.9238 s / CPU 0.2656 s / 608 reads / 826 writes | 1.932 s / CPU 0.3438 s / 608 reads / 827 writes | 峰值工作集 16.79 MB，失败 0 |
+| 桌面 `benchmark.py`（3 轮中位） | 启动 108.4 ms；空闲 [31.318, 8.163] MB；10 任务峰值 [41.464, 15.708] MB | 启动 94.9 ms；空闲 [31.216, 8.167] MB；10 任务峰值 [41.497, 15.593] MB | **空闲 CPU 0.0%**，完成后回落 [37.794, 12.292] MB |
+
+```powershell
+cargo fmt --check
+cargo clippy --locked --release --all-features --all-targets -- -D warnings
+cargo clippy --locked --release --no-default-features --features bt --all-targets -- -D warnings
+cargo test --release --locked --lib -- --test-threads=1
+cargo test --release --locked --tests -- --test-threads=1
+cargo test --release --locked --lib engine::recovery_tests::recovery_matrix -- --ignored --nocapture
+.\scripts\smoke.ps1
+.\scripts\package.ps1
+python -B tests/test_archive.py dist/OFDown-1.9.0-Windows-x64.zip --bt-selection --http-connections
+python -B tests/test_bt_release.py dist/OFDown-1.9.0-Windows-x64 --previous dist/OFDown-1.8.0-Windows-x64
+python -B scripts/perf_io.py dist/OFDown-1.9.0-Windows-x64 --rounds 3
+python -B scripts/benchmark.py dist/OFDown-1.9.0-Windows-x64 --rounds 3
+node --test tests/browser.cjs
+python -B tests/test_registration.py
+python -B scripts/roadmap.py --check
+python -B scripts/source.py
+```
+
+![桌面端「做种设置」与单任务上传权限控制](../demo/seeding-settings.png)
+![桌面端「BT 与磁力」新增做种设置入口](../demo/bt-settings.png)
+
 ## 00　1.8.0 可选的 Web 管理
 
 在本地隔离环境中分别验证：Web 管理默认关闭且仅限 `127.0.0.1:8080`，未设置 8 位以上强密码禁止通过任何入口启用，密码使用 120,000 轮 `PBKDF2-HMAC-SHA256` 加盐派生后与设置同存于 SQLite 加密表 `settings id=8`，停用配置或主服务退出即刻关闭套接字并可立即重绑定端口；实测 HTTP 响应注入 `X-Frame-Options: DENY`、CSP `frame-ancestors 'none'`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`Cache-Control: no-store` 及合法自定义头（拒绝覆盖 20 项受保护响应头），拦截非白名单 `Host` 头（HTTP 403）、缺 `X-OFDown-CSRF` 或跨源 `Origin`（HTTP 403）及连续错误登录触发 IP 封禁（HTTP 429）；验证了 `bypass_localhost`/`bypass_subnet_auth` 严格基于内核 TCP 真实对端 IP（伪造 `X-Forwarded-For` / `X-Real-IP` 无效返回 401）、受控默认目录加入任务（拒绝 `file://` 并隐藏服务端完整目录）、离线生成 P-256 X.509 v3 PEM 证书链的 `rustls` HTTPS 握手及 `Secure; HttpOnly; SameSite=Strict` Cookie，以及 `ofdown-cli web status|enable|disable|set-password -|config` 命令行闭环；确认 UPnP 外网映射已禁用，外部 Web UI 目录与 DDNS 评估暂缓并在界面明示。

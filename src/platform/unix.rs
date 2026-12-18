@@ -51,7 +51,10 @@ pub(crate) fn open_part(job: &Job, new: bool) -> Result<fs::File> {
 }
 
 pub(crate) fn clean(job: &Job) -> Result<()> {
-    if job.phase != Phase::Done && job.part().try_exists().map_err(io)? {
+    if job.completed_at.is_none()
+        && !matches!(job.phase, Phase::Done | Phase::Seeding)
+        && job.part().try_exists().map_err(io)?
+    {
         let f = open_part(job, false)?;
         if Some(file_id(&f)?) != job.file_id {
             return Err("临时文件已被替换，未删除任何内容".into());

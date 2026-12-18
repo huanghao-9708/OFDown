@@ -161,8 +161,15 @@ const { chromium } = require("playwright-core");
       await fit();
       await stage("S09");
       assert.equal(await count(),28);
+      assert.match(await page.textContent("#status"),/1\.9\.0/);
+      assert.equal(await page.locator("#screens .screenshot").count(),1);
+      for(const button of await page.locator("#screens .screenshot").all()){
+        await button.click();
+        await page.locator("#preview img").evaluate(img=>img.decode());
+        await page.keyboard.press("Escape");
+      }
       await fit();
-      console.log("Stage selection, summary, 21 images, filters, trace, CSV and layout OK",width);
+      console.log("Stage selection, summary, 22 images, filters, trace, CSV and layout OK",width);
     }
     assert.deepEqual(errors,[]);
   } finally {await browser.close();}

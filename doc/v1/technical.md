@@ -1,6 +1,6 @@
 # OFDown 1.1 技术文档
 
-**实现基线 1.8.0 · Rust 2024**
+**实现基线 1.9.0 · Rust 2024**
 
 本文描述仓库当前代码。产品范围见[产品文档](product.md)，交互规范见[设计文档](design.md)，构建产物与测试环境见[验证报告](verification.md)。
 
@@ -36,6 +36,7 @@ Slint 桌面       CLI 本地命令       浏览器扩展       CLI 远程命令
 | `src/network.rs`、`src/logging.rs` | 代理凭据加密、BT 连接预算、IP/Tracker 过滤、出口绑定与脱敏日志 | 密码不入明文配置/状态/日志；BT 开代理强制禁用直连发现；日志默认关闭并剥离令牌/IP/私密路径 |
 | `src/automation.rs`、`src/desktop/automation.rs` | RSS/Atom 安全抓取解析、线性规则与智能剧集引擎、规则 JSON 导入导出与监控目录去重 | 使用 `roxmltree` 禁 DTD/XXE、`regex` 防 ReDoS；禁 `file://` 与命令注入；复用全局 HTTP 代理客户端；配置及去重状态加密存于 `settings id=6/7` |
 | `src/web.rs`、`src/web/ui.rs`、`src/desktop/web_settings.rs` | 可选受控 Web 管理端（`axum 0.8` + `hyper-util` + `tokio-rustls`）、口令哈希与认证、Web 防护中间件及本地无外链管理页 | 默认关闭且限 `127.0.0.1:8080`；未设强密码禁止开启；凭据与设置加密存 `settings id=8`；防暴破 429 封禁、CSRF/点击劫持/`Host` 防护、严判系统 TCP 对端 IP、禁止覆盖安全头与目录越权；禁 UPnP 映射 |
+| `src/seeding.rs`、`src/engine/bt/storage.rs`、`src/desktop/seeding_settings.rs` | 可选显式做种策略校验、已完成 BT 只读存储映射（`ReadOnlyFactory` / `ReadOnlyPieces`）、只读做种会话与设置控制面 | 默认 `enabled = false` 且单任务 `allow_upload = false`；做种句柄禁写禁删并校验文件体积与符号链接；开 BT 代理强制关入站端口防 IP 泄漏；按活跃上传会话平分 `upload_bps` |
 | `src/platform/`、`src/publication.rs` | 文件身份、密钥、独占改名、崩溃后核对 | 不以路径相同作为文件相同的充分条件 |
 | `src/bridge.rs`、`src/control.rs`、`src/bin/` | CLI、桌面唤回、浏览器投递、远程请求 | 投递链接和提交下载是两个不同操作。状态响应只输出允许的字段 |
 
@@ -98,7 +99,8 @@ BT 在取块循环用实际接收字节和窗口测速判定持续低速。管�
 ### BT v1 与磁力
 
 - 使用 librqbit 9.1.0，按需启动会话。只接受本地 v1 种子和含 `btih` 的磁力。种子文件上限 16 MiB，最多 20,000 个文件，每条路径最多 64 层。拒绝符号链接、越界路径、名称冲突及分块表长度异常。
-- `src/engine/bt/sources.rs` 解析磁链的 `tr`、`x.pe` 和种子的公告列表与私有标记。DHT 自动模式按格式有效的原始来源判断，不主动探测 Tracker 的可达性。公开任务模式允许在有原始来源时同时用 DHT，关闭模式完全停用。每个任务一个独立会话，支持通过 `NetworkOptions` 配置全局/单任务连接预算（`effective_bt_peer_limit`）与统一编译的 `ip-filter.p2p` 黑名单及可选 Tracker 过滤；不开启文件分块上传、对等连接监听或持久会话。
+- `src/engine/bt/sources.rs` 解析磁链的 `tr`、`x.pe` 和种子的公告列表与私有标记。DHT 自动模式按格式有效的原始来源判断，不主动探测 Tracker 的可达性。公开任务模式允许在有原始来源时同时用 DHT，关闭模式完全停用。每个任务一个独立会话，支持通过 `NetworkOptions` 配置全局/单任务连接预算（`effective_bt_peer_limit`）与统一编译的 `ip-filter.p2p` 黑名单及可选 Tracker 过滤；通过 `BtPolicy::with_seeding` 决定是否开启文件分块上传与受控 TCP 监听（默认严格 `disable_upload: true` 且 `listen: None`，禁止 UPnP 端口转发）。
+- 可选只读做种存储 `src/engine/bt/storage.rs::ReadOnlyFactory` / `ReadOnlyPieces` 将加密存储的 `seeds/<id>.seed` 元数据与磁盘已发布的只读普通文件（拒绝符号链接，严格校验大小）按分块边界安全映射供上传，并在管理线程与下载并发隔离调度及整数千分比分享率/时长达标时即刻收口回 `Phase::Done`；意外退出后重启由 `store.rs` 自动恢复已完成做种任务回 `Phase::Done` 并保留历史页。
 - BT 代理支持 SOCKS5 / SOCKS5h 与百分号编码凭据注入；启用 BT 代理时，由 `BtPolicy` 强制关闭 DHT（`dht: None`）、局域网发现（`disable_local_service_discovery: true`）并拒绝 `udp://` Tracker，同时通过原样保留 `info` 字典字节的 Bencode 重组函数 `rewrite_torrent_trackers` 剥离被禁 Tracker（保证 `info_hash` 不变）。
 - BT 暂存后端 `src/engine/bt/storage.rs` 使用 `Arc<RwLock<Option<File>>>` 与平台位置随机读写（Windows `seek_read`/`seek_write`、Unix `read_at`/`write_at`）；`bt.rs` 仅在已校验或已接收字节推进时每 3 秒执行 `sync_all` + `db.save`；目录展开加入 `checked_dirs` 父目录缓存。
 - 已知私有任务不向补充来源查询，禁用 DHT、PeX 和局域网发现。对于尚未确认的磁链，默认只使用原始来源，缺失时按策略回退 DHT。仅用户逐任务确认公开后，才向元数据会话加入补充 Tracker。获取元数据后再次核对私有标记与已有信息哈希。错误确认时记住私有标记、撤销授权并停止，此前已发出的查询无法撤回。公开种子在下载阶段用 `AddTorrentOptions.trackers` 传入去重后的额外来源。必要时在取得磁链元数据后重建会话以应用最终的发现策略。

@@ -78,6 +78,10 @@ impl Bucket {
 pub(crate) struct Limits {
     pub global: Bucket,
     pub local: Bucket,
+    #[cfg_attr(not(feature = "bt"), allow(dead_code))]
+    pub upload_global: Bucket,
+    #[cfg_attr(not(feature = "bt"), allow(dead_code))]
+    pub upload_local: Bucket,
     #[cfg(feature = "bt")]
     pub bt_queue: Option<tokio::sync::watch::Receiver<crate::queue::BtQueueSignal>>,
     #[cfg(feature = "bt")]
@@ -92,6 +96,14 @@ impl Limits {
             .filter_map(|b| std::num::NonZeroU32::new(b.0.lock().unwrap().per_second as u32))
             .min()
             .map(|n| n.max(std::num::NonZeroU32::new(16384).unwrap()))
+    }
+    #[cfg(feature = "bt")]
+    pub fn peer_upload_rate(&self) -> Option<std::num::NonZeroU32> {
+        [&self.upload_global, &self.upload_local]
+            .iter()
+            .filter_map(|b| std::num::NonZeroU32::new(b.0.lock().unwrap().per_second as u32))
+            .min()
+            .map(|n| n.max(std::num::NonZeroU32::new(4096).unwrap()))
     }
     pub fn quantum(&self) -> usize {
         let mut size = usize::MAX;

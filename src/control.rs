@@ -13,6 +13,12 @@ pub enum Control {
     Pause(String),
     Resume(String),
     Prioritize(String),
+    SetUploadAllowed {
+        id: String,
+        allowed: bool,
+    },
+    Seed(String),
+    StopSeed(String),
     Add {
         input: String,
         folder: PathBuf,
@@ -21,6 +27,8 @@ pub enum Control {
         single: bool,
         #[serde(default)]
         at: Option<i64>,
+        #[serde(default)]
+        seed: bool,
     },
     AddBt {
         input: String,
@@ -31,6 +39,8 @@ pub enum Control {
         public: bool,
         paused: bool,
         at: Option<i64>,
+        #[serde(default)]
+        seed: bool,
     },
     AddHttp {
         input: String,
@@ -58,6 +68,16 @@ pub struct Status {
     pub queue_position: usize,
     pub bytes_per_second: u64,
     #[serde(default, skip_serializing_if = "is_default")]
+    pub upload_bytes_per_second: u64,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub uploaded_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub seeding_seconds: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_upload: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub seed_ready: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
     pub range_limit: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_in_seconds: Option<u64>,
@@ -84,6 +104,11 @@ impl From<&Job> for Status {
             total: job.total,
             queue_position: job.queue_position,
             bytes_per_second: job.rate as u64,
+            upload_bytes_per_second: job.upload_rate as u64,
+            uploaded_bytes: job.uploaded_bytes,
+            seeding_seconds: job.seeding_seconds,
+            allow_upload: job.allow_upload,
+            seed_ready: job.seed_ready,
             range_limit: job.range_limit,
             retry_in_seconds: (job.phase == Phase::RetryWait).then_some(job.remaining),
             yielded: job.phase == Phase::RetryWait && job.yielded,

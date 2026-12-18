@@ -422,11 +422,17 @@ pub async fn run(
     j.message.clear();
     j.retry_after = None;
     j.rate = 0.;
+    j.upload_rate = 0.;
     j.yielded = false;
     j.bt_can_yield = false;
     if j.protocol.p2p() {
         #[cfg(feature = "bt")]
-        return bt::run(j, db, &limits, &mut stop, &notify).await;
+        {
+            if j.is_seeding_task() {
+                return bt::seed(j, db, &limits, &mut stop, &notify).await;
+            }
+            return bt::run(j, db, &limits, &mut stop, &notify).await;
+        }
         #[cfg(not(feature = "bt"))]
         return Err("当前构建未包含 BT 引擎".into());
     }

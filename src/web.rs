@@ -371,7 +371,8 @@ impl WebTasksResponse {
                 continue;
             }
             let units = j.total.is_none() && j.units_total > 0;
-            let ratio = if j.phase == Phase::Done {
+            let done_like = matches!(j.phase, Phase::Done | Phase::Seeding);
+            let ratio = if done_like {
                 1.0
             } else if units {
                 j.units_done as f32 / j.units_total as f32
@@ -380,7 +381,7 @@ impl WebTasksResponse {
                     .filter(|t| *t != 0)
                     .map_or(0.0, |t| j.bytes as f32 / t as f32)
             };
-            let percent = if j.phase == Phase::Done || j.total.is_some() || units {
+            let percent = if done_like || j.total.is_some() || units {
                 format!("{}%", (ratio * 100.0) as i32)
             } else {
                 "—".into()
@@ -390,6 +391,7 @@ impl WebTasksResponse {
                 Phase::Queued
                     | Phase::Connecting
                     | Phase::Running
+                    | Phase::Seeding
                     | Phase::RetryWait
                     | Phase::Scheduled
             );
@@ -406,7 +408,11 @@ impl WebTasksResponse {
                 total: j.total,
                 ratio,
                 percent,
-                bytes_per_second: j.rate.max(0.0) as u64,
+                bytes_per_second: if j.phase == Phase::Seeding {
+                    j.upload_rate.max(0.0) as u64
+                } else {
+                    j.rate.max(0.0) as u64
+                },
                 state: j.phase.label(),
                 group: g,
                 message: logging::sanitize_message(&j.message),

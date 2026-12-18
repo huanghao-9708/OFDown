@@ -118,7 +118,9 @@ fn show_cache(ui: &App, p: &Discovery) {
 }
 
 pub(super) fn details(ui: &App, job: Option<&Job>) {
-    let Some(bt) = job.and_then(|j| j.bt.filter(|_| j.phase == Phase::Running)) else {
+    let Some(bt) = job.and_then(|j| {
+        j.bt.filter(|_| matches!(j.phase, Phase::Running | Phase::Seeding))
+    }) else {
         if ui.get_trend_count() != 0 {
             ui.set_trend_count(0);
             ui.set_trend(ModelRc::default());
@@ -136,8 +138,22 @@ pub(super) fn details(ui: &App, job: Option<&Job>) {
     ui.set_trend(ModelRc::from(normalized.as_slice()));
     ui.set_trend_count(i32::from(bt.sample_count));
     ui.set_peak_rate(format!("{}/s", size(peak.into())).into());
+    let seeding = job.is_some_and(|j| j.phase == Phase::Seeding);
     ui.set_bt_diagnosis(format!("{}  ·  {}", bt.activity.label(), bt.last_payload()).into());
-    ui.set_bt_received(format!("本次接收 {}", size(bt.received_bytes)).into());
+    ui.set_bt_received(
+        if seeding {
+            format!(
+                "累计上传 {} · 上传限速 {}",
+                size(bt.uploaded_bytes),
+                bt.listen_port
+                    .map(|p| format!("端口 {p}"))
+                    .unwrap_or_else(|| "仅出站".into())
+            )
+        } else {
+            format!("本次接收 {}", size(bt.received_bytes))
+        }
+        .into(),
+    );
     ui.set_bt_counts(
         format!(
             "{} 活跃    {} 已连接    {} 连接中",
@@ -163,6 +179,9 @@ pub(super) fn details(ui: &App, job: Option<&Job>) {
         }
         BtActivity::Receiving => {
             "速度取近 4 秒接收均值，每 2 秒记录一点。进度只计入校验通过的分块。"
+        }
+        BtActivity::Seeding => {
+            "正以只读成品模式对外做种，绝不修改本地已完成文件，也不开放 UPnP 映射。"
         }
     };
     ui.set_bt_guidance(guidance.into());

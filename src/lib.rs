@@ -22,6 +22,7 @@ pub mod network;
 mod publication;
 mod queue;
 pub mod sample;
+pub mod seeding;
 mod source;
 mod store;
 pub mod web;
@@ -51,6 +52,7 @@ pub use network::{
 #[cfg(unix)]
 pub use platform::available;
 pub use queue::{QueueOptions, RateMode, RateOptions};
+pub use seeding::{SeedingControl, SeedingLimitAction, SeedingOptions};
 pub use store::{History, HistoryFilter, PAGE_SIZE};
 #[cfg(windows)]
 pub use volume::available;
@@ -117,6 +119,8 @@ pub struct Settings {
     pub logging: LogOptions,
     #[serde(skip_serializing_if = "is_default")]
     pub network: NetworkOptions,
+    #[serde(skip_serializing_if = "is_default")]
+    pub seeding: SeedingOptions,
 }
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     value == &T::default()
@@ -137,6 +141,7 @@ impl Default for Settings {
             desktop: DesktopOptions::default(),
             logging: LogOptions::default(),
             network: NetworkOptions::default(),
+            seeding: SeedingOptions::default(),
         }
     }
 }
@@ -158,11 +163,29 @@ impl Settings {
         (kib, alternate)
     }
 
+    pub fn active_upload_limit(&self) -> (u32, bool) {
+        use chrono::Timelike;
+        let minute = if self.rate_plan.mode == RateMode::Schedule {
+            let now = chrono::Local::now();
+            (now.hour() * 60 + now.minute()) as u16
+        } else {
+            0
+        };
+        let alternate = self.rate_plan.uses_alternate(minute);
+        let kib = if alternate {
+            self.seeding.alternate_upload_kib
+        } else {
+            self.seeding.global_upload_kib
+        };
+        (kib, alternate)
+    }
+
     pub fn validate(self) -> Result<Self> {
         self.queue.validate()?;
         self.rate_plan.validate()?;
         self.logging.validate()?;
         self.network.validate()?;
+        self.seeding.validate()?;
         if self.desktop.recent_folders > 20 {
             return Err("最近保存目录可保留 0–20 条".into());
         }
@@ -227,6 +250,7 @@ pub enum Phase {
     Paused,
     Checking,
     Publishing,
+    Seeding,
     Problem,
     Done,
 }
@@ -250,6 +274,7 @@ impl Phase {
             Self::Paused => "已暂停",
             Self::Checking => "校验中",
             Self::Publishing => "正在保存",
+            Self::Seeding => "做种中",
             Self::Problem => "需处理",
             Self::Done => "已完成",
         }
@@ -265,6 +290,7 @@ pub enum BtActivity {
     Connecting,
     Waiting,
     Receiving,
+    Seeding,
 }
 impl BtActivity {
     pub fn label(self) -> &'static str {
@@ -273,6 +299,7 @@ impl BtActivity {
             Self::Connecting => "正在连接节点",
             Self::Waiting => "已连接，等待数据",
             Self::Receiving => "正在接收",
+            Self::Seeding => "正在做种",
         }
     }
 }
@@ -300,6 +327,14 @@ pub struct BtStats {
     /// Windowed receive rate sampled in two-second slots, newest on the right.
     pub recent_bps: [u32; 30],
     pub sample_count: u8,
+    #[serde(default)]
+    pub uploaded_bytes: u64,
+    #[serde(default)]
+    pub upload_bps: u64,
+    #[serde(default)]
+    pub listen_port: Option<u16>,
+    #[serde(default)]
+    pub upload_enabled: bool,
 }
 
 impl BtStats {
@@ -382,6 +417,20 @@ pub struct Job {
     pub message: String,
     #[serde(default)]
     pub completed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_upload: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub seed_ready: bool,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub uploaded_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub seeding_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_listen_port: Option<u16>,
+    #[serde(skip)]
+    pub upload_rate: f64,
+    #[serde(skip)]
+    pub upload_limit_kib: u32,
     #[serde(skip)]
     pub rate: f64,
     #[serde(skip)]
@@ -627,6 +676,13 @@ impl Job {
             expected,
             message: String::new(),
             completed_at: None,
+            allow_upload: false,
+            seed_ready: false,
+            uploaded_bytes: 0,
+            seeding_seconds: 0,
+            last_listen_port: None,
+            upload_rate: 0.,
+            upload_limit_kib: 0,
             rate: 0.,
             bt_can_yield: false,
             yielded: false,
@@ -672,6 +728,9 @@ impl Job {
             Protocol::Ftp => true,
         }
     }
+    pub fn is_seeding_task(&self) -> bool {
+        self.protocol.p2p() && self.completed_at.is_some() && self.seed_ready
+    }
     pub fn can_change_magnet_sources(&self) -> bool {
         self.protocol == Protocol::Magnet
             && !self.private_magnet
@@ -679,6 +738,9 @@ impl Job {
             && matches!(self.phase, Phase::Paused | Phase::Problem)
     }
     pub fn needs_restart(&self) -> bool {
+        if self.completed_at.is_some() {
+            return false;
+        }
         if self.eof {
             self.phase == Phase::Problem
                 && !self.expected.is_empty()

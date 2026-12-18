@@ -2,7 +2,8 @@
 //! or over an existing authenticated SSH session. No network management API.
 use clap::{Parser, Subcommand};
 use ofdown::{
-    BtSelection, Phase, Service, WebControl, WebStatus, bridge,
+    BtSelection, Phase, SeedingControl, SeedingLimitAction, SeedingOptions, Service, WebControl,
+    WebStatus, bridge,
     control::{Answer, Control, Status},
     data_folder,
 };
@@ -80,6 +81,10 @@ enum Action {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[arg(long)]
         public_magnet: bool,
+        /// 仅限 BT/磁力：授权本任务在下载与完成后上传做种（默认严格禁传）
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[arg(long)]
+        seed: bool,
     },
     /// 读取本地种子或磁力链接的文件清单
     Inspect {
@@ -125,6 +130,57 @@ enum Action {
     Web {
         #[command(subcommand)]
         cmd: WebAction,
+    },
+    /// 对已完成的整包 BT/磁力任务启动只读做种
+    Seed {
+        id: String,
+        #[arg(long)]
+        detach: bool,
+    },
+    /// 停止做种并安全回到已完成状态（绝不删除成品文件）
+    StopSeed { id: String },
+    /// 设置单个 BT/磁力任务是否允许上传与做种
+    AllowUpload {
+        id: String,
+        #[arg(long, action = clap::ArgAction::Set, value_name = "true|false")]
+        allowed: bool,
+    },
+    /// 查看或修改全局做种与上传限速、阈值、入站端口策略
+    SeedingConfig {
+        #[arg(long, action = clap::ArgAction::Set, value_name = "true|false")]
+        enable: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set, value_name = "true|false")]
+        while_downloading: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set, value_name = "true|false")]
+        after_finish: Option<bool>,
+        #[arg(long)]
+        upload_limit: Option<u32>,
+        #[arg(long)]
+        alt_upload_limit: Option<u32>,
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=10))]
+        max_seeds: Option<u8>,
+        #[arg(long)]
+        slow_kib: Option<u32>,
+        #[arg(long, action = clap::ArgAction::Set, value_name = "true|false")]
+        ratio_enable: Option<bool>,
+        #[arg(long)]
+        ratio: Option<f64>,
+        #[arg(long, action = clap::ArgAction::Set, value_name = "true|false")]
+        duration_enable: Option<bool>,
+        #[arg(long)]
+        duration_min: Option<u32>,
+        #[arg(long, value_parser = ["stop", "pause"])]
+        limit_action: Option<String>,
+        #[arg(long, action = clap::ArgAction::Set, value_name = "true|false")]
+        prevent_sleep: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set, value_name = "true|false")]
+        listen: Option<bool>,
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1024..=65535))]
+        port: Option<u16>,
+        #[arg(long, action = clap::ArgAction::Set, value_name = "true|false")]
+        random_port: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set, value_name = "true|false")]
+        new_port_each_start: Option<bool>,
     },
 }
 
@@ -414,6 +470,77 @@ impl Endpoint<'_> {
             None => bridge::web(&self.root, cmd).await,
         }
     }
+    async fn seeding(&self, cmd: SeedingControl) -> Result<SeedingOptions, String> {
+        match self.app {
+            Some(local) => local.seeding(cmd).await,
+            None => bridge::seeding(&self.root, cmd).await,
+        }
+    }
+}
+
+fn print_seeding_options(
+    opts: &SeedingOptions,
+    json: bool,
+    standalone: bool,
+) -> Result<(), String> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(opts).map_err(|_| "无法生成做种配置 JSON")?
+        );
+        return Ok(());
+    }
+    println!(
+        "做种与上传：{} · 边下边传={} · 完成后自动做种={} · 并发上限={} · 防睡眠={}",
+        if opts.enabled { "开启" } else { "关闭" },
+        if opts.allow_while_downloading {
+            "开"
+        } else {
+            "关"
+        },
+        if opts.seed_after_finish { "开" } else { "关" },
+        opts.max_active_seeds,
+        if opts.prevent_sleep_while_seeding {
+            "开"
+        } else {
+            "关"
+        }
+    );
+    println!(
+        "上传限速：常规 {} KiB/s · 备用 {} KiB/s（随限速时段切换）· 慢速阈值 {} KiB/s",
+        opts.global_upload_kib, opts.alternate_upload_kib, opts.upload_slow_kib
+    );
+    println!(
+        "达标停止：分享率={}{:.2}x · 时长={}{} 分钟 · 动作={} · 入站监听={}（端口 {} · 随机={} · 每次换={} · 禁用 UPnP）",
+        if opts.ratio_limit_enabled {
+            "开 "
+        } else {
+            "关 "
+        },
+        f64::from(opts.ratio_limit_milli) / 1000.0,
+        if opts.duration_limit_enabled {
+            "开 "
+        } else {
+            "关 "
+        },
+        opts.duration_limit_minutes,
+        match opts.limit_action {
+            SeedingLimitAction::StopSeeding => "停种",
+            SeedingLimitAction::PauseSeeding => "停顿",
+        },
+        if opts.listen_enabled { "开" } else { "关" },
+        opts.listen_port,
+        if opts.random_port { "开" } else { "关" },
+        if opts.new_port_each_start {
+            "开"
+        } else {
+            "关"
+        },
+    );
+    if standalone && opts.enabled {
+        println!("提示：当前未检测到常驻实例，配置已校验并保存，启动桌面端或 serve 后生效。");
+    }
+    Ok(())
 }
 
 fn print_web_status(status: &WebStatus, json: bool, standalone: bool) -> Result<(), String> {
@@ -604,6 +731,19 @@ fn print_status(items: &[Status], json: bool, one: bool) -> Result<(), String> {
                 total,
                 j.name
             );
+            if j.allow_upload || j.uploaded_bytes > 0 || j.upload_bytes_per_second > 0 {
+                println!(
+                    "  上传：{} · ↑ {:.1} KiB/s · 累计已传 {} B · 耗时 {} 秒",
+                    if j.allow_upload {
+                        "授权允许"
+                    } else {
+                        "禁止上传"
+                    },
+                    j.upload_bytes_per_second as f64 / 1024.,
+                    j.uploaded_bytes,
+                    j.seeding_seconds
+                );
+            }
             if let Some(bt) = j.bt {
                 println!(
                     "  接收 {:.1} KiB/s · 节点 {} 活跃，{} 已连接，{} 连接中",
@@ -684,7 +824,9 @@ async fn perform(args: Args) -> Result<(), String> {
     }
     let detached = matches!(
         args.action,
-        Action::Download { detach: true, .. } | Action::Resume { detach: true, .. }
+        Action::Download { detach: true, .. }
+            | Action::Resume { detach: true, .. }
+            | Action::Seed { detach: true, .. }
     );
     let mut app = if detached {
         None
@@ -909,6 +1051,112 @@ async fn perform(args: Args) -> Result<(), String> {
             print_web_status(&status, json, standalone)?;
             return Ok(());
         }
+        Action::SeedingConfig {
+            enable,
+            while_downloading,
+            after_finish,
+            upload_limit,
+            alt_upload_limit,
+            max_seeds,
+            slow_kib,
+            ratio_enable,
+            ratio,
+            duration_enable,
+            duration_min,
+            limit_action,
+            prevent_sleep,
+            listen,
+            port,
+            random_port,
+            new_port_each_start,
+        } => {
+            let standalone = endpoint.app.is_some();
+            let has_changes = enable.is_some()
+                || while_downloading.is_some()
+                || after_finish.is_some()
+                || upload_limit.is_some()
+                || alt_upload_limit.is_some()
+                || max_seeds.is_some()
+                || slow_kib.is_some()
+                || ratio_enable.is_some()
+                || ratio.is_some()
+                || duration_enable.is_some()
+                || duration_min.is_some()
+                || limit_action.is_some()
+                || prevent_sleep.is_some()
+                || listen.is_some()
+                || port.is_some()
+                || random_port.is_some()
+                || new_port_each_start.is_some();
+            let opts = if has_changes {
+                let mut opts = endpoint.seeding(SeedingControl::Get).await?;
+                if let Some(v) = enable {
+                    opts.enabled = v;
+                }
+                if let Some(v) = while_downloading {
+                    opts.allow_while_downloading = v;
+                }
+                if let Some(v) = after_finish {
+                    opts.seed_after_finish = v;
+                }
+                if let Some(v) = upload_limit {
+                    opts.global_upload_kib = v;
+                }
+                if let Some(v) = alt_upload_limit {
+                    opts.alternate_upload_kib = v;
+                }
+                if let Some(v) = max_seeds {
+                    opts.max_active_seeds = v;
+                }
+                if let Some(v) = slow_kib {
+                    opts.upload_slow_kib = v;
+                }
+                if let Some(v) = ratio_enable {
+                    opts.ratio_limit_enabled = v;
+                }
+                if let Some(v) = ratio {
+                    if !v.is_finite() || !(0.10..=100.0).contains(&v) {
+                        return Err("分享率阈值必须在 0.10–100.00 倍之间".into());
+                    }
+                    opts.ratio_limit_milli = (v * 1000.0).round() as u32;
+                }
+                if let Some(v) = duration_enable {
+                    opts.duration_limit_enabled = v;
+                }
+                if let Some(v) = duration_min {
+                    opts.duration_limit_minutes = v;
+                }
+                if let Some(v) = limit_action.as_deref() {
+                    opts.limit_action = match v {
+                        "pause" => SeedingLimitAction::PauseSeeding,
+                        _ => SeedingLimitAction::StopSeeding,
+                    };
+                }
+                if let Some(v) = prevent_sleep {
+                    opts.prevent_sleep_while_seeding = v;
+                }
+                if let Some(v) = listen {
+                    opts.listen_enabled = v;
+                }
+                if let Some(v) = port {
+                    opts.listen_port = v;
+                }
+                if let Some(v) = random_port {
+                    opts.random_port = v;
+                }
+                if let Some(v) = new_port_each_start {
+                    opts.new_port_each_start = v;
+                }
+                opts.validate()?;
+                endpoint
+                    .seeding(SeedingControl::Save(Box::new(opts)))
+                    .await?
+            } else {
+                endpoint.seeding(SeedingControl::Get).await?
+            };
+            print_seeding_options(&opts, json, standalone)?;
+            return Ok(());
+        }
         _ => {}
     }
     let (cmd, wait, one) = match args.action {
@@ -924,10 +1172,17 @@ async fn perform(args: Args) -> Result<(), String> {
             info_hash,
             only_add,
             public_magnet,
+            seed,
             ..
         } => {
             let folder = std::path::absolute(dir).map_err(|_| "保存目录无效")?;
             let input = source(input)?;
+            if seed
+                && (connections.is_some()
+                    || ofdown::parse_source(&input).is_ok_and(|(p, _)| !p.p2p()))
+            {
+                return Err("--seed 仅适用于 BT 种子或磁力链接".into());
+            }
             let at = at.as_deref().map(ofdown::parse_schedule).transpose()?;
             if let Some(range_limit) = connections {
                 if !(2..=32).contains(&range_limit)
@@ -995,6 +1250,7 @@ async fn perform(args: Args) -> Result<(), String> {
                         public: public_magnet,
                         paused: only_add,
                         at,
+                        seed,
                     },
                     !only_add,
                     true,
@@ -1008,6 +1264,7 @@ async fn perform(args: Args) -> Result<(), String> {
                         sha256,
                         single,
                         at,
+                        seed,
                     },
                     true,
                     true,
@@ -1015,6 +1272,11 @@ async fn perform(args: Args) -> Result<(), String> {
             }
         }
         Action::Resume { id, .. } => (Control::Resume(id), true, true),
+        Action::Seed { id, .. } => (Control::Seed(id), true, true),
+        Action::StopSeed { id } => (Control::StopSeed(id), false, true),
+        Action::AllowUpload { id, allowed } => {
+            (Control::SetUploadAllowed { id, allowed }, false, true)
+        }
         Action::Prioritize { id } => (Control::Prioritize(id), false, true),
         Action::Pause { id } => (Control::Pause(id), false, true),
         Action::Status { id } => (Control::Status(id), false, true),
@@ -1043,12 +1305,21 @@ async fn perform(args: Args) -> Result<(), String> {
                 break;
             }
             if !json && previous.elapsed() >= Duration::from_secs(1) {
-                eprintln!(
-                    "{}  {} B  {} KiB/s",
-                    state.phase.label(),
-                    state.bytes,
-                    state.bytes_per_second / 1024
-                );
+                if state.phase == Phase::Seeding || state.upload_bytes_per_second > 0 {
+                    eprintln!(
+                        "{}  已上传 {} B  ↑ {:.1} KiB/s",
+                        state.phase.label(),
+                        state.uploaded_bytes,
+                        state.upload_bytes_per_second as f64 / 1024.
+                    );
+                } else {
+                    eprintln!(
+                        "{}  {} B  {} KiB/s",
+                        state.phase.label(),
+                        state.bytes,
+                        state.bytes_per_second / 1024
+                    );
+                }
                 previous = std::time::Instant::now();
             }
             tokio::select! {

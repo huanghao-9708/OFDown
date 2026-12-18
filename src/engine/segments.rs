@@ -455,6 +455,8 @@ mod tests {
                 logger: None,
                 local: Bucket::new(0),
                 global: Bucket::new(0),
+                upload_global: Bucket::new(0),
+                upload_local: Bucket::new(0),
             },
             client: client("direct").unwrap(),
             url: sample::URL.into(),

@@ -1,7 +1,7 @@
 //! Single-request, local handoff. Named pipes on Windows, private Unix
 //! sockets on Linux and macOS. Neither API opens a network control port.
 use crate::{
-    address,
+    SeedingControl, SeedingOptions, address,
     automation::{AutomationControl, AutomationReply},
     control::{Answer, Control},
     store::crypt,
@@ -28,6 +28,7 @@ enum Request {
     Command(Control),
     Automation(AutomationControl),
     Web(WebControl),
+    Seeding(SeedingControl),
     Ping,
     OpenBt(String),
 }
@@ -39,6 +40,7 @@ enum Response {
     Report(Answer),
     Automation(crate::Result<AutomationReply>),
     Web(crate::Result<WebStatus>),
+    Seeding(crate::Result<SeedingOptions>),
 }
 
 #[cfg(windows)]
@@ -57,6 +59,10 @@ pub(crate) fn listen(
     + Sync
     + 'static,
     web: impl Fn(WebControl, oneshot::Sender<crate::Result<WebStatus>>) + Send + Sync + 'static,
+    seeding: impl Fn(SeedingControl, oneshot::Sender<crate::Result<SeedingOptions>>)
+    + Send
+    + Sync
+    + 'static,
 ) -> io::Result<()> {
     let home = root.to_owned();
     #[cfg(windows)]
@@ -74,7 +80,16 @@ pub(crate) fn listen(
                 else {
                     break;
                 };
-                let _ = receive(&home, &mut server, &accept, &control, &automation, &web).await;
+                let _ = receive(
+                    &home,
+                    &mut server,
+                    &accept,
+                    &control,
+                    &automation,
+                    &web,
+                    &seeding,
+                )
+                .await;
                 server = next;
             }
         });
@@ -93,7 +108,16 @@ pub(crate) fn listen(
         let listener = tokio::net::UnixListener::bind(&path)?;
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
-                let _ = receive(&home, &mut stream, &accept, &control, &automation, &web).await;
+                let _ = receive(
+                    &home,
+                    &mut stream,
+                    &accept,
+                    &control,
+                    &automation,
+                    &web,
+                    &seeding,
+                )
+                .await;
             }
         });
     }
@@ -139,6 +163,7 @@ async fn receive(
     control: &(impl Fn(Control, oneshot::Sender<Answer>) + Sync),
     automation: &(impl Fn(AutomationControl, oneshot::Sender<crate::Result<AutomationReply>>) + Sync),
     web: &(impl Fn(WebControl, oneshot::Sender<crate::Result<WebStatus>>) + Sync),
+    seeding: &(impl Fn(SeedingControl, oneshot::Sender<crate::Result<SeedingOptions>>) + Sync),
 ) -> io::Result<()> {
     let req = timeout(Duration::from_secs(5), read::<Request>(root, pipe))
         .await
@@ -178,6 +203,16 @@ async fn receive(
             let (tx, rx) = oneshot::channel();
             web(cmd, tx);
             Response::Web(
+                timeout(wait, rx)
+                    .await
+                    .map_err(|_| invalid())?
+                    .map_err(|_| invalid())?,
+            )
+        }
+        Request::Seeding(cmd) => {
+            let (tx, rx) = oneshot::channel();
+            seeding(cmd, tx);
+            Response::Seeding(
                 timeout(wait, rx)
                     .await
                     .map_err(|_| invalid())?
@@ -249,6 +284,13 @@ pub async fn web(root: &Path, cmd: WebControl) -> crate::Result<WebStatus> {
     match exchange_with(root, Request::Web(cmd), Duration::from_secs(6)).await {
         Ok(Response::Web(result)) => result,
         _ => Err("未连接到本机 OFDown，Web 管理操作未确认".into()),
+    }
+}
+
+pub async fn seeding(root: &Path, cmd: SeedingControl) -> crate::Result<SeedingOptions> {
+    match exchange_with(root, Request::Seeding(cmd), Duration::from_secs(6)).await {
+        Ok(Response::Seeding(result)) => result,
+        _ => Err("未连接到本机 OFDown，做种配置未确认".into()),
     }
 }
 
