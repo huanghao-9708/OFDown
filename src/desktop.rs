@@ -17,6 +17,7 @@ use ofdown::{Command, Job, Phase, Service, Snapshot, sample, suggested_name};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{
     cell::RefCell,
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     rc::Rc,
@@ -68,7 +69,7 @@ fn source_hint(ui: &App, raw: &str) {
     ui.set_source_hint(hint.into());
 }
 
-fn task(j: &Job) -> Task {
+fn task(j: &Job, checked: bool) -> Task {
     let done = j.phase == Phase::Done;
     let seeding_active = j.phase == Phase::Seeding || (j.is_seeding_task() && !done);
     let done_like = done || j.is_seeding_task();
@@ -105,6 +106,52 @@ fn task(j: &Job) -> Task {
     };
     let bt =
         j.bt.filter(|_| matches!(j.phase, Phase::Running | Phase::Seeding));
+    let dl_speed = format!("{}/s", size(j.rate as u64));
+    let ul_speed = format!("{}/s", size(j.upload_rate as u64));
+    let size_display = size(j.total.unwrap_or(j.bytes));
+    let seeds = bt
+        .map(|p| p.active_peers.to_string())
+        .unwrap_or_else(|| "-".into());
+    let peer_count = bt
+        .map(|p| p.connected_peers.to_string())
+        .unwrap_or_else(|| "-".into());
+    let share_val = if j.bytes > 0 {
+        j.uploaded_bytes as f64 / j.bytes as f64
+    } else {
+        0.
+    };
+    let share_ratio = format!("{share_val:.2}");
+    let availability = if done_like {
+        "1.000".into()
+    } else if j.total.is_some() || units {
+        format!("{:.3}", ratio.clamp(0., 1.))
+    } else {
+        "-".into()
+    };
+    let eta_short = if done_like {
+        "∞".into()
+    } else if j.queue_position > 0 {
+        format!("排队 #{}", j.queue_position)
+    } else if let Some(at) = j.start_at {
+        if local_time(Some(at), "%Y") == chrono::Local::now().format("%Y").to_string() {
+            local_time(Some(at), "%m-%d %H:%M")
+        } else {
+            local_time(Some(at), "%Y-%m-%d")
+        }
+    } else if let Some(n) = j.total
+        && j.rate > 0.
+    {
+        let secs = (n.saturating_sub(j.bytes) as f64 / j.rate).ceil() as u64;
+        if secs >= 3600 {
+            format!("{}时{}分", secs / 3600, (secs % 3600) / 60)
+        } else if secs >= 60 {
+            format!("{}分{}秒", secs / 60, secs % 60)
+        } else {
+            format!("{secs}秒")
+        }
+    } else {
+        "∞".into()
+    };
     let state = if j.phase == Phase::Seeding {
         "做种中"
     } else {
@@ -309,6 +356,7 @@ fn task(j: &Job) -> Task {
         kind: kind.into(),
         queued: j.phase == Phase::Queued,
         prioritize: j.phase == Phase::Queued || (j.phase == Phase::RetryWait && j.yielded),
+        checked,
         http: j.protocol == Protocol::Http,
         change_magnet: j.can_change_magnet_sources(),
         public_magnet: j.public_magnet,
@@ -352,8 +400,12 @@ fn task(j: &Job) -> Task {
         },
         place: j.folder.to_string_lossy().as_ref().into(),
         size: bytes.into(),
+        size_display: size_display.into(),
         speed: speed.into(),
+        dl_speed: dl_speed.into(),
+        ul_speed: ul_speed.into(),
         eta: eta.into(),
+        eta_short: eta_short.into(),
         state: state.into(),
         ratio,
         percent: percent.into(),
@@ -363,11 +415,16 @@ fn task(j: &Job) -> Task {
         resume: resume.into(),
         check: check.into(),
         icon: icon.into(),
+        seeds: seeds.into(),
+        peer_count: peer_count.into(),
+        share_ratio: share_ratio.into(),
+        availability: availability.into(),
     }
 }
 
 enum Pending {
     Bulk(Bulk, Vec<String>),
+    BulkResume(Vec<String>, Vec<String>),
     Remove(String),
     Pause(String),
     PublicMagnet(String),
@@ -389,6 +446,8 @@ struct View {
     torrent: torrent::Draft,
     history: History,
     visible: Vec<String>,
+    checked: HashSet<String>,
+    anchor: String,
     rows: Rc<VecModel<Task>>,
     settings: Settings,
     destinations: Arc<SaveOptions>,
@@ -403,6 +462,39 @@ struct View {
     actions: completion::Actions,
 }
 impl View {
+    fn sync_selection(&self, ui: &App) {
+        let visible_set: HashSet<&str> = self.visible.iter().map(String::as_str).collect();
+        let active_checked: Vec<&Job> = self
+            .jobs
+            .iter()
+            .filter(|j| self.checked.contains(&j.id) && visible_set.contains(j.id.as_str()))
+            .collect();
+        let total = self.visible.len();
+        let count = active_checked.len();
+        let pause_n = active_checked
+            .iter()
+            .filter(|j| Bulk::Pause.accepts(j))
+            .count();
+        let resume_n = active_checked
+            .iter()
+            .filter(|j| Bulk::Resume.accepts(j) || Bulk::Retry.accepts(j))
+            .count();
+        let delete_n = active_checked
+            .iter()
+            .filter(|j| Bulk::Remove.accepts(j))
+            .count();
+        let active_n = active_checked
+            .iter()
+            .filter(|j| j.phase.group() == 1)
+            .count();
+        ui.set_checked_count(count as i32);
+        ui.set_sel_pause_count(pause_n as i32);
+        ui.set_sel_resume_count(resume_n as i32);
+        ui.set_sel_delete_count(delete_n as i32);
+        ui.set_sel_active_count(active_n as i32);
+        ui.set_all_checked(total > 0 && count == total);
+        ui.set_partial_checked(count > 0 && count < total);
+    }
     fn active(&self) -> bool {
         self.jobs.iter().any(|j| j.phase.group() == 1)
     }
@@ -421,7 +513,7 @@ impl View {
             return true;
         }
         if let Some(index) = self.visible.iter().position(|key| *key == old.id) {
-            let row = task(old);
+            let row = task(old, self.checked.contains(&old.id));
             if self.selected == old.id {
                 ui.set_current(row.clone());
                 discovery::details(ui, Some(old));
@@ -476,7 +568,7 @@ impl View {
         let kind = ui.get_kind();
         let mut counts = [0; 5];
         let mut actions = [0; 4];
-        let mut rows = vec![];
+        let mut matched: Vec<&Job> = vec![];
         for j in &self.jobs {
             if (!kind.is_empty() && ofdown::category(&j.name) != kind.as_str())
                 || !j.name.to_lowercase().contains(&q)
@@ -496,9 +588,73 @@ impl View {
                         *count += 1;
                     }
                 }
-                rows.push(task(j))
+                matched.push(j);
             }
         }
+        let sort_col = ui.get_sort_col();
+        let sort_desc = ui.get_sort_desc();
+        if sort_col == 0 {
+            if ui.get_oldest() {
+                matched.reverse();
+            }
+        } else {
+            let job_ratio = |j: &Job| -> f64 {
+                if j.phase == Phase::Done || j.is_seeding_task() {
+                    1.
+                } else if j.total.is_none() && j.units_total > 0 {
+                    j.units_done as f64 / j.units_total as f64
+                } else {
+                    j.total
+                        .filter(|t| *t != 0)
+                        .map_or(0., |n| j.bytes as f64 / n as f64)
+                }
+            };
+            let job_eta = |j: &Job| -> u64 {
+                if j.phase == Phase::Done || j.is_seeding_task() {
+                    u64::MAX - 1
+                } else if let Some(n) = j.total
+                    && j.rate > 0.
+                {
+                    (n.saturating_sub(j.bytes) as f64 / j.rate).ceil() as u64
+                } else {
+                    u64::MAX
+                }
+            };
+            let job_share = |j: &Job| -> f64 {
+                if j.bytes > 0 {
+                    j.uploaded_bytes as f64 / j.bytes as f64
+                } else {
+                    0.
+                }
+            };
+            matched.sort_by(|a, b| {
+                let ord = match sort_col {
+                    1 => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                    2 => a.total.unwrap_or(a.bytes).cmp(&b.total.unwrap_or(b.bytes)),
+                    3 => job_ratio(a).total_cmp(&job_ratio(b)),
+                    4 => a.phase.label().cmp(b.phase.label()),
+                    5 => a.rate.total_cmp(&b.rate),
+                    6 => a.upload_rate.total_cmp(&b.upload_rate),
+                    7 => job_eta(a).cmp(&job_eta(b)),
+                    8 => {
+                        a.bt.map_or(0, |p| p.active_peers)
+                            .cmp(&b.bt.map_or(0, |p| p.active_peers))
+                    }
+                    9 => {
+                        a.bt.map_or(0, |p| p.connected_peers)
+                            .cmp(&b.bt.map_or(0, |p| p.connected_peers))
+                    }
+                    10 => job_share(a).total_cmp(&job_share(b)),
+                    11 => job_ratio(a).total_cmp(&job_ratio(b)),
+                    _ => std::cmp::Ordering::Equal,
+                };
+                if sort_desc { ord.reverse() } else { ord }
+            });
+        }
+        let mut rows: Vec<Task> = matched
+            .into_iter()
+            .map(|j| task(j, self.checked.contains(&j.id)))
+            .collect();
         if self.history.filter.query == q && self.history.filter.kind == kind.as_str() {
             let total = self.history.total.min(i32::MAX as usize) as i32;
             counts[0] += total - counts[4];
@@ -510,15 +666,14 @@ impl View {
         ui.set_resume_count(actions[1]);
         ui.set_retry_count(actions[2]);
         ui.set_clear_count(actions[3]);
-        if ui.get_oldest() {
-            rows.reverse()
-        }
         let old_index = self
             .visible
             .iter()
             .position(|key| *key == self.selected)
             .unwrap_or(0);
         self.visible = rows.iter().map(|t| t.key.to_string()).collect();
+        let visible_set: HashSet<&str> = self.visible.iter().map(String::as_str).collect();
+        self.checked.retain(|k| visible_set.contains(k.as_str()));
         let selected = rows
             .iter()
             .find(|t| t.key.as_str() == self.selected)
@@ -526,21 +681,26 @@ impl View {
             .cloned()
             .unwrap_or_default();
         self.selected = selected.key.to_string();
+        if self.checked.is_empty() && !self.selected.is_empty() {
+            self.checked.insert(self.selected.clone());
+            self.anchor = self.selected.clone();
+            if let Some(r) = rows.iter_mut().find(|t| t.key.as_str() == self.selected) {
+                r.checked = true;
+            }
+        }
+        let mut selected = selected;
+        selected.checked = self.checked.contains(&self.selected);
         ui.set_current(selected);
         discovery::details(ui, self.jobs.iter().find(|j| j.id == self.selected));
         self.rows.set_vec(rows);
+        self.sync_selection(ui);
         let filters: Vec<_> = ["全部任务", "进行中", "已暂停", "需处理", "已完成"]
             .into_iter()
-            .zip(["\u{e80a}", "\u{e896}", "\u{e769}", "\u{e7ba}", "\u{e73e}"])
+            .zip(["all", "download", "pause", "alert", "check"])
             .enumerate()
             .map(|(i, (name, icon))| Filter {
                 name: name.into(),
-                icon: if cfg!(windows) {
-                    icon
-                } else {
-                    ["▦", "↓", "Ⅱ", "!", "✓"][i]
-                }
-                .into(),
+                icon: icon.into(),
                 count: counts[i],
             })
             .collect();
@@ -653,6 +813,38 @@ impl View {
                     blocked_ips,
                 });
             }
+            "sort" => {
+                if let Ok(col) = id.parse::<i32>() {
+                    if ui.get_sort_col() == col {
+                        ui.set_sort_desc(!ui.get_sort_desc());
+                    } else {
+                        ui.set_sort_col(col);
+                        // 名称(1)、状态(4)、剩余时间(7)默认升序，其余数值列默认降序
+                        ui.set_sort_desc(!matches!(col, 1 | 4 | 7));
+                    }
+                    self.render(ui);
+                    ui.invoke_scroll_to(0);
+                }
+            }
+            "win-min" => {
+                ui.window().set_minimized(true);
+            }
+            "win-max" => {
+                let next = !ui.window().is_maximized();
+                ui.window().set_maximized(next);
+                ui.set_is_maximized(next);
+            }
+            "settings-back" if !ui.get_busy() => {
+                ui.set_warning("".into());
+                ui.set_modal(0);
+            }
+            "about" if !ui.get_busy() && !ui.get_refreshing() => {
+                if ui.get_modal() != 3 {
+                    self.action(ui, service, root, "settings", "");
+                }
+                ui.set_section(16);
+                ui.set_warning("".into());
+            }
             "settings" => {
                 if cfg!(feature = "bt")
                     && let Err(e) = self.discovery.open(ui, service)
@@ -660,7 +852,7 @@ impl View {
                     ui.set_info(e.into());
                     return;
                 }
-                ui.set_section(0);
+                ui.set_section(15);
                 ui.set_proxy_mode(match self.proxy.as_str() {
                     "" => 0,
                     "direct" => 1,
@@ -682,6 +874,8 @@ impl View {
                 preferences::load(ui, self.settings.desktop, &self.destinations);
                 advanced_settings::load(ui, self);
                 seeding_settings::load(ui, &self.settings.seeding);
+                #[cfg(windows)]
+                windows_integration::action(ui, "system-status");
                 ui.set_single(self.settings.single);
                 ui.set_warning("".into());
                 ui.set_busy(false);
@@ -958,7 +1152,205 @@ impl View {
             }
             "select" => {
                 self.selected = id.to_string();
+                self.anchor = id.to_string();
+                self.checked.clear();
+                self.checked.insert(id.to_string());
                 self.render(ui);
+            }
+            "toggle-check" => {
+                let key = id.to_string();
+                if self.checked.contains(&key) {
+                    self.checked.remove(&key);
+                    if self.selected == key {
+                        self.selected = self
+                            .visible
+                            .iter()
+                            .find(|k| self.checked.contains(*k))
+                            .cloned()
+                            .unwrap_or_default();
+                    }
+                } else {
+                    self.checked.insert(key.clone());
+                    self.selected = key.clone();
+                    self.anchor = key;
+                }
+                self.render(ui);
+            }
+            "select-range" => {
+                let target = id.to_string();
+                let a = self
+                    .visible
+                    .iter()
+                    .position(|k| *k == self.anchor)
+                    .or_else(|| self.visible.iter().position(|k| *k == self.selected))
+                    .unwrap_or(0);
+                if let Some(b) = self.visible.iter().position(|k| *k == target) {
+                    let (start, end) = if a <= b { (a, b) } else { (b, a) };
+                    self.checked.clear();
+                    for k in &self.visible[start..=end] {
+                        self.checked.insert(k.clone());
+                    }
+                    self.selected = target;
+                }
+                self.render(ui);
+            }
+            "toggle-all" => {
+                let all = !self.visible.is_empty()
+                    && self.visible.iter().all(|k| self.checked.contains(k));
+                self.checked.clear();
+                if !all {
+                    for k in &self.visible {
+                        self.checked.insert(k.clone());
+                    }
+                } else {
+                    self.selected.clear();
+                    self.anchor.clear();
+                }
+                self.render(ui);
+            }
+            "select-all" => {
+                self.checked.clear();
+                for k in &self.visible {
+                    self.checked.insert(k.clone());
+                }
+                self.render(ui);
+            }
+            "select-clear" => {
+                self.checked.clear();
+                if !self.selected.is_empty() && self.visible.contains(&self.selected) {
+                    self.checked.insert(self.selected.clone());
+                    self.anchor = self.selected.clone();
+                } else {
+                    self.selected.clear();
+                    self.anchor.clear();
+                }
+                self.render(ui);
+            }
+            "context-open" => {
+                let key = id.to_string();
+                if !self.checked.contains(&key) {
+                    self.checked.clear();
+                    self.checked.insert(key.clone());
+                }
+                self.selected = key.clone();
+                self.anchor = key;
+                self.render(ui);
+            }
+            "pause-selected" => {
+                let visible_set: HashSet<&str> = self.visible.iter().map(String::as_str).collect();
+                let ids: Vec<String> = self
+                    .jobs
+                    .iter()
+                    .filter(|j| {
+                        self.checked.contains(&j.id)
+                            && visible_set.contains(j.id.as_str())
+                            && Bulk::Pause.accepts(j)
+                    })
+                    .map(|j| j.id.clone())
+                    .collect();
+                if ids.is_empty() {
+                    return;
+                }
+                if ids.len() == 1 {
+                    self.action(ui, service, root, "act", &ids[0]);
+                } else {
+                    let count = ids.len();
+                    self.ask(
+                        ui,
+                        Pending::Bulk(Bulk::Pause, ids),
+                        "暂停选中的任务？",
+                        format!("将暂停已选中的 {count} 个任务。定时会取消，已下载进度会保留。"),
+                        "暂停",
+                    );
+                }
+            }
+            "resume-selected" => {
+                let visible_set: HashSet<&str> = self.visible.iter().map(String::as_str).collect();
+                let mut resume_ids = Vec::new();
+                let mut retry_ids = Vec::new();
+                for j in &self.jobs {
+                    if !self.checked.contains(&j.id) || !visible_set.contains(j.id.as_str()) {
+                        continue;
+                    }
+                    if Bulk::Resume.accepts(j) {
+                        resume_ids.push(j.id.clone());
+                    } else if Bulk::Retry.accepts(j) {
+                        retry_ids.push(j.id.clone());
+                    }
+                }
+                let total = resume_ids.len() + retry_ids.len();
+                if total == 0 {
+                    return;
+                }
+                if total == 1 {
+                    let single_id = resume_ids
+                        .first()
+                        .or_else(|| retry_ids.first())
+                        .unwrap()
+                        .clone();
+                    self.action(ui, service, root, "act", &single_id);
+                } else {
+                    self.ask(
+                        ui,
+                        Pending::BulkResume(resume_ids, retry_ids),
+                        "继续选中的任务？",
+                        format!("将按队列顺序继续或重试已选中的 {total} 个任务。"),
+                        "继续",
+                    );
+                }
+            }
+            "delete-selected" => {
+                let visible_set: HashSet<&str> = self.visible.iter().map(String::as_str).collect();
+                let mut deletable = Vec::new();
+                let mut done_n = 0usize;
+                let mut incomplete_n = 0usize;
+                let mut active_n = 0usize;
+                for j in &self.jobs {
+                    if !self.checked.contains(&j.id) || !visible_set.contains(j.id.as_str()) {
+                        continue;
+                    }
+                    if Bulk::Remove.accepts(j) {
+                        if j.phase == Phase::Done {
+                            done_n += 1;
+                        } else {
+                            incomplete_n += 1;
+                        }
+                        deletable.push(j.id.clone());
+                    } else {
+                        active_n += 1;
+                    }
+                }
+                if deletable.is_empty() {
+                    if active_n > 0 {
+                        ui.set_info("选中的任务正在进行中或做种中，请先暂停/停止后再删除".into());
+                    }
+                    return;
+                }
+                if deletable.len() == 1 && active_n == 0 {
+                    self.action(ui, service, root, "remove", &deletable[0]);
+                } else {
+                    let mut body = format!("将删除 {count} 个任务", count = deletable.len());
+                    if done_n > 0 && incomplete_n > 0 {
+                        body.push_str(&format!(
+                            "（已完成 {done_n} 项保留磁盘文件，未完成 {incomplete_n} 项清理临时数据）"
+                        ));
+                    } else if done_n > 0 {
+                        body.push_str("，磁盘上的已完成文件会保留");
+                    } else {
+                        body.push_str("并清理未完成的临时数据");
+                    }
+                    if active_n > 0 {
+                        body.push_str(&format!("。已跳过 {active_n} 个进行中任务，请先暂停后再删"));
+                    }
+                    body.push('。');
+                    self.ask(
+                        ui,
+                        Pending::Bulk(Bulk::Remove, deletable),
+                        "删除选中的任务？",
+                        body,
+                        "删除",
+                    );
+                }
             }
             "previous" | "next" => {
                 if let Some(index) = self.visible.iter().position(|key| *key == self.selected) {
@@ -968,6 +1360,9 @@ impl View {
                         (index + 1).min(self.visible.len() - 1)
                     };
                     self.selected = self.visible[next].clone();
+                    self.anchor = self.selected.clone();
+                    self.checked.clear();
+                    self.checked.insert(self.selected.clone());
                     self.render(ui);
                     ui.invoke_scroll_to(next as i32);
                 }
@@ -985,6 +1380,8 @@ impl View {
                     page,
                 };
                 self.selected.clear();
+                self.checked.clear();
+                self.anchor.clear();
                 service.send(Command::History(wanted));
                 self.render(ui);
                 ui.invoke_scroll_to(0);
@@ -1062,8 +1459,26 @@ impl View {
             "confirm" => {
                 ui.set_modal(0);
                 match self.pending.take() {
-                    Some(Pending::Bulk(action, ids)) => service.send(Command::Bulk(action, ids)),
-                    Some(Pending::Remove(key)) => service.send(Command::Remove(key)),
+                    Some(Pending::Bulk(action, ids)) => {
+                        if action == Bulk::Remove || action == Bulk::Clear {
+                            for id in &ids {
+                                self.checked.remove(id);
+                            }
+                        }
+                        service.send(Command::Bulk(action, ids));
+                    }
+                    Some(Pending::BulkResume(resume_ids, retry_ids)) => {
+                        if !resume_ids.is_empty() {
+                            service.send(Command::Bulk(Bulk::Resume, resume_ids));
+                        }
+                        if !retry_ids.is_empty() {
+                            service.send(Command::Bulk(Bulk::Retry, retry_ids));
+                        }
+                    }
+                    Some(Pending::Remove(key)) => {
+                        self.checked.remove(&key);
+                        service.send(Command::Remove(key));
+                    }
                     Some(Pending::Pause(key)) => service.send(Command::Toggle(key)),
                     Some(Pending::PublicMagnet(key)) => {
                         service.send(Command::SetPublicMagnet(key, true))
@@ -1123,6 +1538,11 @@ impl View {
                             }
                             .into(),
                         );
+                    }
+                    "open-bt-peers" => {
+                        if !self.selected.is_empty() {
+                            ui.set_modal(10);
+                        }
                     }
                     "folder" => {
                         if let Err(e) = completion::open_folder(&j.folder) {
@@ -1383,6 +1803,7 @@ pub fn run() -> Result<(), String> {
     // Once created it must stay alive even after the last hidden job finishes.
     let tray_icon = Rc::new(std::cell::OnceCell::new());
     let close_tray = tray_icon.clone();
+    let close_tray_btn = tray_icon.clone();
     // Only start hidden if the user explicitly requested it and there is
     // already a native menu through which the window can be restored.
     let start_in_tray = cfg!(windows)
@@ -1427,7 +1848,7 @@ pub fn run() -> Result<(), String> {
             if let Some(web) = &snap.web {
                 v.web.apply_snapshot(&ui, web, snap.saved, &snap.error);
             }
-            if ui.get_modal() == 3 && ui.get_section() == 10 {
+            if ui.get_modal() == 3 && matches!(ui.get_section(), 4 | 10) {
                 advanced_settings::update_filter_info(
                     &ui,
                     ui.get_ip_filter_on(),
@@ -1469,7 +1890,10 @@ pub fn run() -> Result<(), String> {
                 ui.set_info("系统未授予防休眠请求".into());
             }
             let icon = tray_icon.get().and_then(Option::as_ref);
-            if snap.saved && matches!(ui.get_modal(), 3 | 5) {
+            if snap.saved
+                && (ui.get_modal() == 5
+                    || (ui.get_modal() == 3 && !matches!(ui.get_section(), 13 | 14)))
+            {
                 ui.set_busy(false);
                 ui.set_modal(0);
                 ui.set_info("设置已保存".into());
@@ -1482,10 +1906,10 @@ pub fn run() -> Result<(), String> {
                 v.recent.show(&ui);
             }
             if !snap.error.is_empty() {
-                if ui.get_modal() == 13 {
+                if ui.get_modal() == 3 && ui.get_section() == 13 {
                     ui.set_auto_notice(snap.error.clone().into());
                     ui.set_busy(false);
-                } else if ui.get_modal() == 14 {
+                } else if ui.get_modal() == 3 && ui.get_section() == 14 {
                     ui.set_web_notice(snap.error.clone().into());
                     ui.set_busy(false);
                 } else if matches!(ui.get_modal(), 1 | 3 | 4 | 5 | 11) {
@@ -1500,6 +1924,9 @@ pub fn run() -> Result<(), String> {
             }
             if let Some(id) = snap.created {
                 v.selected = id.clone();
+                v.anchor = id.clone();
+                v.checked.clear();
+                v.checked.insert(id.clone());
                 ui.set_busy(false);
                 ui.set_modal(0);
                 ui.set_selected_filter(0);
@@ -1625,6 +2052,33 @@ pub fn run() -> Result<(), String> {
                         "done" => ui.set_torrent_done_folder(path),
                         _ => {}
                     }
+                }
+                return;
+            }
+            if cmd == "win-close" {
+                let mut v = state.borrow_mut();
+                if ui.get_modal() != 0 {
+                    if !ui.get_busy() {
+                        ui.set_modal(0);
+                    }
+                } else if cfg!(windows)
+                    && (v.settings.desktop.close == WindowClose::AlwaysTray
+                        || (v.settings.desktop.close == WindowClose::ActiveTray && v.active()))
+                    && close_tray_btn.get_or_init(|| tray(&ui)).is_some()
+                {
+                    if v.hide_seen || !v.settings.desktop.tray_hint {
+                        let _ = ui.hide();
+                    } else {
+                        v.ask(
+                            &ui,
+                            Pending::Hide,
+                            "转到系统托盘？",
+                            "下载将在后台继续。点击托盘中的 OFDown 图标可重新打开窗口。".into(),
+                            "后台下载",
+                        );
+                    }
+                } else {
+                    v.request_exit(&ui);
                 }
                 return;
             }

@@ -1,0 +1,954 @@
+// 统一视觉令牌、矢量图标与基础控件库（黑白平面瑞士极简风格）
+import { ScrollView } from "std-widgets.slint";
+
+export global Ink {
+    in-out property <bool> windows: true;
+    in-out property <bool> dark: false;
+    out property <string> font: windows ? "Microsoft YaHei UI" : "";
+    out property <string> font-display: windows ? "Segoe UI" : "";
+
+    // 色彩层级：浅/深双主题严格保持 4.5:1 以上对比度
+    out property <color> bg: dark ? #121214 : #ffffff;
+    out property <color> surface: dark ? #18181b : #f6f6f7;
+    out property <color> card: dark ? #1c1c20 : #fbfbfc;
+    out property <color> soft: dark ? #26262c : #ececef;
+    out property <color> soft-hover: dark ? #2f2f37 : #e2e2e7;
+    out property <color> line: dark ? #2d2d34 : #e2e2e6;
+    out property <color> line-strong: dark ? #464652 : #c7c7cf;
+    out property <color> fg: dark ? #f5f5f7 : #111114;
+    out property <color> muted: dark ? #9c9ca6 : #5a5a64;
+    out property <color> subtle: dark ? #787882 : #767680;
+    out property <color> danger: dark ? #ef5350 : #c62828;
+    out property <color> danger-soft: dark ? #3a1f20 : #fdecec;
+    out property <color> overlay: dark ? #00000088 : #00000048;
+
+    // 统一圆角与全局建筑网格尺寸令牌
+    out property <length> r-sm: 4px;
+    out property <length> r-md: 6px;
+    out property <length> h-control: 34px;
+    out property <length> h-compact: 30px;
+    out property <length> h-titlebar: 52px;
+    out property <length> h-subheader: 60px;
+    out property <length> h-statusbar: 36px;
+    out property <length> h-settings-bar: 56px;
+    out property <length> w-side: 204px;
+    out property <length> w-side-narrow: 168px;
+    out property <length> pad-x: 24px;
+    out property <length> max-settings-w: 1020px;
+}
+
+export component Label inherits Text {
+    horizontal-alignment: left;
+    vertical-alignment: center;
+    color: Ink.fg;
+    font-size: 13px;
+    overflow: elide;
+}
+
+export component Hint inherits Label {
+    color: Ink.muted;
+    font-size: 12px;
+}
+
+export component Rule inherits Rectangle {
+    height: 1px;
+    background: Ink.line;
+    horizontal-stretch: 1;
+}
+
+// 统一 16x16 线性矢量图标组件（跨平台像素级对齐，不依赖系统图标字体）
+export component Icon inherits Rectangle {
+    in property <string> name;
+    in property <color> tint: Ink.fg;
+    in property <length> size: 15px;
+    in property <length> stroke-w: 1.5px;
+    width: size;
+    height: size;
+
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        stroke: root.tint;
+        stroke-width: root.stroke-w;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        commands:
+            root.name == "plus" ? "M 8 3 L 8 13 M 3 8 L 13 8" :
+            root.name == "play" ? "M 5 3.2 L 12.6 8 L 5 12.8 Z" :
+            root.name == "pause" ? "M 5 3.2 L 5 12.8 M 11 3.2 L 11 12.8" :
+            root.name == "trash" ? "M 2.8 4.4 L 13.2 4.4 M 6 4.4 L 6 2.8 L 10 2.8 L 10 4.4 M 4.2 4.4 L 4.8 13.2 L 11.2 13.2 L 11.8 4.4 M 6.8 7 L 6.8 10.6 M 9.2 7 L 9.2 10.6" :
+            root.name == "settings" ? "M 8 5.6 A 2.4 2.4 0 1 1 8 10.4 A 2.4 2.4 0 1 1 8 5.6 M 8 1.8 L 8 3.5 M 8 12.5 L 8 14.2 M 1.8 8 L 3.5 8 M 12.5 8 L 14.2 8 M 3.6 3.6 L 4.8 4.8 M 11.2 11.2 L 12.4 12.4 M 12.4 3.6 L 11.2 4.8 M 4.8 11.2 L 3.6 12.4" :
+            root.name == "search" ? "M 7 2.5 A 4.5 4.5 0 1 1 7 11.5 A 4.5 4.5 0 1 1 7 2.5 M 10.3 10.3 L 13.6 13.6" :
+            root.name == "close" ? "M 3.6 3.6 L 12.4 12.4 M 12.4 3.6 L 3.6 12.4" :
+            root.name == "min" ? "M 3 8 L 13 8" :
+            root.name == "max" ? "M 3.4 3.4 L 12.6 3.4 L 12.6 12.6 L 3.4 12.6 Z" :
+            root.name == "restore" ? "M 5.4 3.2 L 12.8 3.2 L 12.8 10.6 M 3.2 5.4 L 10.6 5.4 L 10.6 12.8 L 3.2 12.8 Z" :
+            root.name == "back" ? "M 10.5 3.2 L 5.2 8 L 10.5 12.8" :
+            root.name == "check" ? "M 3.2 8.4 L 6.4 11.6 L 12.8 4.4" :
+            root.name == "all" ? "M 2.5 2.5 L 7 2.5 L 7 7 L 2.5 7 Z M 9 2.5 L 13.5 2.5 L 13.5 7 L 9 7 Z M 2.5 9 L 7 9 L 7 13.5 L 2.5 13.5 Z M 9 9 L 13.5 9 L 13.5 13.5 L 9 13.5 Z" :
+            root.name == "download" ? "M 8 2.4 L 8 10.4 M 4.6 7 L 8 10.6 L 11.4 7 M 2.8 13 L 13.2 13" :
+            root.name == "alert" ? "M 8 2.4 L 13.8 13 L 2.2 13 Z M 8 6.4 L 8 9.6 M 8 11.3 L 8 11.5" :
+            root.name == "folder" ? "M 2 4 L 6.2 4 L 7.6 5.6 L 14 5.6 L 14 12.6 L 2 12.6 Z" :
+            root.name == "speed" ? "M 2.4 11.6 A 6 6 0 1 1 13.6 11.6 M 8 9.8 L 11.2 6.6" :
+            root.name == "globe" ? "M 8 2 A 6 6 0 1 1 8 14 A 6 6 0 1 1 8 2 M 2 8 L 14 8 M 8 2 C 5.5 4.5 5.5 11.5 8 14 M 8 2 C 10.5 4.5 10.5 11.5 8 14" :
+            root.name == "nodes" ? "M 8 3 A 1.6 1.6 0 1 1 8 6.2 A 1.6 1.6 0 1 1 8 3 M 3.5 10.6 A 1.6 1.6 0 1 1 3.5 13.8 A 1.6 1.6 0 1 1 3.5 10.6 M 12.5 10.6 A 1.6 1.6 0 1 1 12.5 13.8 A 1.6 1.6 0 1 1 12.5 10.6 M 7 5.8 L 4.5 10.8 M 9 5.8 L 11.5 10.8 M 5.1 12.2 L 10.9 12.2" :
+            root.name == "shield" ? "M 8 2 L 13 4 L 13 8.2 C 13 11.2 10.7 13.1 8 14 C 5.3 13.1 3 11.2 3 8.2 L 3 4 Z" :
+            root.name == "upload" ? "M 8 12.8 L 8 4.8 M 4.6 8.2 L 8 4.6 L 11.4 8.2 M 2.8 2.6 L 13.2 2.6" :
+            root.name == "rss" ? "M 3.2 12.4 A 0.8 0.8 0 1 1 3.2 12.6 M 3 8.2 A 5 5 0 0 1 8 13.2 M 3 3.4 A 9.8 9.8 0 0 1 12.8 13.2" :
+            root.name == "monitor" ? "M 2 3 L 14 3 L 14 10.8 L 2 10.8 Z M 5.6 13.4 L 10.4 13.4 M 8 10.8 L 8 13.4" :
+            root.name == "file" ? "M 3.4 2 L 9.8 2 L 12.6 4.8 L 12.6 14 L 3.4 14 Z M 9.8 2 L 9.8 4.8 L 12.6 4.8 M 5.6 8 L 10.4 8 M 5.6 10.8 L 9 10.8" :
+            root.name == "info" ? "M 8 2 A 6 6 0 1 1 8 14 A 6 6 0 1 1 8 2 M 8 7.2 L 8 11.2 M 8 4.8 L 8 5.1" :
+            root.name == "palette" ? "M 8 2.4 L 10 6.2 L 14 6.8 L 11 9.8 L 11.8 13.6 L 8 11.6 L 4.2 13.6 L 5 9.8 L 2 6.8 L 6 6.2 Z" :
+            root.name == "chevron-down" ? "M 4 6.2 L 8 10.2 L 12 6.2" :
+            root.name == "chevron-right" ? "M 6.2 4 L 10.2 8 L 6.2 12" :
+            root.name == "sort" ? "M 5.4 3 L 5.4 13 M 3 10.4 L 5.4 13 L 7.8 10.4 M 10.6 13 L 10.6 3 M 8.2 5.6 L 10.6 3 L 13 5.6" :
+            root.name == "copy" ? "M 5.6 5.6 L 12.8 5.6 L 12.8 13.2 L 5.6 13.2 Z M 3.2 10.4 L 3.2 2.8 L 10.4 2.8" :
+            root.name == "refresh" ? "M 13 7.8 A 5 5 0 1 1 11.4 4.2 M 11.8 2 L 11.8 4.8 L 9 4.8" :
+            root.name == "sun" ? "M 8 5 A 3 3 0 1 1 8 11 A 3 3 0 1 1 8 5 M 8 1.6 L 8 3 M 8 13 L 8 14.4 M 1.6 8 L 3 8 M 13 8 L 14.4 8 M 3.5 3.5 L 4.5 4.5 M 11.5 11.5 L 12.5 12.5 M 12.5 3.5 L 11.5 4.5 M 4.5 11.5 L 3.5 12.5" :
+            root.name == "moon" ? "M 10.8 2.4 A 5.8 5.8 0 1 0 13.6 10.6 A 4.8 4.8 0 1 1 10.8 2.4 Z" :
+            root.name == "paste" ? "M 5.6 2.4 L 10.4 2.4 L 10.4 4.4 L 5.6 4.4 Z M 4.8 3.4 L 3.2 3.4 L 3.2 13.6 L 12.8 13.6 L 12.8 3.4 L 11.2 3.4 M 5.8 7.8 L 10.2 7.8 M 5.8 10.4 L 9 10.4" :
+            root.name == "logo" ? "M 8 2.5 L 8 10.2 M 4.6 7 L 8 10.5 L 11.4 7 M 3 13 L 13 13" :
+            "M 4 8 L 12 8";
+    }
+}
+
+// 文件类型角标（线描折角文件轮廓 + 短后缀）
+export component FileMark inherits Rectangle {
+    in property <string> extension;
+    width: 28px;
+    height: 32px;
+    Path {
+        x: 1px;
+        y: 1px;
+        width: 26px;
+        height: 30px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 26;
+        viewbox-height: 30;
+        stroke: root.extension == "!" ? Ink.danger : Ink.line-strong;
+        stroke-width: 1.3px;
+        fill: Ink.bg;
+        commands: "M 0 0 L 17 0 L 26 9 L 26 30 L 0 30 Z M 17 0 L 17 9 L 26 9";
+    }
+    Label {
+        x: 2px;
+        y: 12px;
+        width: parent.width - 4px;
+        height: 15px;
+        horizontal-alignment: center;
+        font-size: root.extension == "!" ? 13px : root.extension.character-count > 3 ? 7.5px : 8.5px;
+        font-weight: 700;
+        color: root.extension == "!" ? Ink.danger : Ink.fg;
+        text: root.extension;
+    }
+}
+
+// 统一平面按钮（支持主实心 / 描边 / 透明 / 危险 / 可选左侧图标）
+export component Btn inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    in property <bool> primary;
+    in property <bool> outline;
+    in property <bool> danger;
+    in property <bool> enabled: true;
+    in property <bool> left-align;
+    in property <length> font-size: 13px;
+    callback clicked();
+
+    height: Ink.h-control;
+    border-radius: Ink.r-sm;
+    background:
+        !root.enabled ? (root.outline || root.primary ? Ink.surface : transparent) :
+        root.danger && (hit.pressed || hit.has-hover) ? Ink.danger :
+        hit.pressed ? (root.primary ? Ink.muted : Ink.soft-hover) :
+        root.primary ? Ink.fg :
+        hit.has-hover ? Ink.soft :
+        transparent;
+    border-width: root.outline || keys.has-focus ? 1px : 0px;
+    border-color:
+        keys.has-focus ? Ink.fg :
+        root.danger && root.enabled && hit.has-hover ? Ink.danger :
+        root.primary && root.enabled ? Ink.fg :
+        Ink.line-strong;
+
+    animate background { duration: 120ms; }
+    animate border-color { duration: 120ms; }
+
+    property <color> fg-col:
+        !root.enabled ? Ink.subtle :
+        root.danger && (hit.has-hover || hit.pressed) ? #ffffff :
+        root.danger ? Ink.danger :
+        root.primary ? Ink.bg :
+        Ink.fg;
+
+    HorizontalLayout {
+        padding-left: root.left-align ? 10px : 12px;
+        padding-right: root.left-align ? 10px : 12px;
+        spacing: 6px;
+        alignment: root.left-align ? start : center;
+        if root.icon != "": VerticalLayout {
+            alignment: center;
+            Icon { name: root.icon; size: 14px; tint: root.fg-col; }
+        }
+        Label {
+            text: root.label;
+            color: root.fg-col;
+            font-size: root.font-size;
+            font-weight: root.primary ? 600 : 400;
+            horizontal-alignment: root.left-align ? left : center;
+        }
+    }
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if e.text == Key.Return || e.text == " " { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// 顶部标题栏专用紧凑工具按钮（图标 + 文字）
+export component TopBtn inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    in property <bool> primary;
+    in property <bool> active;
+    in property <bool> danger;
+    in property <bool> enabled: true;
+    in property <int> badge: 0;
+    callback clicked();
+
+    height: 32px;
+    border-radius: Ink.r-sm;
+    horizontal-stretch: 0;
+    background:
+        !root.enabled ? transparent :
+        root.primary ? (hit.pressed ? Ink.muted : hit.has-hover ? Ink.fg.darker(0.1) : Ink.fg) :
+        root.danger && hit.has-hover ? Ink.danger-soft :
+        root.active ? Ink.soft-hover :
+        hit.pressed ? Ink.soft-hover :
+        hit.has-hover ? Ink.soft :
+        transparent;
+    border-width: root.active && !root.primary ? 1px : 0px;
+    border-color: Ink.line-strong;
+
+    animate background { duration: 120ms; }
+
+    property <color> fg-col:
+        !root.enabled ? Ink.subtle :
+        root.primary ? Ink.bg :
+        root.danger && hit.has-hover ? Ink.danger :
+        Ink.fg;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 5px;
+        alignment: center;
+        VerticalLayout {
+            alignment: center;
+            Icon { name: root.icon; size: 14px; tint: root.fg-col; }
+        }
+        Label {
+            text: root.badge > 1 ? root.label + " (" + root.badge + ")" : root.label;
+            font-size: 12.5px;
+            font-weight: root.primary ? 600 : 500;
+            color: root.fg-col;
+            horizontal-alignment: center;
+        }
+    }
+
+    accessible-role: button;
+    accessible-label: root.label;
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+// 窗口控制按钮（最小化 / 最大化 / 关闭）
+export component WinCtrlBtn inherits Rectangle {
+    in property <string> icon;
+    in property <string> accessible;
+    in property <bool> is-close;
+    callback clicked();
+
+    width: 44px;
+    height: 100%;
+    background:
+        root.is-close && hit.pressed ? #a82020 :
+        root.is-close && hit.has-hover ? #d32f2f :
+        hit.pressed ? Ink.soft-hover :
+        hit.has-hover ? Ink.soft :
+        transparent;
+    animate background { duration: 100ms; }
+
+    Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        name: root.icon;
+        size: 12px;
+        stroke-w: 1.3px;
+        tint: root.is-close && (hit.has-hover || hit.pressed) ? #ffffff : Ink.fg;
+    }
+
+    accessible-role: button;
+    accessible-label: root.accessible;
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// 复选框（支持单行勾选与表头全选/半选状态）
+export component CheckBox inherits Rectangle {
+    in property <bool> checked;
+    in property <bool> partial;
+    in property <bool> enabled: true;
+    in property <string> accessible: "选择";
+    callback toggled();
+
+    width: 30px;
+    height: 30px;
+
+    Rectangle {
+        x: (parent.width - 15px) / 2;
+        y: (parent.height - 15px) / 2;
+        width: 15px;
+        height: 15px;
+        border-radius: 3px;
+        border-width: 1.3px;
+        border-color:
+            !root.enabled ? Ink.line :
+            root.checked || root.partial ? Ink.fg :
+            hit.has-hover ? Ink.fg : Ink.line-strong;
+        background:
+            !root.enabled ? Ink.surface :
+            root.checked || root.partial ? Ink.fg :
+            Ink.bg;
+        animate background { duration: 100ms; }
+        animate border-color { duration: 100ms; }
+
+        if root.checked && !root.partial: Icon {
+            x: 1.5px;
+            y: 1.5px;
+            name: "check";
+            size: 12px;
+            stroke-w: 2.1px;
+            tint: Ink.bg;
+        }
+        if root.partial: Rectangle {
+            x: 3.5px;
+            y: 6.5px;
+            width: 8px;
+            height: 2px;
+            background: Ink.bg;
+        }
+    }
+
+    accessible-role: checkbox;
+    accessible-label: root.accessible;
+    accessible-checked: root.checked;
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.toggled(); }
+    }
+}
+
+// 单行输入框
+export component Field inherits Rectangle {
+    in-out property <string> value <=> input.text;
+    in property <string> hint;
+    in property <bool> enabled: true;
+    in property <bool> secret: false;
+    callback edited();
+    callback accepted();
+    out property <bool> editing: input.has-focus;
+    forward-focus: input;
+
+    height: Ink.h-control;
+    border-radius: Ink.r-sm;
+    background: root.enabled ? Ink.bg : Ink.surface;
+    border-width: 1px;
+    border-color:
+        input.has-focus ? Ink.fg :
+        !root.enabled ? Ink.line :
+        Ink.line-strong;
+    clip: true;
+
+    if root.value == "": Hint {
+        x: 11px;
+        y: 0;
+        width: parent.width - 22px;
+        height: parent.height;
+        text: root.hint;
+        color: Ink.subtle;
+        font-size: 12.5px;
+    }
+    input := TextInput {
+        x: 11px;
+        y: 0;
+        width: parent.width - 22px;
+        height: parent.height;
+        font-size: 13px;
+        color: root.enabled ? Ink.fg : Ink.muted;
+        selection-background-color: Ink.fg;
+        selection-foreground-color: Ink.bg;
+        enabled: root.enabled;
+        single-line: true;
+        vertical-alignment: center;
+        input-type: root.secret ? InputType.password : InputType.text;
+        edited => { root.edited(); }
+        accepted => { root.accepted(); }
+    }
+}
+
+// 多行文本输入/只读框
+export component TrackerList inherits Rectangle {
+    in-out property <string> value;
+    in property <string> hint;
+    in property <bool> readonly;
+    in property <bool> enabled: true;
+    callback edited();
+    forward-focus: input;
+
+    min-height: 76px;
+    border-width: 1px;
+    border-radius: Ink.r-sm;
+    background: root.readonly || !root.enabled ? Ink.surface : Ink.bg;
+    border-color: input.has-focus ? Ink.fg : root.readonly || !root.enabled ? Ink.line : Ink.line-strong;
+    clip: true;
+
+    if root.value == "": Hint {
+        x: 11px;
+        y: 9px;
+        width: parent.width - 22px;
+        height: parent.height - 18px;
+        wrap: word-wrap;
+        vertical-alignment: top;
+        color: Ink.subtle;
+        text: root.hint;
+    }
+    scroll := ScrollView {
+        x: 6px;
+        y: 4px;
+        width: parent.width - 12px;
+        height: parent.height - 8px;
+        content-width: self.visible-width;
+        content-height: max(self.visible-height, input.preferred-height + 8px);
+        input := TextInput {
+            x: 4px;
+            y: 4px;
+            width: parent.width - 8px;
+            text <=> root.value;
+            single-line: false;
+            read-only: root.readonly;
+            enabled: root.enabled;
+            font-size: 12.5px;
+            wrap: char-wrap;
+            vertical-alignment: top;
+            color: root.enabled ? Ink.fg : Ink.muted;
+            page-height: scroll.visible-height;
+            selection-background-color: Ink.fg;
+            selection-foreground-color: Ink.bg;
+            edited => { root.edited(); }
+            cursor-position-changed(p) => {
+                if p.y + scroll.content-y < 0px {
+                    scroll.content-y = -p.y;
+                } else if p.y + scroll.content-y + 22px > scroll.visible-height {
+                    scroll.content-y = min(0px, scroll.visible-height - p.y - 22px);
+                }
+            }
+        }
+    }
+}
+
+// 现代平面胶囊开关（替代生硬的文字按钮）
+export component Switch inherits Rectangle {
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    in property <string> accessible;
+    callback toggled();
+
+    width: 38px;
+    height: 22px;
+    border-radius: 11px;
+    background:
+        !root.enabled ? Ink.soft :
+        root.checked ? Ink.fg : Ink.line-strong;
+    animate background { duration: 130ms; }
+
+    Rectangle {
+        x: root.checked ? 19px : 3px;
+        y: 3px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: root.checked ? Ink.bg : #ffffff;
+        animate x { duration: 130ms; easing: ease-out; }
+    }
+
+    accessible-role: checkbox;
+    accessible-label: root.accessible;
+    accessible-checked: root.checked;
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.checked = !root.checked; root.toggled(); }
+    }
+}
+
+// 规范设置开关行（支持可选副标题说明）
+export component SettingToggle inherits Rectangle {
+    in property <string> label;
+    in property <string> desc;
+    in property <bool> enabled: true;
+    in-out property <bool> checked;
+    callback toggled();
+
+    min-height: root.desc == "" ? 38px : 48px;
+    vertical-stretch: 0;
+    background: transparent;
+
+    HorizontalLayout {
+        spacing: 16px;
+        alignment: space-between;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Label {
+                text: root.label;
+                font-size: 13px;
+                font-weight: 500;
+                color: root.enabled ? Ink.fg : Ink.muted;
+                wrap: word-wrap;
+            }
+            if root.desc != "": Hint {
+                text: root.desc;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Switch {
+                checked <=> root.checked;
+                enabled: root.enabled;
+                accessible: root.label;
+                toggled => { root.toggled(); }
+            }
+        }
+    }
+}
+
+// 分段选择器（统一高 32px，对齐整齐）
+export component Segmented inherits Rectangle {
+    in property <[string]> options;
+    in-out property <int> selected;
+    in property <bool> enabled: true;
+    callback changed-index(int);
+
+    height: 32px;
+    border-radius: Ink.r-sm;
+    background: Ink.surface;
+    border-width: 1px;
+    border-color: Ink.line;
+    clip: true;
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        for opt[i] in root.options: Rectangle {
+            horizontal-stretch: 1;
+            border-radius: 3px;
+            background:
+                root.selected == i ? (root.enabled ? Ink.fg : Ink.line-strong) :
+                seg-hit.has-hover && root.enabled ? Ink.soft : transparent;
+            animate background { duration: 110ms; }
+            Label {
+                x: 8px;
+                width: parent.width - 16px;
+                height: parent.height;
+                horizontal-alignment: center;
+                font-size: 12.5px;
+                font-weight: root.selected == i ? 600 : 400;
+                color:
+                    !root.enabled ? Ink.subtle :
+                    root.selected == i ? Ink.bg : Ink.fg;
+                text: opt;
+            }
+            seg-hit := TouchArea {
+                enabled: root.enabled;
+                mouse-cursor: root.enabled ? pointer : default;
+                clicked => {
+                    root.selected = i;
+                    root.changed-index(i);
+                }
+            }
+        }
+    }
+}
+
+// 详情面板属性键值行
+export component Fact inherits Rectangle {
+    in property <string> title;
+    in property <string> value;
+    in property <bool> clickable;
+    callback clicked();
+
+    height: 30px;
+    border-radius: 3px;
+    background: root.clickable && hit.has-hover ? Ink.soft : transparent;
+
+    HorizontalLayout {
+        padding-left: 4px;
+        padding-right: 4px;
+        spacing: 8px;
+        Hint { width: 68px; horizontal-stretch: 0; text: root.title; }
+        Label {
+            horizontal-stretch: 1;
+            horizontal-alignment: right;
+            font-size: 12.5px;
+            color: Ink.fg;
+            font-weight: root.clickable ? 500 : 400;
+            text: root.value;
+        }
+    }
+    hit := TouchArea {
+        enabled: root.clickable;
+        visible: root.clickable;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+// BT 速度曲线图
+export component RateChart inherits Rectangle {
+    in property <[float]> samples;
+    in property <int> count;
+    clip: true;
+    Rule { y: 0px; }
+    Rule { y: parent.height / 2; }
+    Rule { y: parent.height - 1px; }
+    for sample[i] in root.samples: Rectangle {
+        x: i * (root.width - 6px) / 29 + 3px;
+        y: 0;
+        width: (root.width - 6px) / 29;
+        height: root.height;
+        visible: i >= 30 - root.count;
+        if i < 29: Path {
+            x: 0;
+            y: 0;
+            fit: preserve;
+            stroke: Ink.fg;
+            stroke-width: 2px;
+            MoveTo { x: 0; y: (root.height / 1px - 6) * (1 - sample) + 3; }
+            LineTo { x: (root.width / 1px - 6) / 29; y: (root.height / 1px - 6) * (1 - root.samples[min(29, i + 1)]) + 3; }
+        }
+        if i == 29: Rectangle {
+            width: 6px;
+            height: 6px;
+            border-radius: 3px;
+            background: Ink.fg;
+            x: -3px;
+            y: (parent.height - 6px) * (1 - sample);
+        }
+    }
+}
+
+// 设置卡片区块容器（平面 1px 描边 + 紧凑清晰的标题/副标题 + 顶对齐）
+export component SettingCard inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    border-radius: Ink.r-md;
+    background: Ink.card;
+    border-width: 1px;
+    border-color: Ink.line;
+    horizontal-stretch: 1;
+
+    VerticalLayout {
+        padding-top: 16px;
+        padding-bottom: 18px;
+        padding-left: 20px;
+        padding-right: 20px;
+        spacing: 12px;
+        alignment: start;
+        if root.title != "": VerticalLayout {
+            vertical-stretch: 0;
+            alignment: start;
+            spacing: 2px;
+            Label { text: root.title; font-size: 13.5px; font-weight: 600; height: 20px; }
+            if root.subtitle != "": Hint { text: root.subtitle; font-size: 12px; wrap: word-wrap; }
+            Rectangle { height: 8px; }
+            Rule {}
+        }
+        @children
+    }
+}
+
+// 规范带开关的参数行：左侧标题/说明，右侧 [输入框 / 扩展控件] + [开关] 严格垂直居中并右对齐
+export component SettingSwitchFieldRow inherits Rectangle {
+    in property <string> label;
+    in property <string> desc;
+    in property <bool> enabled: true;
+    in-out property <bool> checked;
+    callback toggled();
+
+    min-height: root.desc == "" ? 40px : 48px;
+    vertical-stretch: 0;
+
+    HorizontalLayout {
+        spacing: 14px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Label {
+                text: root.label;
+                font-size: 13px;
+                font-weight: 500;
+                color: root.enabled ? Ink.fg : Ink.muted;
+                wrap: word-wrap;
+            }
+            if root.desc != "": Hint {
+                text: root.desc;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+        HorizontalLayout {
+            spacing: 12px;
+            alignment: end;
+            @children
+            VerticalLayout {
+                alignment: center;
+                Switch {
+                    checked <=> root.checked;
+                    enabled: root.enabled;
+                    accessible: root.label;
+                    toggled => { root.toggled(); }
+                }
+            }
+        }
+    }
+}
+
+// 表单标签 + 控件垂直组合（不随兄弟高度拉伸）
+export component FormItem inherits VerticalLayout {
+    in property <string> label;
+    spacing: 6px;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    alignment: start;
+    Hint { text: root.label; font-size: 12px; color: Ink.muted; height: 18px; }
+    @children
+}
+
+// 设置页右键菜单 / 下拉菜单单项
+export component MenuItemBtn inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    in property <string> shortcut;
+    in property <bool> enabled: true;
+    in property <bool> danger;
+    in property <bool> active;
+    callback clicked();
+
+    height: 32px;
+    border-radius: 3px;
+    background:
+        !root.enabled ? transparent :
+        root.danger && hit.has-hover ? Ink.danger-soft :
+        root.active ? Ink.fg :
+        hit.has-hover ? Ink.soft :
+        transparent;
+    property <color> fg-col:
+        !root.enabled ? Ink.subtle :
+        root.danger && hit.has-hover ? Ink.danger :
+        root.danger ? Ink.danger :
+        root.active ? Ink.bg :
+        Ink.fg;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+        if root.icon != "": VerticalLayout {
+            alignment: center;
+            Icon { name: root.icon; size: 13.5px; tint: root.fg-col; }
+        }
+        Label {
+            horizontal-stretch: 1;
+            text: root.label;
+            font-size: 12.5px;
+            color: root.fg-col;
+            font-weight: root.active ? 600 : 400;
+        }
+        if root.shortcut != "": Hint {
+            text: root.shortcut;
+            font-size: 11px;
+            color: root.active ? Ink.bg : Ink.subtle;
+            horizontal-alignment: right;
+        }
+    }
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+// 表格可点击排序 + 可自由拖拽调整宽度的列头组件
+export component ColHeader inherits Rectangle {
+    in property <string> label;
+    in-out property <length> col-width;
+    in property <length> min-col-width: 52px;
+    in property <bool> align-right;
+    in property <bool> align-center;
+    in property <bool> sort-active;
+    in property <bool> sort-desc;
+    callback sorted();
+
+    private property <length> drag-start-abs-x;
+    private property <length> drag-start-w;
+
+    width: root.col-width;
+    height: 100%;
+    background: sort-hit.has-hover ? Ink.soft : transparent;
+
+    HorizontalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width - 4px;
+        height: parent.height;
+        padding-left: 8px;
+        padding-right: 6px;
+        spacing: 4px;
+        alignment: root.align-right ? end : root.align-center ? center : start;
+
+        Label {
+            text: root.label;
+            font-size: 11.5px;
+            font-weight: root.sort-active ? 700 : 600;
+            color: root.sort-active ? Ink.fg : Ink.muted;
+            horizontal-alignment: root.align-right ? right : root.align-center ? center : left;
+        }
+        if root.sort-active: VerticalLayout {
+            alignment: center;
+            Path {
+                width: 7px;
+                height: 5px;
+                viewbox-x: 0;
+                viewbox-y: 0;
+                viewbox-width: 7;
+                viewbox-height: 5;
+                fill: Ink.fg;
+                commands: root.sort-desc ? "M 0 0 L 7 0 L 3.5 5 Z" : "M 3.5 0 L 7 5 L 0 5 Z";
+            }
+        }
+    }
+
+    sort-hit := TouchArea {
+        x: 0;
+        y: 0;
+        width: max(0px, parent.width - 5px);
+        height: parent.height;
+        mouse-cursor: pointer;
+        clicked => { root.sorted(); }
+    }
+
+    // 右侧竖分隔线与拖拽手柄（悬停/拖动高亮，使用绝对坐标防抖动）
+    Rectangle {
+        x: parent.width - (resize-hit.has-hover || resize-hit.pressed ? 2px : 1px);
+        y: resize-hit.has-hover || resize-hit.pressed ? 0px : 7px;
+        width: resize-hit.has-hover || resize-hit.pressed ? 2px : 1px;
+        height: resize-hit.has-hover || resize-hit.pressed ? parent.height : parent.height - 14px;
+        background: resize-hit.has-hover || resize-hit.pressed ? Ink.fg : Ink.line-strong;
+    }
+
+    resize-hit := TouchArea {
+        x: parent.width - 5px;
+        y: 0;
+        width: 10px;
+        height: parent.height;
+        mouse-cursor: col-resize;
+        pointer-event(e) => {
+            if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                root.drag-start-abs-x = self.absolute-position.x + self.mouse-x;
+                root.drag-start-w = root.col-width;
+            }
+        }
+        moved => {
+            if self.pressed {
+                root.col-width = max(root.min-col-width, root.drag-start-w + (self.absolute-position.x + self.mouse-x - root.drag-start-abs-x));
+            }
+        }
+    }
+}
+
+// 表格内嵌双层反色百分比进度条（黑白高对比，零色差）
+export component ProgressBarCell inherits Rectangle {
+    in property <float> ratio;
+    in property <string> text;
+    in property <bool> danger;
+
+    height: 20px;
+    border-radius: 3px;
+    background: Ink.soft;
+    border-width: 1px;
+    border-color: Ink.line-strong;
+    clip: true;
+
+    Label {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        font-size: 11px;
+        font-weight: 600;
+        color: Ink.fg;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: parent.width * max(0.0, min(1.0, root.ratio));
+        height: parent.height;
+        background: root.danger ? Ink.danger : Ink.fg;
+        clip: true;
+
+        Label {
+            x: 0;
+            y: 0;
+            width: root.width;
+            height: parent.height;
+            text: root.text;
+            font-size: 11px;
+            font-weight: 600;
+            color: root.danger ? #ffffff : Ink.bg;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}

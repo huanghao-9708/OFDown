@@ -29,7 +29,7 @@ impl Draft {
         self.fetching = snap.fetching;
         ui.set_rss_fetching(snap.fetching);
 
-        let modal_open = ui.get_modal() == 13;
+        let modal_open = ui.get_modal() == 3 && ui.get_section() == 13;
         if !modal_open || !was_dirty {
             self.profile = snap.profile.clone();
             was_dirty = false;
@@ -94,7 +94,8 @@ impl Draft {
         self.sync_header_and_lists_to_ui(ui);
         self.sync_selected_rule_to_ui(ui);
         self.refresh_rule_preview(ui);
-        ui.set_modal(13);
+        ui.set_section(13);
+        ui.set_modal(3);
     }
 
     pub fn action(&mut self, ui: &App, service: &Service, cmd: &str, id: &str) -> bool {

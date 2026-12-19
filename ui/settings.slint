@@ -1,0 +1,1665 @@
+// 独立全屏设置页面：左侧分组导航栏 + 右侧流式对齐功能卡片
+import { ListView, ScrollView, AboutSlint, Palette } from "std-widgets.slint";
+import {
+    RssFeedRow, RssArticleRow, RssRuleRow, RuleFeedRow, RulePreviewRow,
+    WatchFolderRow, WatchCandidateRow
+} from "types.slint";
+import {
+    Ink, Label, Hint, Rule, Icon, Btn, Field, TrackerList,
+    SettingToggle, SettingSwitchFieldRow, Segmented, Fact, SettingCard, FormItem
+} from "theme.slint";
+
+component NavGroupLabel inherits Text {
+    color: Ink.subtle;
+    font-size: 11px;
+    font-weight: 600;
+    height: 22px;
+    vertical-alignment: bottom;
+}
+
+component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    in property <bool> active;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 34px;
+    border-radius: Ink.r-sm;
+    background:
+        root.active ? Ink.fg :
+        hit.has-hover && root.enabled ? Ink.soft :
+        transparent;
+    animate background { duration: 110ms; }
+
+    property <color> fg-col:
+        !root.enabled ? Ink.subtle :
+        root.active ? Ink.bg :
+        Ink.fg;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 9px;
+        VerticalLayout {
+            alignment: center;
+            Icon { name: root.icon; size: 14.5px; tint: root.fg-col; }
+        }
+        Label {
+            horizontal-stretch: 1;
+            text: root.label;
+            font-size: 13px;
+            font-weight: root.active ? 600 : 400;
+            color: root.fg-col;
+        }
+    }
+
+    hit := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SettingsPage inherits Rectangle {
+    // 全局状态
+    in property <length> side-w: Ink.w-side;
+    in property <string> version;
+    in property <string> build-info;
+    in property <string> shortcut-key: "Ctrl";
+    in property <bool> windows-desktop;
+    in property <bool> bt-enabled;
+    in property <bool> busy;
+    in property <bool> refreshing;
+    in-out property <int> section;
+    in-out property <string> warning;
+
+    // 通用与下载 / 备用限速
+    in-out property <bool> single;
+    in-out property <bool> categorize;
+    in-out property <bool> notify;
+    in-out property <bool> reveal;
+    in-out property <string> speed-limit;
+    in-out property <string> range-limit;
+    in-out property <string> slots;
+    in-out property <string> retries;
+    in-out property <int> rate-mode;
+    in-out property <string> alternate-kib;
+    in-out property <string> rate-from;
+    in-out property <string> rate-until;
+
+    // 保存目录
+    in-out property <string> default-folder;
+    in-out property <string> archive-group;
+    in-out property <string> recent-limit;
+    in-out property <string> torrent-add-folder;
+    in-out property <string> torrent-done-folder;
+
+    // 桌面与系统
+    in-out property <int> close-mode;
+    in-out property <bool> double-pause;
+    in-out property <bool> double-reveal;
+    in-out property <bool> start-minimized;
+    in-out property <bool> tray-always;
+    in-out property <bool> tray-hint;
+    in-out property <bool> prevent-sleep;
+    in-out property <string> login-status;
+    in-out property <string> association-status;
+
+    // 网络代理与绑定
+    in-out property <int> proxy-mode;
+    in-out property <string> proxy;
+    in-out property <bool> http-proxy-auth;
+    in-out property <string> http-proxy-user;
+    in-out property <string> http-proxy-pass;
+    in-out property <bool> http-proxy-has-pass;
+    in-out property <int> bt-proxy-mode;
+    in-out property <string> bt-proxy-host;
+    in-out property <string> bt-proxy-port;
+    in-out property <bool> bt-proxy-auth;
+    in-out property <string> bt-proxy-user;
+    in-out property <string> bt-proxy-pass;
+    in-out property <bool> bt-proxy-has-pass;
+    in-out property <string> bind-ip;
+    in-out property <string> bind-ip-hints;
+
+    // BT 与磁力 + 在线 Tracker 订阅
+    in-out property <int> dht-mode;
+    in-out property <bool> local-peers;
+    in-out property <string> manual-trackers;
+    in-out property <bool> subscribe;
+    in-out property <string> feed-url;
+    in-out property <string> feed-cache;
+    in-out property <string> feed-info;
+
+    // BT 队列与连接过滤
+    in-out property <string> bt-slots;
+    in-out property <string> probe-slots;
+    in-out property <bool> yield-slow;
+    in-out property <string> slow-seconds;
+    in-out property <string> slow-kib;
+    in-out property <bool> bt-global-limit-on;
+    in-out property <string> bt-global-limit;
+    in-out property <bool> bt-peer-limit-on;
+    in-out property <string> bt-peer-limit;
+    in-out property <bool> ip-filter-on;
+    in-out property <string> ip-filter-path;
+    in-out property <bool> ip-filter-trackers;
+    in-out property <string> blocked-ips;
+    in-out property <string> ip-filter-info;
+
+    // 做种与上传
+    in-out property <bool> seeding-enabled;
+    in-out property <bool> seeding-while-dl;
+    in-out property <bool> seeding-after-finish;
+    in-out property <string> seeding-upload-kib;
+    in-out property <string> seeding-alt-upload-kib;
+    in-out property <string> seeding-max-seeds;
+    in-out property <string> seeding-slow-kib;
+    in-out property <bool> seeding-ratio-on;
+    in-out property <string> seeding-ratio;
+    in-out property <bool> seeding-duration-on;
+    in-out property <string> seeding-duration-min;
+    in-out property <int> seeding-limit-action;
+    in-out property <bool> seeding-prevent-sleep;
+    in-out property <bool> seeding-listen-on;
+    in-out property <string> seeding-listen-port;
+    in-out property <int> seeding-port-mode;
+
+    // 诊断日志
+    in-out property <bool> log-enabled;
+    in-out property <string> log-folder;
+    in-out property <bool> log-rotate-size;
+    in-out property <string> log-max-kib;
+    in-out property <bool> log-prune-old;
+    in-out property <string> log-retain-value;
+    in-out property <int> log-retain-unit;
+
+    // RSS 与自动化
+    in-out property <int> auto-tab;
+    in-out property <bool> rss-enabled;
+    in-out property <string> rss-interval;
+    in-out property <string> rss-max-articles;
+    in-out property <bool> rss-auto-download;
+    in-out property <bool> rss-repack-proper;
+    in-out property <string> rss-new-name;
+    in-out property <string> rss-new-url;
+    in-out property <bool> rss-fetching;
+    in property <[RssFeedRow]> rss-feed-rows;
+    in property <[RssArticleRow]> rss-article-rows;
+    in-out property <string> rss-article-filter;
+    in property <[RssRuleRow]> rss-rule-rows;
+    in-out property <string> rule-selected-id;
+    in-out property <string> rule-name;
+    in-out property <bool> rule-enabled;
+    in-out property <bool> rule-regex;
+    in-out property <string> rule-must;
+    in-out property <string> rule-must-not;
+    in-out property <string> rule-episodes;
+    in-out property <bool> rule-smart;
+    in-out property <string> rule-category;
+    in-out property <bool> rule-save-other;
+    in-out property <string> rule-save-dir;
+    in-out property <string> rule-ignore-days;
+    in-out property <int> rule-add-mode;
+    in-out property <int> rule-layout;
+    in property <[RuleFeedRow]> rule-feed-rows;
+    in property <[RulePreviewRow]> rule-preview-rows;
+    in-out property <bool> watch-enabled;
+    in-out property <string> watch-new-dir;
+    in-out property <string> watch-new-save;
+    in-out property <bool> watch-new-auto;
+    in property <[WatchFolderRow]> watch-folder-rows;
+    in property <[WatchCandidateRow]> watch-candidate-rows;
+    in-out property <string> auto-notice;
+
+    // Web 管理
+    in-out property <int> web-tab;
+    in-out property <bool> web-enabled;
+    in-out property <string> web-bind-ip;
+    in-out property <string> web-port;
+    in-out property <string> web-username;
+    in-out property <string> web-password;
+    in-out property <bool> web-has-password;
+    in-out property <bool> web-https;
+    in-out property <string> web-cert-path;
+    in-out property <string> web-key-path;
+    in-out property <bool> web-bypass-localhost;
+    in-out property <bool> web-bypass-subnet;
+    in-out property <string> web-whitelist;
+    in-out property <string> web-max-failures;
+    in-out property <string> web-ban-minutes;
+    in-out property <string> web-session-minutes;
+    in-out property <bool> web-clickjacking;
+    in-out property <bool> web-csrf;
+    in-out property <bool> web-secure-cookie;
+    in-out property <bool> web-host-validation;
+    in-out property <string> web-server-domains;
+    in-out property <bool> web-custom-headers-on;
+    in-out property <string> web-custom-headers-text;
+    in-out property <string> web-status-line;
+    in-out property <string> web-notice;
+
+    callback execute(string, string);
+    callback back();
+
+    // 逻辑分组判定（兼容后端校验跳转的原有 section 编号）
+    property <bool> is-general: root.section == 15;
+    property <bool> is-download: root.section == 0 || root.section == 5;
+    property <bool> is-folders: root.section == 6;
+    property <bool> is-desktop: root.section == 7 || root.section == 8;
+    property <bool> is-proxy: root.section == 1 || root.section == 9;
+    property <bool> is-bt: root.section == 2 || root.section == 3;
+    property <bool> is-bt-queue: root.section == 4 || root.section == 10;
+    property <bool> is-seeding: root.section == 12;
+    property <bool> is-auto: root.section == 13;
+    property <bool> is-web: root.section == 14;
+    property <bool> is-log: root.section == 11;
+    property <bool> is-about: root.section == 16;
+
+    property <string> page-title:
+        root.is-general ? "通用与外观" :
+        root.is-download ? "下载与限速" :
+        root.is-folders ? "保存目录" :
+        root.is-desktop ? "桌面与系统" :
+        root.is-proxy ? "网络代理" :
+        root.is-bt ? "BT 与磁力" :
+        root.is-bt-queue ? "BT 队列与过滤" :
+        root.is-seeding ? "做种与上传" :
+        root.is-auto ? "RSS 与自动" :
+        root.is-web ? "Web 管理" :
+        root.is-log ? "诊断日志" :
+        "关于 OFDown";
+
+    property <string> page-desc:
+        root.is-general ? "主题外观、默认传输方式与下载完成后行为" :
+        root.is-download ? "全局速率上限、分段并发策略、重试与按时段备用限速" :
+        root.is-folders ? "默认下载路径、分类归档与本地种子副本管理" :
+        root.is-desktop ? "窗口关闭行为、托盘、防休眠与系统注册关联" :
+        root.is-proxy ? "HTTP(S) / HLS 代理、BT SOCKS5 代理与出口网卡绑定" :
+        root.is-bt ? "DHT 发现、局域网节点、手工与在线 Tracker 订阅" :
+        root.is-bt-queue ? "BT 并发调度、慢速让位、连接数上限与 IP 过滤规则" :
+        root.is-seeding ? "受控只读做种开关、上传限速、达标条件与监听端口" :
+        root.is-auto ? "RSS 订阅预览、智能规则匹配与本地种子监控目录" :
+        root.is-web ? "本地受控 Web 管理界面、HTTPS 证书与访问安全策略" :
+        root.is-log ? "默认关闭的脱敏诊断日志与自动轮转清理策略" :
+        "版本信息、键盘快捷键与开源引擎说明";
+
+    background: Ink.bg;
+
+    HorizontalLayout {
+        spacing: 0px;
+
+        // 左侧分类导航栏（与任务页严格共用同一个 side-w 与上下贯通横线）
+        Rectangle {
+            width: root.side-w;
+            horizontal-stretch: 0;
+            background: Ink.surface;
+
+            VerticalLayout {
+                spacing: 0px;
+
+                // 顶部栏头（固定 60px，底线与右侧页眉底线无缝贯通）
+                Rectangle {
+                    height: Ink.h-subheader;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        VerticalLayout {
+                            alignment: center;
+                            Btn {
+                                height: 34px;
+                                label: "返回任务列表";
+                                icon: "back";
+                                left-align: true;
+                                outline: true;
+                                enabled: !root.busy && !root.refreshing;
+                                clicked => { root.back(); }
+                            }
+                        }
+                    }
+                    Rule { y: parent.height - 1px; }
+                }
+
+                // 分类导航滚动区
+                ScrollView {
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+                    VerticalLayout {
+                        padding-top: 10px;
+                        padding-bottom: 12px;
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 2px;
+
+                        NavGroupLabel { text: "基础"; }
+                        NavItem { label: "通用与外观"; icon: "sun"; active: root.is-general; enabled: !root.busy && !root.refreshing; clicked => { root.section = 15; root.warning = ""; } }
+                        NavItem { label: "下载与限速"; icon: "speed"; active: root.is-download; enabled: !root.busy && !root.refreshing; clicked => { root.section = 0; root.warning = ""; } }
+                        NavItem { label: "保存目录"; icon: "folder"; active: root.is-folders; enabled: !root.busy && !root.refreshing; clicked => { root.section = 6; root.warning = ""; } }
+                        NavItem { label: "桌面与系统"; icon: "monitor"; active: root.is-desktop; enabled: !root.busy && !root.refreshing; clicked => { root.section = 7; root.warning = ""; if root.windows-desktop { root.execute("system-status", ""); } } }
+
+                        Rectangle { height: 8px; }
+                        NavGroupLabel { text: "网络与 BT"; }
+                        NavItem { label: "网络代理"; icon: "globe"; active: root.is-proxy; enabled: !root.busy && !root.refreshing; clicked => { root.section = 1; root.warning = ""; } }
+                        NavItem { label: "BT 与磁力"; icon: "nodes"; active: root.is-bt; enabled: root.bt-enabled && !root.busy && !root.refreshing; clicked => { root.section = 2; root.warning = ""; } }
+                        NavItem { label: "BT 队列与过滤"; icon: "shield"; active: root.is-bt-queue; enabled: root.bt-enabled && !root.busy && !root.refreshing; clicked => { root.section = 4; root.warning = ""; } }
+                        NavItem { label: "做种与上传"; icon: "upload"; active: root.is-seeding; enabled: root.bt-enabled && !root.busy && !root.refreshing; clicked => { root.section = 12; root.warning = ""; } }
+
+                        Rectangle { height: 8px; }
+                        NavGroupLabel { text: "自动化与远程"; }
+                        NavItem { label: "RSS 与自动"; icon: "rss"; active: root.is-auto; enabled: !root.busy && !root.refreshing; clicked => { root.section = 13; root.warning = ""; root.execute("automation-open", ""); } }
+                        NavItem { label: "Web 管理"; icon: "globe"; active: root.is-web; enabled: !root.busy && !root.refreshing; clicked => { root.section = 14; root.warning = ""; root.execute("web-open", ""); } }
+                        NavItem { label: "诊断日志"; icon: "file"; active: root.is-log; enabled: !root.busy && !root.refreshing; clicked => { root.section = 11; root.warning = ""; } }
+
+                        Rectangle { height: 8px; }
+                        NavGroupLabel { text: "其他"; }
+                        NavItem { label: "关于 OFDown"; icon: "info"; active: root.is-about; enabled: !root.busy && !root.refreshing; clicked => { root.section = 16; root.warning = ""; } }
+                    }
+                }
+
+                // 底部版本栏（固定 56px，居中对齐，顶线与右侧操作栏无缝贯通）
+                Rectangle {
+                    height: Ink.h-settings-bar;
+                    Rule { y: 0; }
+                    Label {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: parent.height;
+                        text: "OFDown " + root.version;
+                        font-size: 11.5px;
+                        color: Ink.muted;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Rectangle {
+                x: parent.width - 1px;
+                width: 1px;
+                height: 100%;
+                background: Ink.line;
+            }
+        }
+
+        // 右侧具体功能页面
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 0px;
+
+            // 页眉（固定 60px，底线与左栏无缝贯通）
+            Rectangle {
+                height: Ink.h-subheader;
+                background: Ink.bg;
+                HorizontalLayout {
+                    padding-left: Ink.pad-x;
+                    padding-right: Ink.pad-x;
+                    spacing: 16px;
+                    alignment: space-between;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 2px;
+                        Label {
+                            text: root.page-title;
+                            font-size: 18px;
+                            font-weight: 700;
+                        }
+                        Hint {
+                            text: root.page-desc;
+                            font-size: 11.5px;
+                        }
+                    }
+                    if root.is-auto: VerticalLayout {
+                        alignment: center;
+                        Segmented {
+                            width: 280px;
+                            options: ["RSS 订阅", "下载规则", "监控目录"];
+                            selected <=> root.auto-tab;
+                        }
+                    }
+                    if root.is-web: VerticalLayout {
+                        alignment: center;
+                        Segmented {
+                            width: 228px;
+                            options: ["基本与 HTTPS", "认证与安全"];
+                            selected <=> root.web-tab;
+                        }
+                    }
+                }
+                Rule { y: parent.height - 1px; }
+            }
+
+            // 内容滚动区（全分类统一最大宽度，切换时卡片左右边界纹丝不动）
+            content-host := Rectangle {
+                vertical-stretch: 1;
+                ScrollView {
+                    width: parent.width;
+                    height: parent.height;
+                    content-width: content-host.width;
+
+                    HorizontalLayout {
+                        padding-left: Ink.pad-x;
+                        padding-right: Ink.pad-x;
+                        padding-top: 20px;
+                        padding-bottom: 24px;
+                        alignment: start;
+
+                        VerticalLayout {
+                            width: max(420px, min(content-host.width - Ink.pad-x * 2, Ink.max-settings-w));
+                            spacing: 16px;
+
+                        // ===== 1. 通用与外观 (15) =====
+                        if root.is-general: VerticalLayout {
+                            spacing: 16px;
+                            SettingCard {
+                                title: "界面外观";
+                                subtitle: "主题切换即时生效，无需点击保存。";
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Label { text: "界面主题"; font-weight: 500; }
+                                        Hint { text: "黑白平面双主题，保持相同的高对比度层级。"; }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Segmented {
+                                            width: 180px;
+                                            options: ["浅色", "深色"];
+                                            selected: Ink.dark ? 1 : 0;
+                                            changed-index(i) => {
+                                                Ink.dark = i == 1;
+                                                root.execute("theme", "");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            SettingCard {
+                                title: "下载默认行为";
+                                subtitle: "控制新任务的默认传输方式与完成后的提示动作。";
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Label { text: "默认 HTTP 传输方式"; font-weight: 500; }
+                                        Hint { text: "自动分段按需动态扩流；单流仅使用单一连接。"; }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Segmented {
+                                            width: 180px;
+                                            options: ["自动分段", "单流"];
+                                            selected: root.single ? 1 : 0;
+                                            enabled: !root.busy;
+                                            changed-index(i) => { root.single = i == 1; }
+                                        }
+                                    }
+                                }
+                                Rule {}
+                                SettingToggle {
+                                    label: "按文件类型保存到子文件夹";
+                                    desc: "仅对新任务生效，在保存目录内自动创建分类文件夹。";
+                                    checked <=> root.categorize;
+                                    enabled: !root.busy;
+                                }
+                                Rule {}
+                                SettingToggle {
+                                    label: "下载完成或需处理时发送系统通知";
+                                    checked <=> root.notify;
+                                    enabled: !root.busy;
+                                }
+                                Rule {}
+                                SettingToggle {
+                                    label: "下载完成后在文件夹中定位";
+                                    checked <=> root.reveal;
+                                    enabled: !root.busy;
+                                }
+                            }
+                        }
+
+                        // ===== 2. 下载与限速 (0 / 5) =====
+                        if root.is-download: VerticalLayout {
+                            spacing: 16px;
+                            SettingCard {
+                                title: "速度与并发";
+                                subtitle: "限速即时生效；分段上限仅影响新任务或重新开始的 HTTP 任务。";
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    FormItem {
+                                        label: "全局限速 (KiB/s，0 表示不限速)";
+                                        Field { value <=> root.speed-limit; hint: "0"; enabled: !root.busy; }
+                                    }
+                                    FormItem {
+                                        label: "HTTP 分段上限 (2–32 路)";
+                                        Field { value <=> root.range-limit; hint: "4"; enabled: !root.busy; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    FormItem {
+                                        label: "同时下载任务数 (1–10)";
+                                        Field { value <=> root.slots; hint: "3"; enabled: !root.busy; }
+                                    }
+                                    FormItem {
+                                        label: "网络错误自动重试 (0–5 次)";
+                                        Field { value <=> root.retries; hint: "3"; enabled: !root.busy; }
+                                    }
+                                }
+                            }
+                            SettingCard {
+                                title: "备用限速计划";
+                                subtitle: "可随时切换备用速度，或按每天的本地时间段自动启用（支持跨午夜）。";
+                                FormItem {
+                                    label: "当前生效模式";
+                                    Segmented {
+                                        width: 320px;
+                                        options: ["常规速度", "备用速度", "按时段自动"];
+                                        selected <=> root.rate-mode;
+                                        enabled: !root.busy;
+                                        changed-index(_) => { root.warning = ""; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    FormItem {
+                                        label: "备用限速 (KiB/s，0 表示不限速)";
+                                        Field { value <=> root.alternate-kib; hint: "256"; enabled: !root.busy; }
+                                    }
+                                    FormItem {
+                                        label: "开始时间 (HH:MM)";
+                                        Field { value <=> root.rate-from; hint: "23:00"; enabled: root.rate-mode == 2 && !root.busy; }
+                                    }
+                                    FormItem {
+                                        label: "结束时间 (HH:MM)";
+                                        Field { value <=> root.rate-until; hint: "07:00"; enabled: root.rate-mode == 2 && !root.busy; }
+                                    }
+                                }
+                                Hint { text: "单任务自身限速会与全局限速同时生效。"; }
+                            }
+                        }
+
+                        // ===== 3. 保存目录 (6) =====
+                        if root.is-folders: VerticalLayout {
+                            spacing: 16px;
+                            SettingCard {
+                                title: "下载路径与归档";
+                                subtitle: "留空默认目录时会沿用最近一次选择的文件夹。";
+                                FormItem {
+                                    label: "默认保存目录";
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Field { horizontal-stretch: 1; value <=> root.default-folder; hint: "留空使用最近目录"; enabled: !root.busy; }
+                                        Btn { width: 76px; label: "浏览"; outline: true; enabled: !root.busy; clicked => { root.execute("browse-pref", "default"); } }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    FormItem {
+                                        label: "分类父文件夹 (留空直接按类型分类)";
+                                        Field { value <=> root.archive-group; hint: "例如 归档"; enabled: !root.busy; }
+                                    }
+                                    FormItem {
+                                        label: "最近目录记录数 (0–20)";
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Field { horizontal-stretch: 1; value <=> root.recent-limit; hint: "6"; enabled: !root.busy; }
+                                            Btn { width: 108px; label: "清空最近目录"; outline: true; enabled: !root.busy; clicked => { root.execute("clear-recent", ""); } }
+                                        }
+                                    }
+                                }
+                            }
+                            SettingCard {
+                                title: "本地种子副本";
+                                subtitle: "自动将通过文件添加的 .torrent 备份到指定目录，留空表示关闭。";
+                                FormItem {
+                                    label: "添加任务时复制 .torrent 到";
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Field { horizontal-stretch: 1; value <=> root.torrent-add-folder; hint: "留空关闭"; enabled: root.bt-enabled && !root.busy; }
+                                        Btn { width: 76px; label: "浏览"; outline: true; enabled: root.bt-enabled && !root.busy; clicked => { root.execute("browse-pref", "add"); } }
+                                    }
+                                }
+                                FormItem {
+                                    label: "下载完成后复制 .torrent 到";
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Field { horizontal-stretch: 1; value <=> root.torrent-done-folder; hint: "留空关闭"; enabled: root.bt-enabled && !root.busy; }
+                                        Btn { width: 76px; label: "浏览"; outline: true; enabled: root.bt-enabled && !root.busy; clicked => { root.execute("browse-pref", "done"); } }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ===== 4. 桌面与系统 (7 / 8) =====
+                        if root.is-desktop: VerticalLayout {
+                            spacing: 16px;
+                            SettingCard {
+                                title: "窗口与交互行为";
+                                FormItem {
+                                    label: "关闭主窗口时";
+                                    Segmented {
+                                        width: 396px;
+                                        options: ["有任务时转托盘", "总是转托盘", "保存并退出"];
+                                        selected <=> root.close-mode;
+                                        enabled: root.windows-desktop && !root.busy;
+                                    }
+                                }
+                                Rule {}
+                                SettingToggle { label: "双击下载中的任务可暂停 / 继续"; checked <=> root.double-pause; enabled: !root.busy; }
+                                Rule {}
+                                SettingToggle { label: "双击已完成任务可在文件夹中定位"; checked <=> root.double-reveal; enabled: !root.busy; }
+                                Rule {}
+                                SettingToggle { label: "启动时最小化窗口"; checked <=> root.start-minimized; enabled: !root.busy; }
+                                Rule {}
+                                SettingToggle { label: "始终显示 OFDown 系统托盘图标"; checked <=> root.tray-always; enabled: root.windows-desktop && !root.busy; }
+                                Rule {}
+                                SettingToggle { label: "每次运行首次转入托盘时询问确认"; checked <=> root.tray-hint; enabled: root.windows-desktop && !root.busy; }
+                                Rule {}
+                                SettingToggle { label: "下载活动期间防止系统自动睡眠"; checked <=> root.prevent-sleep; enabled: root.windows-desktop && !root.busy; }
+                            }
+                            if root.windows-desktop: SettingCard {
+                                title: "Windows 系统集成";
+                                subtitle: "仅修改当前用户注册表，所有登记均可随时撤销。";
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Label { text: "当前用户登录启动"; font-weight: 500; }
+                                        Hint { text: root.login-status == "" ? "点击左侧导航自动检测状态" : root.login-status; }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Btn { width: 112px; label: "开启登录启动"; outline: true; enabled: !root.busy; clicked => { root.execute("login-enable", ""); } }
+                                        Btn { width: 96px; label: "撤销启动"; outline: true; enabled: !root.busy; clicked => { root.execute("login-disable", ""); } }
+                                    }
+                                }
+                                Rule {}
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Label { text: "种子与磁力系统关联"; font-weight: 500; }
+                                        Hint { text: root.association-status == "" ? "点击左侧导航自动检测状态" : root.association-status; }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Btn { width: 108px; label: "注册候选应用"; outline: true; enabled: !root.busy && root.bt-enabled; clicked => { root.execute("associate-enable", ""); } }
+                                        Btn { width: 84px; label: "撤销注册"; outline: true; enabled: !root.busy; clicked => { root.execute("associate-disable", ""); } }
+                                        Btn { width: 120px; label: "Windows 默认应用"; outline: true; enabled: !root.busy; clicked => { root.execute("default-apps", ""); } }
+                                    }
+                                }
+                            }
+                            if !root.windows-desktop: Hint { text: "托盘、防休眠与系统注册关联仅适用于 Windows 桌面环境。"; }
+                        }
+
+                        // ===== 5. 网络代理 (1 / 9) =====
+                        if root.is-proxy: VerticalLayout {
+                            spacing: 16px;
+                            SettingCard {
+                                title: "HTTP(S) 与 HLS 代理";
+                                subtitle: "FTP 保持明文直连；请勿在地址中直接嵌入账号密码。";
+                                FormItem {
+                                    label: "连接方式";
+                                    Segmented {
+                                        width: 320px;
+                                        options: ["跟随系统", "直连", "手动代理"];
+                                        selected <=> root.proxy-mode;
+                                        enabled: !root.busy;
+                                        changed-index(_) => { root.warning = ""; }
+                                    }
+                                }
+                                FormItem {
+                                    label: "代理地址";
+                                    Field {
+                                        value <=> root.proxy;
+                                        enabled: root.proxy-mode == 2 && !root.busy;
+                                        hint: root.proxy-mode == 2 ? "http://127.0.0.1:8080" : "选择手动代理后可填写";
+                                    }
+                                }
+                                SettingToggle {
+                                    label: "启用 HTTP 代理身份验证";
+                                    checked <=> root.http-proxy-auth;
+                                    enabled: root.proxy-mode == 2 && !root.busy;
+                                }
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    FormItem {
+                                        label: "用户名";
+                                        Field { value <=> root.http-proxy-user; hint: "代理账号"; enabled: root.proxy-mode == 2 && root.http-proxy-auth && !root.busy; }
+                                    }
+                                    FormItem {
+                                        label: "密码";
+                                        Field { value <=> root.http-proxy-pass; secret: true; hint: root.http-proxy-has-pass ? "已保存（留空保持原密码）" : "代理密码"; enabled: root.proxy-mode == 2 && root.http-proxy-auth && !root.busy; }
+                                    }
+                                }
+                            }
+                            SettingCard {
+                                title: "BT 代理与本机出口绑定";
+                                subtitle: "启用 BT 代理时自动禁用 UDP Tracker、DHT 与局域网发现，防止本机 IP 泄漏。";
+                                FormItem {
+                                    label: "BT SOCKS5 代理";
+                                    Segmented {
+                                        width: 300px;
+                                        options: ["关闭", "SOCKS5", "SOCKS5h"];
+                                        selected <=> root.bt-proxy-mode;
+                                        enabled: root.bt-enabled && !root.busy;
+                                        changed-index(_) => { root.warning = ""; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    FormItem {
+                                        horizontal-stretch: 3;
+                                        label: "代理主机";
+                                        Field { value <=> root.bt-proxy-host; hint: "127.0.0.1"; enabled: root.bt-enabled && root.bt-proxy-mode != 0 && !root.busy; }
+                                    }
+                                    FormItem {
+                                        horizontal-stretch: 1;
+                                        label: "端口";
+                                        Field { value <=> root.bt-proxy-port; hint: "1080"; enabled: root.bt-enabled && root.bt-proxy-mode != 0 && !root.busy; }
+                                    }
+                                }
+                                SettingToggle {
+                                    label: "BT 代理需要用户名和密码";
+                                    checked <=> root.bt-proxy-auth;
+                                    enabled: root.bt-enabled && root.bt-proxy-mode != 0 && !root.busy;
+                                }
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    FormItem {
+                                        label: "用户名";
+                                        Field { value <=> root.bt-proxy-user; hint: "代理账号"; enabled: root.bt-enabled && root.bt-proxy-mode != 0 && root.bt-proxy-auth && !root.busy; }
+                                    }
+                                    FormItem {
+                                        label: "密码";
+                                        Field { value <=> root.bt-proxy-pass; secret: true; hint: root.bt-proxy-has-pass ? "已保存（留空保持原密码）" : "代理密码"; enabled: root.bt-enabled && root.bt-proxy-mode != 0 && root.bt-proxy-auth && !root.busy; }
+                                    }
+                                }
+                                Rule {}
+                                FormItem {
+                                    label: root.bind-ip-hints == "" ? "本机出口 IP（仅 HTTP/HLS，留空自动）" : "本机出口 IP（仅 HTTP/HLS） · " + root.bind-ip-hints;
+                                    Field { value <=> root.bind-ip; hint: "例如 192.168.1.10，留空由系统决定"; enabled: !root.busy; }
+                                }
+                            }
+                        }
+
+                        // ===== 6. BT 与磁力 (2 / 3) =====
+                        if root.is-bt: VerticalLayout {
+                            spacing: 16px;
+                            SettingCard {
+                                title: "节点发现";
+                                subtitle: "私有种子始终禁用 DHT、局域网发现与补充 Tracker。";
+                                FormItem {
+                                    label: "DHT 节点发现模式";
+                                    Segmented {
+                                        width: 300px;
+                                        options: ["自动", "公开任务", "关闭"];
+                                        selected <=> root.dht-mode;
+                                        enabled: !root.busy;
+                                        changed-index(_) => { root.warning = ""; }
+                                    }
+                                }
+                                Hint {
+                                    wrap: word-wrap;
+                                    text: root.dht-mode == 0 ? "缺少有效 Tracker 和直连节点时使用 DHT。私有种子除外。" :
+                                          root.dht-mode == 1 ? "公开任务同时使用 DHT。未知磁链在缺少原始来源时也会查询。" :
+                                          "仅通过 Tracker、已有节点和允许的节点交换查找来源。";
+                                }
+                                Rule {}
+                                SettingToggle {
+                                    label: "发现局域网内的公开节点 (LPD)";
+                                    desc: "PeX 节点交换由引擎自动协商。";
+                                    checked <=> root.local-peers;
+                                    enabled: !root.busy;
+                                }
+                            }
+                            SettingCard {
+                                title: "手工补充 Tracker";
+                                subtitle: "仅给公开任务补充来源，每行一条，最多 32 条（支持 HTTP、HTTPS、UDP）。";
+                                TrackerList {
+                                    height: 112px;
+                                    value <=> root.manual-trackers;
+                                    enabled: !root.busy;
+                                    hint: "例如 udp://tracker.example.org:6969/announce";
+                                }
+                            }
+                            SettingCard {
+                                title: "在线 Tracker 列表订阅";
+                                subtitle: "24 小时内复用缓存，更新失败保留上次列表，最多 128 条。";
+                                SettingToggle {
+                                    label: "为公开任务自动添加在线 Tracker";
+                                    desc: "请使用可信 HTTPS 来源，更新后检查内容再点击保存生效。";
+                                    checked <=> root.subscribe;
+                                    enabled: !root.busy;
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Field {
+                                        horizontal-stretch: 1;
+                                        value <=> root.feed-url;
+                                        enabled: !root.busy && !root.refreshing;
+                                        hint: "HTTPS 纯文本列表地址";
+                                        edited => { root.execute("feed-edit", ""); }
+                                    }
+                                    Btn {
+                                        width: 98px;
+                                        outline: true;
+                                        label: root.refreshing ? "更新中" : "立即更新";
+                                        enabled: !root.busy && !root.refreshing;
+                                        clicked => { root.execute("feed-refresh", ""); }
+                                    }
+                                }
+                                if root.feed-info != "": Hint { text: root.feed-info; }
+                                TrackerList {
+                                    height: 116px;
+                                    value <=> root.feed-cache;
+                                    readonly: true;
+                                    hint: "还没有缓存列表。点击“立即更新”后可在此预览。";
+                                }
+                            }
+                        }
+
+                        // ===== 7. BT 队列与过滤 (4 / 10) =====
+                        if root.is-bt-queue: VerticalLayout {
+                            spacing: 16px;
+                            SettingCard {
+                                title: "BT 队列调度";
+                                subtitle: "让位后保存分块并回到队尾；启用全局或单任务限速时暂停慢速判断。";
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    FormItem {
+                                        label: "同时运行 BT 任务 (0 跟随总上限)";
+                                        Field { value <=> root.bt-slots; hint: "0"; enabled: !root.busy; }
+                                    }
+                                    FormItem {
+                                        label: "同时获取磁链元数据 (1–10)";
+                                        Field { value <=> root.probe-slots; hint: "2"; enabled: !root.busy; }
+                                    }
+                                }
+                                Rule {}
+                                SettingToggle {
+                                    label: "有其他任务排队时，慢速 BT 自动让位";
+                                    checked <=> root.yield-slow;
+                                    enabled: !root.busy;
+                                }
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    FormItem {
+                                        label: "持续观察时长 (5–600 秒)";
+                                        Field { value <=> root.slow-seconds; hint: "30"; enabled: root.yield-slow && !root.busy; }
+                                    }
+                                    FormItem {
+                                        label: "速度阈值 (KiB/s，0 表示无数据)";
+                                        Field { value <=> root.slow-kib; hint: "0"; enabled: root.yield-slow && !root.busy; }
+                                    }
+                                }
+                            }
+                            SettingCard {
+                                title: "连接数限制与 IP 过滤";
+                                subtitle: "保存或重载后验证生效，并应用于新启动的 BT 任务。";
+                                SettingSwitchFieldRow {
+                                    label: "限制全局 BT 最大连接数";
+                                    desc: "范围 10–1000，留空或关闭则不限制";
+                                    checked <=> root.bt-global-limit-on;
+                                    enabled: !root.busy;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Field { width: 108px; value <=> root.bt-global-limit; enabled: root.bt-global-limit-on && !root.busy; hint: "10–1000"; }
+                                    }
+                                }
+                                Rule {}
+                                SettingSwitchFieldRow {
+                                    label: "限制单任务最大连接数";
+                                    desc: "范围 4–200，控制单个种子/磁链的节点上限";
+                                    checked <=> root.bt-peer-limit-on;
+                                    enabled: !root.busy;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Field { width: 108px; value <=> root.bt-peer-limit; enabled: root.bt-peer-limit-on && !root.busy; hint: "4–200"; }
+                                    }
+                                }
+                                Rule {}
+                                SettingToggle {
+                                    label: "启用 IP 过滤";
+                                    desc: "拒绝与列表中的 IP / CIDR / 区间建立连接";
+                                    checked <=> root.ip-filter-on;
+                                    enabled: !root.busy;
+                                }
+                                Rule {}
+                                SettingToggle {
+                                    label: "同时过滤 Tracker 地址";
+                                    checked <=> root.ip-filter-trackers;
+                                    enabled: root.ip-filter-on && !root.busy;
+                                }
+                                Rule {}
+                                FormItem {
+                                    label: root.ip-filter-info == "" ? "IP 过滤文件 (P2P / CIDR / IP 文本)" : "IP 过滤文件 · " + root.ip-filter-info;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Field { horizontal-stretch: 1; value <=> root.ip-filter-path; enabled: root.ip-filter-on && !root.busy; hint: "可选，留空仅使用下方手动屏蔽规则"; }
+                                        Btn { width: 72px; label: "浏览"; outline: true; enabled: root.ip-filter-on && !root.busy; clicked => { root.execute("browse-ip-filter", ""); } }
+                                        Btn { width: 72px; label: "重载"; outline: true; enabled: root.ip-filter-on && !root.busy; clicked => { root.execute("reload-ip-filter", ""); } }
+                                    }
+                                }
+                                FormItem {
+                                    label: "手动屏蔽 IP / CIDR / 区间（每行一条）";
+                                    TrackerList {
+                                        height: 92px;
+                                        value <=> root.blocked-ips;
+                                        enabled: root.ip-filter-on && !root.busy;
+                                        hint: "例如 198.51.100.1、10.0.0.0/8 或 192.0.2.1-192.0.2.9";
+                                    }
+                                }
+                            }
+                        }
+
+                        // ===== 8. 做种与上传 (12) =====
+                        if root.is-seeding: VerticalLayout {
+                            spacing: 16px;
+                            SettingCard {
+                                title: "全局做种开关";
+                                subtitle: "默认全部关闭且零上传；需同时打开总开关与单任务授权才会上传分块。";
+                                SettingToggle {
+                                    label: "允许 BT 做种与分块上传";
+                                    desc: "只读成品模式，禁用 UPnP 自动端口映射；开 BT 代理时强制禁监听防泄露。";
+                                    checked <=> root.seeding-enabled;
+                                    enabled: !root.busy;
+                                }
+                                Rule {}
+                                SettingToggle { label: "允许边下边传"; checked <=> root.seeding-while-dl; enabled: root.seeding-enabled && !root.busy; }
+                                Rule {}
+                                SettingToggle { label: "完成后自动只读做种"; checked <=> root.seeding-after-finish; enabled: root.seeding-enabled && !root.busy; }
+                                Rule {}
+                                SettingToggle { label: "做种期间防止系统自动睡眠"; checked <=> root.seeding-prevent-sleep; enabled: root.seeding-enabled && !root.busy; }
+                            }
+                            SettingCard {
+                                title: "上传速率与并发";
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    FormItem {
+                                        label: "常规上传上限 (KiB/s，0 不限)";
+                                        Field { value <=> root.seeding-upload-kib; hint: "0"; enabled: root.seeding-enabled && !root.busy; }
+                                    }
+                                    FormItem {
+                                        label: "备用上传上限 (KiB/s)";
+                                        Field { value <=> root.seeding-alt-upload-kib; hint: "0"; enabled: root.seeding-enabled && !root.busy; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    FormItem {
+                                        label: "并发做种上限 (1–10)";
+                                        Field { value <=> root.seeding-max-seeds; hint: "2"; enabled: root.seeding-enabled && !root.busy; }
+                                    }
+                                    FormItem {
+                                        label: "上传慢速阈值 (KiB/s)";
+                                        Field { value <=> root.seeding-slow-kib; hint: "10"; enabled: root.seeding-enabled && !root.busy; }
+                                    }
+                                }
+                            }
+                            SettingCard {
+                                title: "达标条件与监听端口";
+                                SettingSwitchFieldRow {
+                                    label: "启用分享率上限（倍）";
+                                    desc: "范围 0.10–100.00，达到后执行下方动作";
+                                    checked <=> root.seeding-ratio-on;
+                                    enabled: root.seeding-enabled && !root.busy;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Field { width: 108px; value <=> root.seeding-ratio; hint: "2.00"; enabled: root.seeding-enabled && root.seeding-ratio-on && !root.busy; }
+                                    }
+                                }
+                                Rule {}
+                                SettingSwitchFieldRow {
+                                    label: "启用做种时长上限（分钟）";
+                                    checked <=> root.seeding-duration-on;
+                                    enabled: root.seeding-enabled && !root.busy;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Field { width: 108px; value <=> root.seeding-duration-min; hint: "180"; enabled: root.seeding-enabled && root.seeding-duration-on && !root.busy; }
+                                    }
+                                }
+                                Rule {}
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        Label { text: "达到上限后的动作"; font-weight: 500; }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Segmented {
+                                            width: 220px;
+                                            options: ["停止做种", "暂停做种"];
+                                            selected <=> root.seeding-limit-action;
+                                            enabled: root.seeding-enabled && !root.busy;
+                                        }
+                                    }
+                                }
+                                Rule {}
+                                SettingSwitchFieldRow {
+                                    label: "启用入站监听端口";
+                                    checked <=> root.seeding-listen-on;
+                                    enabled: root.seeding-enabled && !root.busy;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Field { width: 92px; value <=> root.seeding-listen-port; hint: "6881"; enabled: root.seeding-enabled && root.seeding-listen-on && root.seeding-port-mode == 0 && !root.busy; }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Segmented {
+                                            width: 212px;
+                                            options: ["固定", "随机", "每次换"];
+                                            selected <=> root.seeding-port-mode;
+                                            enabled: root.seeding-enabled && root.seeding-listen-on && !root.busy;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ===== 9. RSS 与自动 (13) =====
+                        if root.is-auto && root.auto-tab == 0: VerticalLayout {
+                            spacing: 16px;
+                            SettingCard {
+                                title: "RSS 全局选项";
+                                SettingToggle { label: "启用 RSS 定时刷新"; checked <=> root.rss-enabled; toggled => { root.execute("auto-edit", ""); } }
+                                Rule {}
+                                SettingToggle { label: "自动按规则下载"; checked <=> root.rss-auto-download; toggled => { root.execute("auto-edit", ""); } }
+                                Rule {}
+                                SettingToggle { label: "REPACK / PROPER 优先"; checked <=> root.rss-repack-proper; toggled => { root.execute("auto-edit", ""); } }
+                                Rule {}
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    FormItem {
+                                        label: "刷新间隔（分钟）";
+                                        Field { value <=> root.rss-interval; edited => { root.execute("auto-edit", ""); } }
+                                    }
+                                    FormItem {
+                                        label: "每源保留文章上限";
+                                        Field { value <=> root.rss-max-articles; edited => { root.execute("auto-edit", ""); } }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 16px;
+                                SettingCard {
+                                    horizontal-stretch: 4;
+                                    title: "订阅源";
+                                    FormItem {
+                                        label: "新增 HTTPS 订阅源";
+                                        VerticalLayout {
+                                            spacing: 8px;
+                                            Field { value <=> root.rss-new-name; hint: "订阅名称"; }
+                                            Field { value <=> root.rss-new-url; hint: "https://example.org/rss.xml"; }
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Btn { horizontal-stretch: 1; label: "添加订阅源"; icon: "plus"; outline: true; clicked => { root.execute("rss-feed-add", ""); } }
+                                                Btn { horizontal-stretch: 1; label: root.rss-fetching ? "刷新中..." : "立即刷新预览"; icon: "refresh"; primary: true; enabled: !root.rss-fetching; clicked => { root.execute("rss-refresh", ""); } }
+                                            }
+                                        }
+                                    }
+                                    Rule {}
+                                    if root.rss-feed-rows.length == 0: Hint { text: "暂无订阅源，请在上方添加后点击刷新预览。"; wrap: word-wrap; }
+                                    if root.rss-feed-rows.length > 0: ListView {
+                                        height: 240px;
+                                        for f in root.rss-feed-rows: Rectangle {
+                                            height: 66px;
+                                            VerticalLayout {
+                                                padding-top: 6px;
+                                                padding-bottom: 6px;
+                                                spacing: 4px;
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    Label { horizontal-stretch: 1; text: f.name; font-weight: 600; }
+                                                    Hint { text: f.status; horizontal-alignment: right; }
+                                                }
+                                                HorizontalLayout {
+                                                    spacing: 6px;
+                                                    Hint { horizontal-stretch: 1; text: f.host; }
+                                                    Btn { width: 52px; height: 26px; font-size: 12px; outline: true; primary: f.enabled; label: f.enabled ? "启用" : "停用"; clicked => { root.execute("rss-feed-toggle", f.id); } }
+                                                    Btn { width: 52px; height: 26px; font-size: 12px; outline: true; primary: f.auto-download; label: f.auto-download ? "自下" : "只读"; clicked => { root.execute("rss-feed-auto", f.id); } }
+                                                    Btn { width: 42px; height: 26px; font-size: 12px; outline: true; danger: true; label: "删"; clicked => { root.execute("rss-feed-del", f.id); } }
+                                                }
+                                            }
+                                            Rule { y: parent.height - 1px; }
+                                        }
+                                    }
+                                }
+                                SettingCard {
+                                    horizontal-stretch: 5;
+                                    title: "订阅文章预览";
+                                    Field {
+                                        value <=> root.rss-article-filter;
+                                        hint: "筛选标题或订阅源（只读安全预览）";
+                                        edited => { root.execute("rss-filter-articles", ""); }
+                                    }
+                                    if root.rss-article-rows.length == 0: Hint { text: "暂无文章记录。点击左侧“立即刷新预览”读取最新条目。"; wrap: word-wrap; }
+                                    if root.rss-article-rows.length > 0: ListView {
+                                        height: 332px;
+                                        for art in root.rss-article-rows: Rectangle {
+                                            height: 56px;
+                                            HorizontalLayout {
+                                                spacing: 10px;
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    alignment: center;
+                                                    spacing: 2px;
+                                                    Label { text: art.title; font-weight: 600; }
+                                                    Hint { text: art.meta; }
+                                                }
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    Btn {
+                                                        width: 72px;
+                                                        height: 30px;
+                                                        outline: true;
+                                                        primary: !art.downloaded;
+                                                        label: art.downloaded ? "再下载" : "下载";
+                                                        clicked => { root.execute("rss-article-dl", art.entry-key); }
+                                                    }
+                                                }
+                                            }
+                                            Rule { y: parent.height - 1px; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.is-auto && root.auto-tab == 1: HorizontalLayout {
+                            spacing: 16px;
+                            SettingCard {
+                                horizontal-stretch: 2;
+                                title: "下载规则";
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Btn { horizontal-stretch: 1; label: "新建"; icon: "plus"; outline: true; clicked => { root.execute("rule-new", ""); } }
+                                    Btn { horizontal-stretch: 1; label: "删除"; danger: true; outline: true; enabled: root.rule-selected-id != ""; clicked => { root.execute("rule-del", ""); } }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Btn { horizontal-stretch: 1; label: "导入 JSON"; outline: true; clicked => { root.execute("rules-import", ""); } }
+                                    Btn { horizontal-stretch: 1; label: "导出 JSON"; outline: true; clicked => { root.execute("rules-export", ""); } }
+                                }
+                                Rule {}
+                                if root.rss-rule-rows.length == 0: Hint { text: "暂无自动下载规则"; wrap: word-wrap; }
+                                if root.rss-rule-rows.length > 0: ListView {
+                                    height: 360px;
+                                    for r in root.rss-rule-rows: Rectangle {
+                                        height: 44px;
+                                        Btn {
+                                            y: 2px;
+                                            width: parent.width;
+                                            height: 38px;
+                                            left-align: true;
+                                            outline: true;
+                                            primary: root.rule-selected-id == r.id;
+                                            label: r.name + (r.enabled ? "" : "（已停用）");
+                                            clicked => { root.execute("rule-select", r.id); }
+                                        }
+                                    }
+                                }
+                            }
+                            SettingCard {
+                                horizontal-stretch: 5;
+                                title: "规则编辑与实时预览";
+                                if root.rule-selected-id == "": Hint { text: "请在左侧新建或选择一条规则，也可直接导入规则 JSON。"; wrap: word-wrap; }
+                                if root.rule-selected-id != "": VerticalLayout {
+                                    spacing: 12px;
+                                    FormItem {
+                                        label: "规则名称";
+                                        Field { value <=> root.rule-name; hint: "规则名称"; edited => { root.execute("auto-edit", ""); } }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        FormItem {
+                                            label: "匹配方式";
+                                            Segmented {
+                                                options: ["通配符", "正则"];
+                                                selected: root.rule-regex ? 1 : 0;
+                                                changed-index(i) => { root.rule-regex = i == 1; root.execute("auto-edit", ""); }
+                                            }
+                                        }
+                                        FormItem {
+                                            label: "规则状态";
+                                            Segmented {
+                                                options: ["停用", "启用"];
+                                                selected: root.rule-enabled ? 1 : 0;
+                                                changed-index(i) => { root.rule-enabled = i == 1; root.execute("auto-edit", ""); }
+                                            }
+                                        }
+                                        FormItem {
+                                            label: "智能剧集";
+                                            Segmented {
+                                                options: ["关闭", "开启"];
+                                                selected: root.rule-smart ? 1 : 0;
+                                                changed-index(i) => { root.rule-smart = i == 1; root.execute("auto-edit", ""); }
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        FormItem { label: "必须包含"; Field { value <=> root.rule-must; hint: "关键字 / 通配符 / 正则"; edited => { root.execute("auto-edit", ""); } } }
+                                        FormItem { label: "必须不含"; Field { value <=> root.rule-must-not; hint: "排除关键字"; edited => { root.execute("auto-edit", ""); } } }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        FormItem { label: "剧集筛选"; Field { value <=> root.rule-episodes; hint: "如 1x01-05;"; edited => { root.execute("auto-edit", ""); } } }
+                                        FormItem { width: 96px; label: "冷却天数"; Field { value <=> root.rule-ignore-days; hint: "0"; edited => { root.execute("auto-edit", ""); } } }
+                                        FormItem { label: "分类"; Btn { outline: true; label: root.rule-category == "" ? "默认" : root.rule-category; clicked => { root.execute("rule-cycle-cat", ""); } } }
+                                        FormItem { label: "添加后动作"; Btn { outline: true; label: root.rule-add-mode == 2 ? "添加后暂停" : root.rule-add-mode == 1 ? "立即开始" : "默认入队"; clicked => { root.rule-add-mode = root.rule-add-mode == 0 ? 1 : root.rule-add-mode == 1 ? 2 : 0; root.execute("auto-edit", ""); } } }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Btn { width: 112px; outline: true; primary: root.rule-save-other; label: root.rule-save-other ? "自定目录" : "默认目录"; clicked => { root.rule-save-other = !root.rule-save-other; root.execute("auto-edit", ""); } }
+                                        Field { horizontal-stretch: 1; value <=> root.rule-save-dir; hint: "自定义保存文件夹"; enabled: root.rule-save-other; edited => { root.execute("auto-edit", ""); } }
+                                        Btn { width: 68px; outline: true; label: "浏览"; clicked => { root.execute("rule-browse-dir", ""); } }
+                                        Btn { width: 100px; outline: true; label: root.rule-layout == 1 ? "建子目录" : root.rule-layout == 2 ? "不建子目录" : "原始布局"; clicked => { root.rule-layout = root.rule-layout == 0 ? 1 : root.rule-layout == 1 ? 2 : 0; root.execute("auto-edit", ""); } }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Hint { width: 78px; text: "适用订阅源"; }
+                                        if root.rule-feed-rows.length == 0: Hint { horizontal-stretch: 1; text: "全部订阅源（未指定时默认作用于所有启用源）"; }
+                                        if root.rule-feed-rows.length > 0: ScrollView {
+                                            horizontal-stretch: 1;
+                                            height: 36px;
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                for rf in root.rule-feed-rows: Btn {
+                                                    height: 30px;
+                                                    outline: true;
+                                                    primary: rf.selected;
+                                                    label: (rf.selected ? "✓ " : "") + rf.name;
+                                                    clicked => { root.execute("rule-feed-toggle", rf.url); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Rule {}
+                                    Label { text: "匹配 RSS 文章实时预览"; font-weight: 600; }
+                                    if root.rule-preview-rows.length == 0: Hint { text: "暂无文章缓存，请先在“RSS 订阅”页刷新预览。"; }
+                                    if root.rule-preview-rows.length > 0: ListView {
+                                        height: 170px;
+                                        for p in root.rule-preview-rows: Rectangle {
+                                            height: 34px;
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Label { width: 52px; font-size: 12px; font-weight: p.matched ? 700 : 400; color: p.matched ? Ink.fg : Ink.muted; text: p.matched ? "[命中]" : "[跳过]"; }
+                                                Label { horizontal-stretch: 1; font-size: 12px; color: p.matched ? Ink.fg : Ink.muted; text: p.title; }
+                                                Hint { width: 150px; horizontal-alignment: right; text: p.reason; }
+                                            }
+                                            Rule { y: parent.height - 1px; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.is-auto && root.auto-tab == 2: VerticalLayout {
+                            spacing: 16px;
+                            SettingCard {
+                                title: "监控目录管理";
+                                subtitle: "自动扫描本地 .torrent 文件并严格拒绝符号链接与重复信息哈希。";
+                                SettingToggle {
+                                    label: "启用后台自动扫描导入";
+                                    desc: "开启后定期检查已启用的监控目录并自动去重。";
+                                    checked <=> root.watch-enabled;
+                                    toggled => { root.execute("auto-edit", ""); }
+                                }
+                                Rule {}
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    FormItem {
+                                        label: "监控本地文件夹路径";
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Field { horizontal-stretch: 1; value <=> root.watch-new-dir; hint: "选择监控目录"; }
+                                            Btn { width: 68px; outline: true; label: "浏览"; clicked => { root.execute("watch-browse-dir", ""); } }
+                                        }
+                                    }
+                                    FormItem {
+                                        label: "覆盖保存位置（可选）";
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Field { horizontal-stretch: 1; value <=> root.watch-new-save; hint: "留空使用默认目录"; }
+                                            Btn { width: 68px; outline: true; label: "浏览"; clicked => { root.execute("watch-browse-save", ""); } }
+                                        }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    alignment: space-between;
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Hint { text: "导入后动作"; vertical-alignment: center; }
+                                        Segmented {
+                                            width: 184px;
+                                            options: ["添后暂停", "自动开始"];
+                                            selected: root.watch-new-auto ? 1 : 0;
+                                            changed-index(i) => { root.watch-new-auto = i == 1; }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Btn { width: 108px; outline: true; label: "立即扫描预览"; clicked => { root.execute("watch-scan", ""); } }
+                                        Btn { width: 108px; outline: true; label: "添加目录"; icon: "plus"; clicked => { root.execute("watch-add", ""); } }
+                                        Btn { width: 108px; primary: true; label: "全部导入队列"; clicked => { root.execute("watch-import-all", ""); } }
+                                    }
+                                }
+                                Rule {}
+                                if root.watch-folder-rows.length == 0: Hint { text: "暂无监控文件夹。"; }
+                                if root.watch-folder-rows.length > 0: ListView {
+                                    height: 150px;
+                                    for w in root.watch-folder-rows: Rectangle {
+                                        height: 50px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                alignment: center;
+                                                spacing: 2px;
+                                                Label { text: w.folder; font-weight: 600; }
+                                                Hint { text: "保存至: " + w.save-folder; }
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                HorizontalLayout {
+                                                    spacing: 6px;
+                                                    Btn { width: 62px; height: 28px; outline: true; primary: w.enabled; label: w.enabled ? "启用" : "停用"; clicked => { root.execute("watch-toggle", w.id); } }
+                                                    Btn { width: 88px; height: 28px; outline: true; primary: w.auto-start; label: w.auto-start ? "自动开始" : "添后暂停"; clicked => { root.execute("watch-auto-start", w.id); } }
+                                                    Btn { width: 62px; height: 28px; outline: true; danger: true; label: "移除"; clicked => { root.execute("watch-del", w.id); } }
+                                                }
+                                            }
+                                        }
+                                        Rule { y: parent.height - 1px; }
+                                    }
+                                }
+                            }
+                            SettingCard {
+                                title: "扫描结果预览";
+                                if root.watch-candidate-rows.length == 0: Hint { text: "未发现待处理的 .torrent 文件。可点击“立即扫描预览”检查目录。"; }
+                                if root.watch-candidate-rows.length > 0: ListView {
+                                    height: 180px;
+                                    for c in root.watch-candidate-rows: Rectangle {
+                                        height: 52px;
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                alignment: center;
+                                                spacing: 2px;
+                                                Label { text: c.title; font-weight: 600; }
+                                                Hint { text: c.meta + " · " + c.target; }
+                                            }
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Btn {
+                                                    width: 104px;
+                                                    height: 30px;
+                                                    outline: true;
+                                                    primary: !c.seen;
+                                                    enabled: !c.seen;
+                                                    label: c.seen ? "已导入/存在" : "导入队列";
+                                                    clicked => { root.execute("watch-import-one", c.fingerprint); }
+                                                }
+                                            }
+                                        }
+                                        Rule { y: parent.height - 1px; }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ===== 10. Web 管理 (14) =====
+                        if root.is-web && root.web-tab == 0: VerticalLayout {
+                            spacing: 16px;
+                            SettingCard {
+                                title: "监听与状态";
+                                subtitle: root.web-status-line;
+                                SettingToggle { label: "启用 Web 管理界面"; checked <=> root.web-enabled; enabled: !root.busy; }
+                                Rule {}
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    FormItem { horizontal-stretch: 3; label: "监听 IP"; Field { value <=> root.web-bind-ip; hint: "127.0.0.1"; enabled: !root.busy; } }
+                                    FormItem { horizontal-stretch: 1; label: "端口"; Field { value <=> root.web-port; hint: "8080"; enabled: !root.busy; } }
+                                }
+                                HorizontalLayout {
+                                    spacing: 16px;
+                                    FormItem {
+                                        label: "管理员用户名（默认 admin）";
+                                        Field { value <=> root.web-username; hint: "admin"; enabled: !root.busy; }
+                                    }
+                                    FormItem {
+                                        label: root.web-has-password ? "管理员密码（已加密保存，留空不改）" : "管理员密码（至少 8 位，启用前必填）";
+                                        Field { value <=> root.web-password; secret: true; hint: root.web-has-password ? "留空保持原密码" : "输入至少 8 位强密码"; enabled: !root.busy; }
+                                    }
+                                }
+                            }
+                            SettingCard {
+                                title: "HTTPS 加密（TLS PEM 证书）";
+                                subtitle: "非本机回环监听强烈建议启用 HTTPS；禁用 UPnP 外网自动端口映射。";
+                                SettingToggle { label: "启用 HTTPS"; checked <=> root.web-https; enabled: !root.busy; }
+                                FormItem {
+                                    label: "PEM 证书路径（支持证书链，最大 1 MiB）";
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Field { horizontal-stretch: 1; value <=> root.web-cert-path; hint: "例如 cert.pem"; enabled: root.web-https && !root.busy; }
+                                        Btn { width: 76px; label: "浏览"; outline: true; enabled: root.web-https && !root.busy; clicked => { root.execute("web-browse-cert", ""); } }
+                                    }
+                                }
+                                FormItem {
+                                    label: "PEM 私钥路径（PKCS#8 / RSA / EC）";
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Field { horizontal-stretch: 1; value <=> root.web-key-path; hint: "例如 key.pem"; enabled: root.web-https && !root.busy; }
+                                        Btn { width: 76px; label: "浏览"; outline: true; enabled: root.web-https && !root.busy; clicked => { root.execute("web-browse-key", ""); } }
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.is-web && root.web-tab == 1: HorizontalLayout {
+                            spacing: 16px;
+                            SettingCard {
+                                horizontal-stretch: 1;
+                                title: "访问控制与防爆破";
+                                subtitle: "仅依据系统 TCP 对端真实 IP 判定免验证，不采信伪造代理头。";
+                                SettingToggle { label: "免验证（本机真实回环 IP）"; checked <=> root.web-bypass-localhost; enabled: !root.busy; }
+                                SettingToggle { label: "免验证（白名单 CIDR 子网）"; checked <=> root.web-bypass-subnet; enabled: !root.busy; }
+                                FormItem {
+                                    label: "子网白名单 CIDR（逗号或换行分隔，上限 32 条）";
+                                    TrackerList { height: 92px; value <=> root.web-whitelist; hint: "例如 192.168.1.0/24"; enabled: root.web-bypass-subnet && !root.busy; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    FormItem { label: "失败封禁次数"; Field { value <=> root.web-max-failures; enabled: !root.busy; } }
+                                    FormItem { label: "封禁时长 (分)"; Field { value <=> root.web-ban-minutes; enabled: !root.busy; } }
+                                    FormItem { label: "会话超时 (分)"; Field { value <=> root.web-session-minutes; enabled: !root.busy; } }
+                                }
+                            }
+                            SettingCard {
+                                horizontal-stretch: 1;
+                                title: "HTTP 安全响应头";
+                                SettingToggle { label: "防点击劫持 (X-Frame-Options: DENY)"; checked <=> root.web-clickjacking; enabled: !root.busy; }
+                                SettingToggle { label: "启用 CSRF 保护 (X-OFDown-CSRF)"; checked <=> root.web-csrf; enabled: !root.busy; }
+                                SettingToggle { label: "HTTPS 强制 Secure Cookie"; checked <=> root.web-secure-cookie; enabled: !root.busy; }
+                                SettingToggle { label: "验证 Host 头防 DNS 重绑定"; checked <=> root.web-host-validation; enabled: !root.busy; }
+                                FormItem {
+                                    label: "允许的服务器域名（可选，逗号分隔）";
+                                    Field { value <=> root.web-server-domains; hint: "例如 nas.local"; enabled: root.web-host-validation && !root.busy; }
+                                }
+                                SettingToggle { label: "附加自定义 HTTP 响应头"; checked <=> root.web-custom-headers-on; enabled: !root.busy; }
+                                FormItem {
+                                    label: "自定义响应头（每行一条 名称: 值）";
+                                    TrackerList { height: 92px; value <=> root.web-custom-headers-text; hint: "禁止覆盖内置安全响应头"; enabled: root.web-custom-headers-on && !root.busy; }
+                                }
+                            }
+                        }
+
+                        // ===== 11. 诊断日志 (11) =====
+                        if root.is-log: VerticalLayout {
+                            spacing: 16px;
+                            SettingCard {
+                                title: "本地脱敏诊断日志";
+                                subtitle: "自动剥离链接令牌、查询参数、账号密码、节点地址与私密路径。";
+                                SettingToggle { label: "启用本地诊断日志（默认关闭）"; checked <=> root.log-enabled; enabled: !root.busy; }
+                                Rule {}
+                                FormItem {
+                                    label: "日志保存目录（留空使用数据目录 logs 文件夹）";
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Field { horizontal-stretch: 1; value <=> root.log-folder; hint: "留空使用默认路径"; enabled: root.log-enabled && !root.busy; }
+                                        Btn { width: 76px; label: "浏览"; outline: true; enabled: root.log-enabled && !root.busy; clicked => { root.execute("browse-log", ""); } }
+                                    }
+                                }
+                                Rule {}
+                                SettingSwitchFieldRow {
+                                    label: "大于指定大小时轮转备份日志文件";
+                                    desc: "单文件阈值（KiB · 16–65536）";
+                                    checked <=> root.log-rotate-size;
+                                    enabled: root.log-enabled && !root.busy;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Field { width: 120px; value <=> root.log-max-kib; hint: "1024"; enabled: root.log-enabled && root.log-rotate-size && !root.busy; }
+                                    }
+                                }
+                                Rule {}
+                                SettingSwitchFieldRow {
+                                    label: "自动删除过期备份日志文件";
+                                    desc: "保留时长（1–365）";
+                                    checked <=> root.log-prune-old;
+                                    enabled: root.log-enabled && !root.busy;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Field { width: 84px; value <=> root.log-retain-value; hint: "30"; enabled: root.log-enabled && root.log-prune-old && !root.busy; }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        Segmented {
+                                            width: 84px;
+                                            options: ["天", "月"];
+                                            selected <=> root.log-retain-unit;
+                                            enabled: root.log-enabled && root.log-prune-old && !root.busy;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // ===== 12. 关于 OFDown (16) =====
+                        if root.is-about: VerticalLayout {
+                            spacing: 16px;
+                            SettingCard {
+                                title: "OFDown " + root.version;
+                                subtitle: "多协议原生下载管理器 · " + root.build-info;
+                                Fact { title: "支持协议"; value: "HTTP(S) · 匿名 FTP · HLS 点播 · BT v1 · 磁力链接"; }
+                                Rule {}
+                                Fact { title: "界面引擎"; value: "Slint（平面黑白双主题）"; }
+                            }
+                            SettingCard {
+                                title: "快捷操作速查";
+                                Fact { title: "新建下载"; value: root.shortcut-key + " + N"; }
+                                Fact { title: "粘贴链接"; value: root.shortcut-key + " + V"; }
+                                Fact { title: "搜索任务"; value: root.shortcut-key + " + K"; }
+                                Fact { title: "全选列表"; value: root.shortcut-key + " + A"; }
+                                Fact { title: "多选方式"; value: "复选框 / " + root.shortcut-key + " + 单击 / Shift + 单击"; }
+                                Fact { title: "主操作"; value: "↑ ↓ 切换 · 空格暂停/继续"; }
+                                Fact { title: "移除选中"; value: "Delete（需确认）"; }
+                            }
+                            SettingCard {
+                                title: "框架署名";
+                                HorizontalLayout {
+                                    alignment: start;
+                                    Rectangle {
+                                        width: 284px;
+                                        height: 112px;
+                                        border-radius: Ink.r-sm;
+                                        background: Palette.color-scheme == ColorScheme.dark ? #121214 : #ffffff;
+                                        AboutSlint {}
+                                    }
+                                }
+                            }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 底部统一操作栏（与左栏版本栏等高 56px，顶线无缝贯通）
+            Rectangle {
+                height: Ink.h-settings-bar;
+                background: Ink.surface;
+                Rule { y: 0; }
+                HorizontalLayout {
+                    padding-left: Ink.pad-x;
+                    padding-right: Ink.pad-x;
+                    spacing: 12px;
+                    alignment: space-between;
+
+                    // 左侧反馈信息
+                    Hint {
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        font-size: 12.5px;
+                        color:
+                            root.is-auto && root.auto-notice != "" ? Ink.fg :
+                            root.is-web && root.web-notice != "" ? Ink.fg :
+                            root.warning != "" ? Ink.danger :
+                            Ink.muted;
+                        text:
+                            root.is-auto ? (root.auto-notice != "" ? root.auto-notice : "网络复用全局代理与出口绑定；修改后请点击保存。") :
+                            root.is-web ? (root.web-notice != "" ? root.web-notice : "Web 管理仅限默认下载目录与受控任务操作，密码加密存储。") :
+                            root.is-about ? "按 Esc 或点击返回回到任务列表。" :
+                            root.warning != "" ? root.warning :
+                            "切换左侧分类时会保留未保存的修改；点击“保存设置”统一写入。";
+                    }
+
+                    // 右侧按钮组（严格垂直居中）
+                    VerticalLayout {
+                        alignment: center;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+
+                            if root.is-auto: HorizontalLayout {
+                                spacing: 8px;
+                                Btn { width: 76px; label: "返回"; enabled: !root.busy; clicked => { root.execute("auto-back", ""); } }
+                                Btn { width: 88px; outline: true; label: "仅保存"; enabled: !root.busy; clicked => { root.execute("auto-save", ""); } }
+                                Btn { width: 116px; primary: true; label: root.busy ? "处理中" : "保存并关闭"; enabled: !root.busy; clicked => { root.execute("auto-save-close", ""); } }
+                            }
+                            if root.is-web: HorizontalLayout {
+                                spacing: 8px;
+                                Btn { width: 76px; label: "返回"; enabled: !root.busy; clicked => { root.execute("web-back", ""); } }
+                                Btn { width: 88px; outline: true; label: "仅保存"; enabled: !root.busy; clicked => { root.execute("web-save", ""); } }
+                                Btn { width: 116px; primary: true; label: root.busy ? "处理中" : "保存并关闭"; enabled: !root.busy; clicked => { root.execute("web-save-close", ""); } }
+                            }
+                            if root.is-about: Btn {
+                                width: 96px;
+                                primary: true;
+                                label: "返回";
+                                clicked => { root.back(); }
+                            }
+                            if !root.is-auto && !root.is-web && !root.is-about: HorizontalLayout {
+                                spacing: 8px;
+                                Btn { width: 84px; label: "取消"; enabled: !root.busy && !root.refreshing; clicked => { root.back(); } }
+                                Btn { width: 116px; primary: true; label: root.busy ? "保存中…" : "保存设置"; enabled: !root.busy && !root.refreshing; clicked => { root.execute("save", ""); } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

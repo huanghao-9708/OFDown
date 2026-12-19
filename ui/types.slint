@@ -1,0 +1,109 @@
+// 桌面界面共享数据结构定义
+export struct Task {
+    bt: bool,
+    allow-upload: bool,
+    can-seed: bool,
+    seeding: bool,
+    change-magnet: bool,
+    public-magnet: bool,
+    transfer: string,
+    manual: bool,
+    limit: string,
+    http: bool,
+    when: string,
+    kind: string,
+    queued: bool,
+    prioritize: bool,
+    checked: bool,
+    key: string,
+    name: string,
+    host: string,
+    place: string,
+    caption: string,
+    size: string,
+    size-display: string,
+    speed: string,
+    dl-speed: string,
+    ul-speed: string,
+    eta: string,
+    eta-short: string,
+    state: string,
+    ratio: float,
+    percent: string,
+    group: int,
+    action: string,
+    note: string,
+    resume: string,
+    check: string,
+    icon: string,
+    peers: string,
+    seeds: string,
+    peer-count: string,
+    share-ratio: string,
+    availability: string,
+}
+
+export struct Filter {
+    name: string,
+    icon: string,
+    count: int,
+}
+
+export struct TorrentRow {
+    key: string,
+    name: string,
+    bytes: string,
+    folder: bool,
+    checked: bool,
+}
+
+export struct RssFeedRow {
+    id: string,
+    name: string,
+    host: string,
+    enabled: bool,
+    auto-download: bool,
+    status: string,
+}
+
+export struct RssArticleRow {
+    entry-key: string,
+    title: string,
+    meta: string,
+    downloaded: bool,
+}
+
+export struct RssRuleRow {
+    id: string,
+    name: string,
+    enabled: bool,
+    summary: string,
+}
+
+export struct RuleFeedRow {
+    url: string,
+    name: string,
+    selected: bool,
+}
+
+export struct RulePreviewRow {
+    title: string,
+    matched: bool,
+    reason: string,
+}
+
+export struct WatchFolderRow {
+    id: string,
+    folder: string,
+    save-folder: string,
+    enabled: bool,
+    auto-start: bool,
+}
+
+export struct WatchCandidateRow {
+    fingerprint: string,
+    title: string,
+    meta: string,
+    target: string,
+    seen: bool,
+}

@@ -21,6 +21,7 @@ pub enum Bulk {
     Resume,
     Retry,
     Clear,
+    Remove,
 }
 impl Bulk {
     pub fn accepts(self, j: &Job) -> bool {
@@ -38,6 +39,7 @@ impl Bulk {
             Self::Resume => j.phase == Phase::Paused && !j.needs_restart(),
             Self::Retry => j.phase == Phase::Problem && !j.needs_restart(),
             Self::Clear => j.phase == Phase::Done,
+            Self::Remove => j.phase.group() != 1,
         }
     }
 }
@@ -2103,6 +2105,25 @@ impl Manager {
                 if action == Bulk::Clear {
                     self.db.remove_history(&eligible)?;
                     self.history(self.history.filter.clone())?;
+                } else if action == Bulk::Remove {
+                    let mut removed_done = false;
+                    for id in eligible {
+                        if self.workers.contains_key(&id) {
+                            continue;
+                        }
+                        if let Some(job) = self.jobs.iter().find(|j| j.id == id) {
+                            let done = job.phase == Phase::Done;
+                            engine::clean(job)?;
+                            self.db.remove(&id)?;
+                            self.jobs.retain(|j| j.id != id);
+                            self.queue.retain(|x| *x != id);
+                            self.waiting.remove(&id);
+                            removed_done |= done;
+                        }
+                    }
+                    if removed_done {
+                        self.history(self.history.filter.clone())?;
+                    }
                 } else {
                     for id in eligible {
                         self.handle(Event::Input(Command::Toggle(id)))?;

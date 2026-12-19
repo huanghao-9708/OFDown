@@ -1,4 +1,4 @@
-//! 第八阶段桌面端 Web 管理设置弹窗（modal == 14）：
+//! 第八阶段桌面端 Web 管理设置页（嵌入全屏设置页面 modal == 3 && section == 14）：
 //! 管理启用开关、监听绑定、强密码更新、HTTPS PEM 证书/私钥、防暴破/会话/白名单
 //! 以及 CSRF/Clickjacking/Secure Cookie/Host/自定义 HTTP 头等策略。
 use super::*;
@@ -18,7 +18,7 @@ impl Draft {
         ui.set_web_has_password(status.has_password);
         self.sync_status_line(ui, status);
 
-        if ui.get_modal() != 14 {
+        if !(ui.get_modal() == 3 && ui.get_section() == 14) {
             return;
         }
         if self.saving && !error.is_empty() {
@@ -91,7 +91,8 @@ impl Draft {
             }
             .into(),
         );
-        ui.set_modal(14);
+        ui.set_section(14);
+        ui.set_modal(3);
     }
 
     pub fn action(&mut self, ui: &App, service: &Service, cmd: &str) -> bool {
