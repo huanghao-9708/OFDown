@@ -173,6 +173,12 @@ pub struct RssRule {
     pub add_mode: RuleAddMode,
     pub content_layout: TorrentContentLayout,
     pub feed_urls: Vec<String>,
+    /// 导入自脱敏导出文件时保留的无凭据订阅绑定标识（不包含 query 或令牌）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub feed_bindings: Vec<String>,
+    /// 当导入规则曾绑定订阅源但尚未重新关联本地订阅时为真，禁止静默扩大到全部订阅源。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_feed_rebind: bool,
 }
 
 impl Default for RssRule {
@@ -193,6 +199,8 @@ impl Default for RssRule {
             add_mode: RuleAddMode::DefaultFollow,
             content_layout: TorrentContentLayout::Original,
             feed_urls: Vec::new(),
+            feed_bindings: Vec::new(),
+            needs_feed_rebind: false,
         }
     }
 }
@@ -269,6 +277,10 @@ impl RssRule {
             }
         }
         out.feed_urls = clean_feeds;
+        if !out.feed_urls.is_empty() {
+            out.needs_feed_rebind = false;
+            out.feed_bindings.clear();
+        }
         Ok(out)
     }
 }
@@ -420,6 +432,9 @@ pub struct AutomationState {
     pub rule_last_match: HashMap<String, i64>,
     pub rule_episodes: HashMap<String, Vec<MatchedEpisode>>,
     pub watch_seen: Vec<String>,
+    /// 各监控文件夹上一批有界扫描推进到的 `.torrent` 文件名游标。
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub watch_cursors: HashMap<String, String>,
 }
 
 impl AutomationState {
@@ -458,11 +473,38 @@ impl AutomationState {
         fresh: Vec<RssArticle>,
         fetched_at: i64,
     ) {
+        let cap = max_total.clamp(10, MAX_CACHED_ARTICLES);
         self.articles.retain(|a| a.feed_id != feed_id);
         let mut combined = fresh;
         combined.append(&mut self.articles);
-        if combined.len() > max_total.clamp(10, MAX_CACHED_ARTICLES) {
-            combined.truncate(max_total.clamp(10, MAX_CACHED_ARTICLES));
+        if combined.len() > cap {
+            // 按订阅源公平配额保留预览，避免单个大订阅源将其他源挤为 0 条。
+            let mut order: Vec<String> = Vec::new();
+            let mut groups: HashMap<String, Vec<RssArticle>> = HashMap::new();
+            for art in combined {
+                if !groups.contains_key(&art.feed_id) {
+                    order.push(art.feed_id.clone());
+                }
+                groups.entry(art.feed_id.clone()).or_default().push(art);
+            }
+            let quota = (cap / order.len().max(1)).max(1);
+            let mut kept: Vec<RssArticle> = Vec::with_capacity(cap);
+            let mut overflow: Vec<RssArticle> = Vec::new();
+            for fid in &order {
+                if let Some(mut list) = groups.remove(fid) {
+                    if list.len() > quota {
+                        overflow.extend(list.drain(quota..));
+                    }
+                    kept.extend(list);
+                }
+            }
+            if kept.len() < cap {
+                let remain = cap - kept.len();
+                kept.extend(overflow.into_iter().take(remain));
+            } else if kept.len() > cap {
+                kept.truncate(cap);
+            }
+            combined = kept;
         }
         self.articles = combined;
         self.feed_states.insert(
@@ -704,7 +746,7 @@ fn validate_feed_item_url(raw: &str) -> Result<(String, &'static str)> {
     match proto {
         Protocol::Http | Protocol::Hls => {
             let label = if url.path().to_ascii_lowercase().ends_with(".torrent") {
-                "BT"
+                "种子附件"
             } else if proto == Protocol::Hls {
                 "HLS"
             } else {
@@ -1063,14 +1105,32 @@ pub fn parse_feed_xml(
                 clean
             }
         };
-        let guid = child_text(node, if is_atom { &["id"] } else { &["guid", "id"] })
+        let explicit_guid = child_text(node, if is_atom { &["id"] } else { &["guid", "id"] });
+        let is_repack = extract_episode(&title).is_some_and(|e| e.is_repack);
+        let guid = explicit_guid
+            .clone()
             .unwrap_or_else(|| download_url.clone());
         let published_at = child_text(node, &["pubDate", "published", "updated", "date"])
             .and_then(|s| parse_pub_time(&s));
-        let entry_key = format!(
-            "{:x}",
-            Sha256::new_with_prefix(format!("{}|{}|{}", feed.id, guid, download_url)).finalize()
-        );
+        // 显式提供 GUID/ID 时忽略易变的临时签名 query 参数；但保留明确 REPACK/PROPER 升级识别。
+        let key_material = if let Some(ref g) = explicit_guid {
+            if is_repack {
+                format!("{}|guid:{}|repack", feed.id, g)
+            } else {
+                format!("{}|guid:{}", feed.id, g)
+            }
+        } else {
+            let base_url = download_url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(&download_url);
+            if is_repack {
+                format!("{}|url:{}|repack", feed.id, base_url)
+            } else {
+                format!("{}|url:{}", feed.id, base_url)
+            }
+        };
+        let entry_key = format!("{:x}", Sha256::new_with_prefix(key_material).finalize());
         if !seen_keys.insert(entry_key.clone()) {
             continue;
         }
@@ -1138,6 +1198,168 @@ pub struct RuleEval {
     pub episode: Option<EpisodeHit>,
 }
 
+/// 预编译单条规则（规范化、正则和剧集过滤器仅编译一次，避免大批量评估重复计算）。
+pub struct CompiledRule {
+    rule: RssRule,
+    must_contain_re: Option<regex::Regex>,
+    must_not_re: Option<regex::Regex>,
+    episode_clauses: Option<Vec<EpisodeClause>>,
+}
+
+impl CompiledRule {
+    pub fn compile(rule: &RssRule) -> Result<Self> {
+        let clean = rule.normalized(false)?;
+        let must_contain_re = if clean.use_regex && !clean.must_contain.is_empty() {
+            Some(compile_regex(&clean.must_contain)?)
+        } else {
+            None
+        };
+        let must_not_re = if clean.use_regex && !clean.must_not.is_empty() {
+            Some(compile_regex(&clean.must_not)?)
+        } else {
+            None
+        };
+        let episode_clauses = if !clean.episode_filter.is_empty() {
+            Some(parse_episode_filter(&clean.episode_filter)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            rule: clean,
+            must_contain_re,
+            must_not_re,
+            episode_clauses,
+        })
+    }
+
+    pub fn evaluate(
+        &self,
+        article: &RssArticle,
+        feed_url: Option<&str>,
+        rss_options: &RssOptions,
+        state: &AutomationState,
+        now_secs: i64,
+    ) -> RuleEval {
+        let clean_rule = &self.rule;
+        if clean_rule.needs_feed_rebind {
+            return RuleEval {
+                matched: false,
+                reason: "需重新关联订阅源（导入自脱敏规则文件）".into(),
+                episode: None,
+            };
+        }
+        if !clean_rule.feed_urls.is_empty() {
+            let applies = feed_url.is_some_and(|u| clean_rule.feed_urls.iter().any(|f| f == u));
+            if !applies {
+                return RuleEval {
+                    matched: false,
+                    reason: "订阅源未勾选".into(),
+                    episode: None,
+                };
+            }
+        }
+        if !clean_rule.must_contain.is_empty() {
+            let ok = if let Some(re) = &self.must_contain_re {
+                re.is_match(&article.title)
+            } else {
+                wildcard_expr_matches(&article.title, &clean_rule.must_contain)
+            };
+            if !ok {
+                return RuleEval {
+                    matched: false,
+                    reason: "未包含必需关键字".into(),
+                    episode: None,
+                };
+            }
+        }
+        if !clean_rule.must_not.is_empty() {
+            let excluded = if let Some(re) = &self.must_not_re {
+                re.is_match(&article.title)
+            } else {
+                wildcard_expr_matches(&article.title, &clean_rule.must_not)
+            };
+            if excluded {
+                return RuleEval {
+                    matched: false,
+                    reason: "命中排除关键字".into(),
+                    episode: None,
+                };
+            }
+        }
+        let episode = extract_episode(&article.title);
+        if let Some(clauses) = &self.episode_clauses {
+            let Some(hit) = episode else {
+                return RuleEval {
+                    matched: false,
+                    reason: "未能识别剧集编号".into(),
+                    episode: None,
+                };
+            };
+            if !episode_clauses_match(clauses, hit) {
+                return RuleEval {
+                    matched: false,
+                    reason: format!("剧集 {}x{:02} 不在范围内", hit.season, hit.episode_start),
+                    episode: Some(hit),
+                };
+            }
+        }
+        if state.is_entry_seen(&article.entry_key) {
+            return RuleEval {
+                matched: false,
+                reason: "已下载（条目去重）".into(),
+                episode,
+            };
+        }
+        if clean_rule.ignore_days > 0
+            && let Some(&last) = state.rule_last_match.get(&clean_rule.id)
+        {
+            let window = i64::from(clean_rule.ignore_days) * 86_400;
+            if now_secs < last.saturating_add(window) {
+                return RuleEval {
+                    matched: false,
+                    reason: format!("处于 {} 天忽略冷却期内", clean_rule.ignore_days),
+                    episode,
+                };
+            }
+        }
+        if clean_rule.smart_filter
+            && let Some(hit) = episode
+        {
+            let history = state.rule_episodes.get(&clean_rule.id);
+            for ep in hit.episode_start..=hit.episode_end {
+                if let Some(prev) = history.and_then(|list| {
+                    list.iter()
+                        .rev()
+                        .find(|m| m.season == hit.season && m.episode == ep)
+                }) {
+                    let upgrade =
+                        rss_options.smart_repack_proper && hit.is_repack && !prev.is_repack;
+                    if !upgrade {
+                        return RuleEval {
+                            matched: false,
+                            reason: format!("智能过滤去重（{}x{:02} 已存在）", hit.season, ep),
+                            episode: Some(hit),
+                        };
+                    }
+                }
+            }
+        }
+        RuleEval {
+            matched: true,
+            reason: if let Some(hit) = episode {
+                if hit.is_repack {
+                    format!("命中（{}x{:02} 修正版）", hit.season, hit.episode_start)
+                } else {
+                    format!("命中（{}x{:02}）", hit.season, hit.episode_start)
+                }
+            } else {
+                "命中规则".into()
+            },
+            episode,
+        }
+    }
+}
+
 /// 评估单篇文章是否命中指定规则（纯只读函数，同时驱动实时预览与自动规划）。
 pub fn evaluate_rule_article(
     rule: &RssRule,
@@ -1147,116 +1369,7 @@ pub fn evaluate_rule_article(
     state: &AutomationState,
     now_secs: i64,
 ) -> Result<RuleEval> {
-    let clean_rule = rule.normalized(false)?;
-    if !clean_rule.feed_urls.is_empty() {
-        let applies = feed_url.is_some_and(|u| clean_rule.feed_urls.iter().any(|f| f == u));
-        if !applies {
-            return Ok(RuleEval {
-                matched: false,
-                reason: "订阅源未勾选".into(),
-                episode: None,
-            });
-        }
-    }
-    if !clean_rule.must_contain.is_empty() {
-        let ok = if clean_rule.use_regex {
-            compile_regex(&clean_rule.must_contain)?.is_match(&article.title)
-        } else {
-            wildcard_expr_matches(&article.title, &clean_rule.must_contain)
-        };
-        if !ok {
-            return Ok(RuleEval {
-                matched: false,
-                reason: "未包含必需关键字".into(),
-                episode: None,
-            });
-        }
-    }
-    if !clean_rule.must_not.is_empty() {
-        let excluded = if clean_rule.use_regex {
-            compile_regex(&clean_rule.must_not)?.is_match(&article.title)
-        } else {
-            wildcard_expr_matches(&article.title, &clean_rule.must_not)
-        };
-        if excluded {
-            return Ok(RuleEval {
-                matched: false,
-                reason: "命中排除关键字".into(),
-                episode: None,
-            });
-        }
-    }
-    let episode = extract_episode(&article.title);
-    if !clean_rule.episode_filter.is_empty() {
-        let clauses = parse_episode_filter(&clean_rule.episode_filter)?;
-        let Some(hit) = episode else {
-            return Ok(RuleEval {
-                matched: false,
-                reason: "未能识别剧集编号".into(),
-                episode: None,
-            });
-        };
-        if !episode_clauses_match(&clauses, hit) {
-            return Ok(RuleEval {
-                matched: false,
-                reason: format!("剧集 {}x{:02} 不在范围内", hit.season, hit.episode_start),
-                episode: Some(hit),
-            });
-        }
-    }
-    if state.is_entry_seen(&article.entry_key) {
-        return Ok(RuleEval {
-            matched: false,
-            reason: "已下载（条目去重）".into(),
-            episode,
-        });
-    }
-    if clean_rule.ignore_days > 0
-        && let Some(&last) = state.rule_last_match.get(&clean_rule.id)
-    {
-        let window = i64::from(clean_rule.ignore_days) * 86_400;
-        if now_secs < last.saturating_add(window) {
-            return Ok(RuleEval {
-                matched: false,
-                reason: format!("处于 {} 天忽略冷却期内", clean_rule.ignore_days),
-                episode,
-            });
-        }
-    }
-    if clean_rule.smart_filter
-        && let Some(hit) = episode
-    {
-        let history = state.rule_episodes.get(&clean_rule.id);
-        for ep in hit.episode_start..=hit.episode_end {
-            if let Some(prev) = history.and_then(|list| {
-                list.iter()
-                    .rev()
-                    .find(|m| m.season == hit.season && m.episode == ep)
-            }) {
-                let upgrade = rss_options.smart_repack_proper && hit.is_repack && !prev.is_repack;
-                if !upgrade {
-                    return Ok(RuleEval {
-                        matched: false,
-                        reason: format!("智能过滤去重（{}x{:02} 已存在）", hit.season, ep),
-                        episode: Some(hit),
-                    });
-                }
-            }
-        }
-    }
-    Ok(RuleEval {
-        matched: true,
-        reason: if let Some(hit) = episode {
-            if hit.is_repack {
-                format!("命中（{}x{:02} 修正版）", hit.season, hit.episode_start)
-            } else {
-                format!("命中（{}x{:02}）", hit.season, hit.episode_start)
-            }
-        } else {
-            "命中规则".into()
-        },
-        episode,
-    })
+    Ok(CompiledRule::compile(rule)?.evaluate(article, feed_url, rss_options, state, now_secs))
 }
 
 /// 生成单条规则对当前文章缓存的实时预览明细（对应 `XD-07.31`）。
@@ -1266,6 +1379,7 @@ pub fn preview_rule_matches(
     state: &AutomationState,
     now_secs: i64,
 ) -> Result<Vec<RulePreviewItem>> {
+    let compiled = CompiledRule::compile(rule)?;
     let feed_url_by_id: HashMap<&str, &str> = rss_options
         .feeds
         .iter()
@@ -1274,7 +1388,7 @@ pub fn preview_rule_matches(
     let mut items = Vec::with_capacity(state.articles.len());
     for article in &state.articles {
         let feed_url = feed_url_by_id.get(article.feed_id.as_str()).copied();
-        let eval = evaluate_rule_article(rule, article, feed_url, rss_options, state, now_secs)?;
+        let eval = compiled.evaluate(article, feed_url, rss_options, state, now_secs);
         items.push(RulePreviewItem {
             entry_key: article.entry_key.clone(),
             feed_name: article.feed_name.clone(),
@@ -1286,6 +1400,17 @@ pub fn preview_rule_matches(
         });
     }
     Ok(items)
+}
+
+/// 严格区分「未配置默认目录」和「明确配置但已失效」，后者直接报错绝不静默改存其他盘。
+pub fn resolve_base_folder(destinations: &SaveOptions, fallback_dir: &Path) -> Result<PathBuf> {
+    match &destinations.default_folder {
+        Some(dir) => {
+            validate_plain_dir(dir, "默认下载目录")?;
+            Ok(dir.clone())
+        }
+        None => Ok(fallback_dir.to_path_buf()),
+    }
 }
 
 pub fn effective_base_folder<'a>(
@@ -1303,11 +1428,12 @@ pub fn job_from_article(
     article: &RssArticle,
     destinations: &SaveOptions,
     fallback_dir: &Path,
-) -> PlannedAutomationJob {
-    PlannedAutomationJob {
+) -> Result<PlannedAutomationJob> {
+    let base_folder = resolve_base_folder(destinations, fallback_dir)?;
+    Ok(PlannedAutomationJob {
         source_url: article.download_url.clone(),
         name: safe_article_filename(&article.title, &article.download_url),
-        base_folder: effective_base_folder(destinations, fallback_dir).to_path_buf(),
+        base_folder,
         category: String::new(),
         paused: false,
         content_layout: TorrentContentLayout::Original,
@@ -1315,24 +1441,22 @@ pub fn job_from_article(
         watch_fingerprint: None,
         rule_id: None,
         episode: None,
-    }
+    })
 }
 
 pub fn job_from_watch(
     cand: &WatchCandidate,
     destinations: &SaveOptions,
     fallback_dir: &Path,
-) -> Option<PlannedAutomationJob> {
+) -> Result<PlannedAutomationJob> {
     let base = match &cand.save_folder {
         Some(dir) => {
-            if validate_plain_dir(dir, "覆盖保存位置").is_err() {
-                return None;
-            }
+            validate_plain_dir(dir, "覆盖保存位置")?;
             dir.clone()
         }
-        None => effective_base_folder(destinations, fallback_dir).to_path_buf(),
+        None => resolve_base_folder(destinations, fallback_dir)?,
     };
-    Some(PlannedAutomationJob {
+    Ok(PlannedAutomationJob {
         source_url: cand.file_path.to_string_lossy().into_owned(),
         name: cand.torrent_name.clone(),
         base_folder: base,
@@ -1346,16 +1470,18 @@ pub fn job_from_watch(
     })
 }
 
-/// 规划当前启用规则命中的待提交任务，同时原地更新去重状态（供服务批创建）。
-pub fn plan_rule_downloads(
+/// 对指定文章切片执行规则评估（支持先评估本轮完整未裁切文章，再裁切界面预览缓存），
+/// 并严格拒绝失效的自定义目录或默认目录，返回规划结果与错误明细。
+pub fn plan_rule_downloads_for_articles(
     profile: &AutomationProfile,
+    articles: &[RssArticle],
     state: &mut AutomationState,
     destinations: &SaveOptions,
     fallback_dir: &Path,
     now_secs: i64,
-) -> Vec<PlannedAutomationJob> {
+) -> (Vec<PlannedAutomationJob>, Vec<String>) {
     if !profile.rss.enabled || !profile.rss.auto_download_enabled {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let feed_by_id: HashMap<&str, &RssFeedConfig> = profile
         .rss
@@ -1363,40 +1489,75 @@ pub fn plan_rule_downloads(
         .iter()
         .map(|f| (f.id.as_str(), f))
         .collect();
-    let default_base = effective_base_folder(destinations, fallback_dir);
+    let default_base = resolve_base_folder(destinations, fallback_dir);
 
-    let articles = state.articles.clone();
     let mut planned = Vec::new();
+    let mut errors = Vec::new();
     for rule in &profile.rules {
         if !rule.enabled {
             continue;
         }
-        let target_base = if rule.save_to_other
-            && let Some(dir) = &rule.save_folder
-            && validate_plain_dir(dir, "规则保存目录").is_ok()
-        {
-            dir.clone()
+        if rule.needs_feed_rebind {
+            errors.push(format!(
+                "规则「{}」需重新关联订阅源，已跳过自动入队",
+                rule.name
+            ));
+            continue;
+        }
+        let target_base = if rule.save_to_other {
+            match &rule.save_folder {
+                Some(dir) => match validate_plain_dir(dir, "规则保存目录") {
+                    Ok(()) => dir.clone(),
+                    Err(err) => {
+                        errors.push(format!(
+                            "规则「{}」指定的保存目录不可用，已跳过：{err}",
+                            rule.name
+                        ));
+                        continue;
+                    }
+                },
+                None => {
+                    errors.push(format!(
+                        "规则「{}」已开启保存到其他目录但未填写路径，已跳过",
+                        rule.name
+                    ));
+                    continue;
+                }
+            }
         } else {
-            default_base.to_path_buf()
+            match &default_base {
+                Ok(dir) => dir.clone(),
+                Err(err) => {
+                    errors.push(format!(
+                        "规则「{}」使用的默认下载目录不可用，已跳过：{err}",
+                        rule.name
+                    ));
+                    continue;
+                }
+            }
+        };
+        let compiled = match CompiledRule::compile(rule) {
+            Ok(c) => c,
+            Err(err) => {
+                errors.push(format!("规则「{}」配置无效，已跳过：{err}", rule.name));
+                continue;
+            }
         };
         let mut rule_triggered = false;
-        for article in &articles {
+        for article in articles {
             let Some(feed) = feed_by_id.get(article.feed_id.as_str()) else {
                 continue;
             };
             if !feed.enabled || !feed.auto_download {
                 continue;
             }
-            let Ok(eval) = evaluate_rule_article(
-                rule,
+            let eval = compiled.evaluate(
                 article,
                 Some(feed.url.as_str()),
                 &profile.rss,
                 state,
                 now_secs,
-            ) else {
-                continue;
-            };
+            );
             if !eval.matched {
                 continue;
             }
@@ -1428,7 +1589,6 @@ pub fn plan_rule_downloads(
                 episode: eval.episode,
             });
             rule_triggered = true;
-            // 若该规则配置了按天忽略冷却期，首次命中即记时间戳并终止本轮该规则后续匹配。
             if rule.ignore_days > 0 {
                 break;
             }
@@ -1437,7 +1597,40 @@ pub fn plan_rule_downloads(
             state.rule_last_match.insert(rule.id.clone(), now_secs);
         }
     }
-    planned
+    (planned, errors)
+}
+
+/// 规划当前启用规则命中的待提交任务，同时原地更新去重状态（供服务批创建）。
+pub fn plan_rule_downloads(
+    profile: &AutomationProfile,
+    state: &mut AutomationState,
+    destinations: &SaveOptions,
+    fallback_dir: &Path,
+    now_secs: i64,
+) -> Vec<PlannedAutomationJob> {
+    let articles = state.articles.clone();
+    plan_rule_downloads_for_articles(
+        profile,
+        &articles,
+        state,
+        destinations,
+        fallback_dir,
+        now_secs,
+    )
+    .0
+}
+
+/// 将完整订阅 URL 脱敏为不含凭据、路径密钥、查询参数和令牌的安全绑定标识。
+pub fn sanitize_feed_binding(raw_url: &str) -> String {
+    let hash = format!("{:x}", Sha256::new_with_prefix(raw_url.trim()).finalize());
+    let short = &hash[..10];
+    if let Ok(u) = reqwest::Url::parse(raw_url.trim()) {
+        let origin = u.origin().ascii_serialization();
+        if origin != "null" {
+            return format!("{origin}#{short}");
+        }
+    }
+    format!("feed#{short}")
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1447,24 +1640,45 @@ struct RulesEnvelope {
     rules: Vec<RssRule>,
 }
 
-/// 将规则导出为带版本号的规范 JSON 字符串（不包含任何密码/凭据）。
+/// 将规则导出为不含订阅令牌/凭据的规范 JSON 字符串（剥离原始订阅 URL，仅留脱敏绑定标识）。
 pub fn export_rules_json(rules: &[RssRule]) -> Result<String> {
+    let sanitized: Vec<RssRule> = rules
+        .iter()
+        .map(|rule| {
+            let mut copy = rule.clone();
+            if !copy.feed_urls.is_empty() {
+                let mut bindings: Vec<String> = copy
+                    .feed_urls
+                    .iter()
+                    .map(|u| sanitize_feed_binding(u))
+                    .collect();
+                bindings.sort();
+                bindings.dedup();
+                copy.feed_urls.clear();
+                copy.feed_bindings = bindings;
+                copy.needs_feed_rebind = true;
+            } else if !copy.feed_bindings.is_empty() {
+                copy.needs_feed_rebind = true;
+            }
+            copy
+        })
+        .collect();
     let envelope = RulesEnvelope {
-        version: 1,
-        rules: rules.to_vec(),
+        version: 2,
+        rules: sanitized,
     };
     serde_json::to_string_pretty(&envelope).map_err(|_| "无法序列化下载规则".into())
 }
 
-/// 从 JSON 导入规则并严格校验每条规则的模式、剧集表达式、目录与订阅 URL 安全性。
+/// 从 JSON 导入规则（兼容 v1/v2），确保脱敏导出的绑定不会被静默扩大为匹配所有订阅源。
 pub fn import_rules_json(raw: &str) -> Result<Vec<RssRule>> {
     if raw.len() > MAX_RULES_IMPORT_BYTES {
         return Err("规则文件不能超过 1 MiB".into());
     }
     let clean = raw.trim_start_matches('\u{feff}');
     let envelope: RulesEnvelope =
-        serde_json::from_str(clean).map_err(|_| "规则文件格式有误，需要 OFDown v1 规则 JSON")?;
-    if envelope.version != 1 {
+        serde_json::from_str(clean).map_err(|_| "规则文件格式有误，需要 OFDown v1/v2 规则 JSON")?;
+    if !matches!(envelope.version, 1 | 2) {
         return Err("不支持的规则文件版本".into());
     }
     if envelope.rules.len() > MAX_RSS_RULES {
@@ -1472,15 +1686,19 @@ pub fn import_rules_json(raw: &str) -> Result<Vec<RssRule>> {
     }
     let mut out = Vec::with_capacity(envelope.rules.len());
     for rule in &envelope.rules {
-        out.push(rule.normalized(rule.save_to_other)?);
+        let mut normalized = rule.normalized(rule.save_to_other)?;
+        if normalized.feed_urls.is_empty() && !normalized.feed_bindings.is_empty() {
+            normalized.needs_feed_rebind = true;
+        }
+        out.push(normalized);
     }
     Ok(out)
 }
 
-/// 扫描配置的本地监控目录中符合大小的常规 `.torrent` 文件并去重列出（`XD-03.22..03.25`）。
-pub fn scan_watch_folders(
+/// 按有界字典序游标分批扫描监控文件夹中的 `.torrent` 文件（避免普通文件占满前 512 项或超过 512 份种子时长期漏扫）。
+pub fn scan_watch_folders_cursor(
     watch: &WatchOptions,
-    state: &AutomationState,
+    state: &mut AutomationState,
     active_hashes: &HashSet<String>,
 ) -> Vec<WatchCandidate> {
     #[cfg(not(feature = "bt"))]
@@ -1490,6 +1708,7 @@ pub fn scan_watch_folders(
     }
     #[cfg(feature = "bt")]
     {
+        const MAX_DIR_ENUM_ENTRIES: usize = 65_536;
         let mut out = Vec::new();
         let mut seen_hashes = HashSet::new();
         for entry in &watch.folders {
@@ -1504,15 +1723,41 @@ pub fn scan_watch_folders(
             let Ok(read_dir) = fs::read_dir(&entry.folder) else {
                 continue;
             };
-            for item in read_dir.flatten().take(MAX_WATCH_SCAN_FILES) {
-                let path = item.path();
-                if path
+            // 先轻量收集 `.torrent` 文件名（不打开或 stat 普通文件），确保普通文件再多也不会挤占批次额度。
+            let mut torrent_names: Vec<String> = Vec::new();
+            for item in read_dir.flatten().take(MAX_DIR_ENUM_ENTRIES) {
+                let name = item.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if Path::new(name_str)
                     .extension()
                     .and_then(|e| e.to_str())
-                    .is_none_or(|e| !e.eq_ignore_ascii_case("torrent"))
+                    .is_some_and(|e| e.eq_ignore_ascii_case("torrent"))
                 {
-                    continue;
+                    torrent_names.push(name_str.to_owned());
                 }
+            }
+            torrent_names.sort();
+            let cursor_key = entry.id.clone();
+            let cursor = state.watch_cursors.get(&cursor_key).map(String::as_str);
+            let start = match cursor {
+                Some(cur) => torrent_names
+                    .iter()
+                    .position(|n| n.as_str() > cur)
+                    .unwrap_or(0),
+                None => 0,
+            };
+            let end = (start + MAX_WATCH_SCAN_FILES).min(torrent_names.len());
+            if end < torrent_names.len() {
+                if let Some(last) = torrent_names.get(end.saturating_sub(1)) {
+                    state.watch_cursors.insert(cursor_key, last.clone());
+                }
+            } else {
+                state.watch_cursors.remove(&cursor_key);
+            }
+            for name in &torrent_names[start..end] {
+                let path = entry.folder.join(name);
                 let Ok(meta) = fs::symlink_metadata(&path) else {
                     continue;
                 };
@@ -1589,6 +1834,16 @@ pub fn scan_watch_folders(
     }
 }
 
+/// 扫描配置的本地监控目录中符合大小的常规 `.torrent` 文件并去重列出（只读不推进游标）。
+pub fn scan_watch_folders(
+    watch: &WatchOptions,
+    state: &AutomationState,
+    active_hashes: &HashSet<String>,
+) -> Vec<WatchCandidate> {
+    let mut temp_state = state.clone();
+    scan_watch_folders_cursor(watch, &mut temp_state, active_hashes)
+}
+
 /// 规划监控文件夹的自动入队任务（仅当 `watch.enabled` 开启时生效，并自动去重标记）。
 pub fn plan_watch_downloads(
     profile: &AutomationProfile,
@@ -1600,13 +1855,13 @@ pub fn plan_watch_downloads(
     if !profile.watch.enabled {
         return Vec::new();
     }
-    let candidates = scan_watch_folders(&profile.watch, state, active_hashes);
+    let candidates = scan_watch_folders_cursor(&profile.watch, state, active_hashes);
     let mut planned = Vec::new();
     for cand in candidates {
         if cand.already_seen {
             continue;
         }
-        if let Some(job) = job_from_watch(&cand, destinations, fallback_dir) {
+        if let Ok(job) = job_from_watch(&cand, destinations, fallback_dir) {
             state.record_watch_seen(&cand.fingerprint);
             planned.push(job);
         }
@@ -1703,11 +1958,38 @@ mod tests {
             add_mode: RuleAddMode::AlwaysPaused,
             content_layout: TorrentContentLayout::Subfolder,
             feed_urls: vec![feed.url.clone()],
+            feed_bindings: Vec::new(),
+            needs_feed_rebind: false,
         };
 
         let json = export_rules_json(std::slice::from_ref(&rule)).unwrap();
+        assert!(!json.contains("https://example.org/rss.xml"));
         let imported = import_rules_json(&json).unwrap();
-        assert_eq!(imported, vec![rule.clone()]);
+        assert_eq!(imported.len(), 1);
+        assert!(imported[0].feed_urls.is_empty());
+        assert!(imported[0].needs_feed_rebind);
+        assert_eq!(imported[0].feed_bindings.len(), 1);
+        let rebound_eval = evaluate_rule_article(
+            &imported[0],
+            &RssArticle {
+                entry_key: "rebind".into(),
+                feed_id: "f1".into(),
+                feed_name: "动漫测试".into(),
+                title: "ShowName.S01E03.1080p.WEB".into(),
+                download_url: "https://cdn.example.org/rebind.torrent".into(),
+                source_label: "https://cdn.example.org".into(),
+                protocol_label: "种子附件".into(),
+                published_at: None,
+                guid: "rebind".into(),
+            },
+            Some(&feed.url),
+            &rss_opts,
+            &AutomationState::default(),
+            1_000_000,
+        )
+        .unwrap();
+        assert!(!rebound_eval.matched);
+        assert!(rebound_eval.reason.contains("重新关联"));
 
         let make_art = |key: &str, title: &str| RssArticle {
             entry_key: key.into(),

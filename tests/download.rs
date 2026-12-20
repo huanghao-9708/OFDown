@@ -684,3 +684,139 @@ fn no_retries_when_disabled() {
     let done = phase(&rx, Phase::Done);
     assert_eq!(fs::read(done.target()).unwrap(), *srv.body);
 }
+
+#[test]
+fn browser_html_login_page_rejected_and_referer_minimized_and_cleaned() {
+    use std::io::{BufRead, BufReader};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_referers = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_clone = seen_referers.clone();
+    thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut s, _)) = listener.accept() else {
+                break;
+            };
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let mut req = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                req.push_str(&line);
+            }
+            for line in req.lines() {
+                if line.to_ascii_lowercase().starts_with("referer:") {
+                    seen_clone.lock().unwrap().push(line.to_owned());
+                }
+            }
+            let path = req.split_whitespace().nth(1).unwrap_or("/");
+            if path == "/login.zip" {
+                let html = b"<html>login</html>";
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    html.len()
+                );
+                let _ = s.write_all(html);
+            } else if path == "/real.html" {
+                let html = b"<html>ok</html>";
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    html.len()
+                );
+                let _ = s.write_all(html);
+            } else {
+                let body = b"PK\x03\x04zipdata";
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(body);
+            }
+        }
+    });
+
+    let d = tempfile::tempdir().unwrap();
+    let (s, rx) = start(&d);
+
+    // 1. 问题 06：登录页 HTML 伪装成 login.zip 必须被拒绝且不发布成品
+    s.send(Command::AddBrowser {
+        single: true,
+        url: format!("http://{addr}/login.zip"),
+        name: "login.zip".into(),
+        folder: d.path().to_owned(),
+        expected: String::new(),
+        referrer: "https://portal.example.org/secret/path?token=REF_SECRET_999".to_string(),
+        full_referrer: false,
+        expected_mime: "application/zip".into(),
+        expected_size: Some(2048),
+    });
+    let bad = phase(&rx, Phase::Problem);
+    assert!(bad.message.contains("text/html"), "{}", bad.message);
+    assert!(!bad.target().exists());
+
+    // 检查 SQLite：未完成任务中绝不得明文保存 referrer
+    let conn = rusqlite::Connection::open(d.path().join("db/tasks.sqlite3")).unwrap();
+    let raw_before: String = conn
+        .query_row("SELECT data FROM tasks WHERE id=?1", [&bad.id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(!raw_before.contains("REF_SECRET_999"));
+    assert!(!raw_before.contains(r#""referrer":"#));
+
+    // 2. 问题 07：真实下载仅发送 Origin（去路径与查询参数），完成后彻底清理 referrer_sealed
+    s.send(Command::AddBrowser {
+        single: true,
+        url: format!("http://{addr}/ok.zip"),
+        name: "ok.zip".into(),
+        folder: d.path().to_owned(),
+        expected: String::new(),
+        referrer: format!("http://{addr}/private/page?token=TOK_HIDE_ME"),
+        full_referrer: false,
+        expected_mime: "application/zip".into(),
+        expected_size: Some(11),
+    });
+    let done = wait(&rx, |snap| {
+        snap.jobs
+            .iter()
+            .any(|j| j.name == "ok.zip" && j.phase == Phase::Done)
+    });
+    let ok_job = done.jobs.iter().find(|j| j.name == "ok.zip").unwrap();
+    let raw_after: String = conn
+        .query_row("SELECT data FROM tasks WHERE id=?1", [&ok_job.id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(!raw_after.contains("TOK_HIDE_ME"));
+    assert!(!raw_after.contains("referrer_sealed"));
+    let refs = seen_referers.lock().unwrap();
+    let ok_ref = refs
+        .iter()
+        .find(|r| r.contains(&addr.to_string()))
+        .expect("应发送 Origin Referer");
+    assert!(!ok_ref.contains("/private/page"));
+    assert!(!ok_ref.contains("TOK_HIDE_ME"));
+
+    // 3. 真实 HTML 文件下载正常完成
+    s.send(Command::AddBrowser {
+        single: true,
+        url: format!("http://{addr}/real.html"),
+        name: "real.html".into(),
+        folder: d.path().to_owned(),
+        expected: String::new(),
+        referrer: String::new(),
+        full_referrer: false,
+        expected_mime: "text/html".into(),
+        expected_size: None,
+    });
+    let _ = wait(&rx, |snap| {
+        snap.jobs
+            .iter()
+            .any(|j| j.name == "real.html" && j.phase == Phase::Done)
+    });
+}

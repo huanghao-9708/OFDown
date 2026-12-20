@@ -152,6 +152,7 @@ def main():
         if not args.cli_only:
             desktop(stage, bins, win, mac, version)
         copy(ROOT / "doc/v1/guide.md", stage / "README.md")
+        copy(ROOT / "LICENSE", stage / "LICENSE")
         write_notices(stage / "THIRD-PARTY.txt", packages)
         manifest = "".join(f"{digest}  {name}\n" for name, digest in file_map(stage).items())
         (stage / "SHA256.txt").write_text(manifest, encoding="ascii", newline="\n")

@@ -459,6 +459,8 @@ struct View {
     pending: Option<Pending>,
     last_guess: String,
     pending_referrer: String,
+    pending_mime: String,
+    pending_file_size: Option<u64>,
     hide_seen: bool,
     actions: completion::Actions,
 }
@@ -509,8 +511,29 @@ impl View {
             || old.phase.group() != next.phase.group()
             || old.name != next.name
             || Bulk::Pause.accepts(old) != Bulk::Pause.accepts(&next);
+        let sort_col = ui.get_sort_col();
+        let sort_changed = if !rebuild && sort_col != 0 {
+            match sort_col {
+                2 => old.total.unwrap_or(old.bytes) != next.total.unwrap_or(next.bytes),
+                3 | 11 => {
+                    old.bytes != next.bytes
+                        || old.units_done != next.units_done
+                        || old.total != next.total
+                }
+                4 => old.phase.label() != next.phase.label(),
+                5 => (old.rate - next.rate).abs() > 0.5,
+                6 => (old.upload_rate - next.upload_rate).abs() > 0.5,
+                7 => old.bytes != next.bytes || (old.rate - next.rate).abs() > 0.5,
+                8 => old.bt.map(|p| p.active_peers) != next.bt.map(|p| p.active_peers),
+                9 => old.bt.map(|p| p.connected_peers) != next.bt.map(|p| p.connected_peers),
+                10 => old.uploaded_bytes != next.uploaded_bytes || old.bytes != next.bytes,
+                _ => false,
+            }
+        } else {
+            false
+        };
         std::mem::swap(old, &mut next);
-        if rebuild {
+        if rebuild || sort_changed {
             return true;
         }
         if let Some(index) = self.visible.iter().position(|key| *key == old.id) {
@@ -737,6 +760,8 @@ impl View {
     }
     fn new_form(&mut self, ui: &App, url: String) {
         self.pending_referrer.clear();
+        self.pending_mime.clear();
+        self.pending_file_size = None;
         self.torrent.close(ui);
         self.form_folder(ui);
         source_hint(ui, &url);
@@ -757,10 +782,14 @@ impl View {
             ui.set_filename(name.into());
         }
         self.pending_referrer = item.referrer.unwrap_or_default();
+        self.pending_mime = item.mime.unwrap_or_default();
+        self.pending_file_size = item.file_size.filter(|&n| n > 0);
         let hint = match (has_name, has_ref) {
-            (true, true) => "来自浏览器 · 已带入文件名与来源页（未转发 Cookie）。",
+            (true, true) => {
+                "来自浏览器 · 已带入文件名与来源页（默认仅发送来源站，未转发 Cookie）。"
+            }
             (true, false) => "来自浏览器 · 已带入文件名（未转发 Cookie）。",
-            (false, true) => "来自浏览器 · 已带入来源页（未转发 Cookie）。",
+            (false, true) => "来自浏览器 · 已带入来源页（默认仅发送来源站，未转发 Cookie）。",
             (false, false) => "来自浏览器 · 请核对下载地址。未带入登录信息。",
         };
         ui.set_warning(hint.into());
@@ -843,6 +872,9 @@ impl View {
                     }
                     self.render(ui);
                     ui.invoke_scroll_to(0);
+                    if ui.get_selected_filter() == 4 && col != 0 {
+                        ui.set_info("已完成历史当前仅按页内排序（翻页切换批次）".into());
+                    }
                 }
             }
             "win-min" => {
@@ -1158,8 +1190,14 @@ impl View {
                         folder,
                         expected,
                     }
-                } else if ui.get_protocol() == "HTTP" && !self.pending_referrer.is_empty() {
+                } else if matches!(ui.get_protocol().as_str(), "HTTP" | "HLS 点播")
+                    && (!self.pending_referrer.is_empty()
+                        || !self.pending_mime.is_empty()
+                        || self.pending_file_size.is_some())
+                {
                     let referrer = std::mem::take(&mut self.pending_referrer);
+                    let expected_mime = std::mem::take(&mut self.pending_mime);
+                    let expected_size = self.pending_file_size.take();
                     Command::AddBrowser {
                         single: ui.get_single(),
                         url,
@@ -1167,6 +1205,9 @@ impl View {
                         folder,
                         expected,
                         referrer,
+                        full_referrer: false,
+                        expected_mime,
+                        expected_size,
                     }
                 } else {
                     Command::Add {
@@ -2010,7 +2051,7 @@ pub fn run() -> Result<(), String> {
     });
     let browser_queue = Arc::new(Mutex::new(std::collections::VecDeque::<(
         ofdown::bridge::BrowserDownload,
-        tokio::sync::oneshot::Sender<bool>,
+        tokio::sync::oneshot::Sender<ofdown::bridge::BrowserAck>,
     )>::new()));
     let exec_browser = browser_queue.clone();
     let state = view.clone();
@@ -2034,30 +2075,51 @@ pub fn run() -> Result<(), String> {
                             v.recent.initial(&v.destinations).to_path_buf(),
                         )
                     };
-                    let name = item.filename.unwrap_or_default();
-                    let display = if name.is_empty() {
-                        suggested_name(&item.url)
-                    } else {
-                        name.clone()
-                    };
-                    svc.send(Command::AddBrowser {
-                        single,
-                        url: item.url,
-                        name,
-                        folder,
-                        expected: String::new(),
-                        referrer: item.referrer.unwrap_or_default(),
+                    let display = item
+                        .filename
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| suggested_name(&item.url));
+                    let weak_ui = ui.as_weak();
+                    // 仅在真正完成校验并写入 SQLite 返回任务 ID 后，才向宿主回报 Created(id)。
+                    svc.add_browser_confirmed(item, single, folder, move |res| {
+                        match res {
+                            Ok(task_id) => {
+                                let _ = reply.send(ofdown::bridge::BrowserAck::Created(task_id));
+                                let _ = weak_ui.upgrade_in_event_loop(move |ui| {
+                                    // 仅更新底部提示，绝不关闭正在编辑的弹窗或清空表单筛选。
+                                    if ui.get_modal() == 0 {
+                                        ui.set_info(
+                                            format!("已从浏览器添加下载：{display}").into(),
+                                        );
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                let _ = reply.send(ofdown::bridge::BrowserAck::Rejected);
+                                let _ = weak_ui.upgrade_in_event_loop(move |ui| {
+                                    if ui.get_modal() == 0 {
+                                        ui.set_info(
+                                            format!("浏览器接管失败（已保留原下载）：{err}").into(),
+                                        );
+                                    }
+                                });
+                            }
+                        }
                     });
-                    ui.set_info(format!("已从浏览器直接添加下载：{display}").into());
-                    let _ = reply.send(true);
                 } else {
                     if ui.get_modal() != 0 || ui.get_busy() || ui.show().is_err() {
-                        let _ = reply.send(false);
+                        let _ = reply.send(ofdown::bridge::BrowserAck::Busy);
                         return;
                     }
                     ui.window().set_minimized(false);
                     state.borrow_mut().browser_form(&ui, item);
-                    let _ = reply.send(ui.get_modal() == 1);
+                    // 确认模式仅打开了弹窗，尚未建立任务；回报 Opened 让扩展保留浏览器原下载。
+                    let _ = reply.send(if ui.get_modal() == 1 {
+                        ofdown::bridge::BrowserAck::Opened
+                    } else {
+                        ofdown::bridge::BrowserAck::Rejected
+                    });
                 }
                 return;
             }
@@ -2163,41 +2225,54 @@ pub fn run() -> Result<(), String> {
         }
     });
     let weak = ui.as_weak();
+    let weak_dl = ui.as_weak();
     let listen_queue = browser_queue.clone();
     if service
-        .listen_browser(move |incoming, reply| {
-            let listen_queue = listen_queue.clone();
-            let _ = weak.upgrade_in_event_loop(move |ui| {
-                if reply.is_closed() {
-                    return;
-                }
-                match incoming {
-                    ofdown::bridge::Incoming::Show => {
-                        let visible = ui.show().is_ok();
-                        ui.window().set_minimized(false);
-                        let _ = reply.send(visible);
+        .listen_with_ack(
+            move |incoming, reply| {
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    if reply.is_closed() {
+                        return;
                     }
-                    ofdown::bridge::Incoming::Download(item) => {
-                        listen_queue.lock().unwrap().push_back((item, reply));
-                        ui.invoke_execute("browser-download".into(), "".into());
-                    }
-                    ofdown::bridge::Incoming::Link(url) | ofdown::bridge::Incoming::OpenBt(url) => {
-                        if ui.get_modal() != 0 || ui.get_busy() || ui.show().is_err() {
-                            let _ = reply.send(false);
-                            return;
+                    match incoming {
+                        ofdown::bridge::Incoming::Show => {
+                            let visible = ui.show().is_ok();
+                            ui.window().set_minimized(false);
+                            let _ = reply.send(visible);
                         }
-                        ui.window().set_minimized(false);
-                        let cmd = if parse_source(&url).is_ok_and(|(protocol, _)| protocol.p2p()) {
-                            "system-open"
-                        } else {
-                            "browser"
-                        };
-                        ui.invoke_execute(cmd.into(), url.into());
-                        let _ = reply.send(ui.get_modal() == 1);
+                        ofdown::bridge::Incoming::Download(_) => {
+                            let _ = reply.send(false);
+                        }
+                        ofdown::bridge::Incoming::Link(url)
+                        | ofdown::bridge::Incoming::OpenBt(url) => {
+                            if ui.get_modal() != 0 || ui.get_busy() || ui.show().is_err() {
+                                let _ = reply.send(false);
+                                return;
+                            }
+                            ui.window().set_minimized(false);
+                            let cmd =
+                                if parse_source(&url).is_ok_and(|(protocol, _)| protocol.p2p()) {
+                                    "system-open"
+                                } else {
+                                    "browser"
+                                };
+                            ui.invoke_execute(cmd.into(), url.into());
+                            let _ = reply.send(ui.get_modal() == 1);
+                        }
                     }
-                }
-            });
-        })
+                });
+            },
+            move |item, reply| {
+                let listen_queue = listen_queue.clone();
+                let _ = weak_dl.upgrade_in_event_loop(move |ui| {
+                    if reply.is_closed() {
+                        return;
+                    }
+                    listen_queue.lock().unwrap().push_back((item, reply));
+                    ui.invoke_execute("browser-download".into(), "".into());
+                });
+            },
+        )
         .is_err()
     {
         ui.set_info("浏览器连接不可用，仍可粘贴链接".into());

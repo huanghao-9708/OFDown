@@ -80,7 +80,7 @@ pub(super) fn publish(
     let original = j.name.clone();
     for _ in 0..32 {
         j.name = candidate(&j.folder, &original, |_| false)?;
-        db.save(j)?;
+        db.save_progress(j)?;
         match platform::rename_exclusive(stage.path(), &j.target()) {
             Ok(()) => {
                 let _ = stage.keep();
@@ -90,7 +90,7 @@ pub(super) fn publish(
                 if cleaned.is_err() {
                     j.message = "文件夹已保存，暂存文件未能安全清理".into();
                 }
-                return db.save(j);
+                return db.save_progress(j);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(io(e)),
@@ -145,7 +145,7 @@ pub(super) fn publish_single(
     let original = j.name.clone();
     for _ in 0..32 {
         j.name = candidate(&j.folder, &original, |_| false)?;
-        db.save(j)?;
+        db.save_progress(j)?;
         match crate::platform::rename_checked(temp.as_file(), temp.path(), &j.target()) {
             Ok(()) => {
                 let _ = temp.keep();
@@ -155,7 +155,7 @@ pub(super) fn publish_single(
                 if cleaned.is_err() {
                     j.message = "文件已保存，暂存文件未能安全清理".into();
                 }
-                return db.save(j);
+                return db.save_progress(j);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(io(e)),

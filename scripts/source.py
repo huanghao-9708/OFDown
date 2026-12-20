@@ -10,7 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = [
-    ".gitignore", "README.md", "Cargo.toml", "Cargo.lock", "build.rs",
+    ".gitignore", "LICENSE", "README.md", "Cargo.toml", "Cargo.lock", "build.rs",
     "ui/main.slint", "ui/settings.slint", "ui/theme.slint", "ui/types.slint", "ui/ofdown.ico", "doc/product.md",
     "browser/connect.py", "browser/connect.ps1", "browser/README.md",
     "browser/firefox-manifest.json", "browser/org.ofdown.bridge.json",

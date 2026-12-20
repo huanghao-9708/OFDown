@@ -1004,7 +1004,7 @@ export component App inherits Window {
                                                 sorted => { root.execute("sort", "7"); }
                                             }
                                             ColHeader {
-                                                label: "做种数";
+                                                label: "活跃节点";
                                                 col-width <=> root.w-seeds;
                                                 min-col-width: 52px;
                                                 align-right: true;
@@ -1013,7 +1013,7 @@ export component App inherits Window {
                                                 sorted => { root.execute("sort", "8"); }
                                             }
                                             ColHeader {
-                                                label: "用户";
+                                                label: "已连节点";
                                                 col-width <=> root.w-peers;
                                                 min-col-width: 46px;
                                                 align-right: true;
@@ -1031,7 +1031,7 @@ export component App inherits Window {
                                                 sorted => { root.execute("sort", "10"); }
                                             }
                                             ColHeader {
-                                                label: "可用性";
+                                                label: "完成比例";
                                                 col-width <=> root.w-avail;
                                                 min-col-width: 54px;
                                                 align-right: true;

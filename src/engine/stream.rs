@@ -51,7 +51,7 @@ impl<'a> Sink<'a> {
         self.job.strategy = note.into();
         self.job.phase = Phase::Running;
         self.job.lanes = 1;
-        self.db.save(self.job)?;
+        self.db.save_progress(self.job)?;
         (self.notify)(self.job);
         Ok(())
     }

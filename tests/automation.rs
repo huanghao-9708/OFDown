@@ -219,6 +219,7 @@ async fn rss_loopback_proxy_smart_repack_dedup_and_safety_boundaries() {
         add_mode: RuleAddMode::AlwaysPaused,
         content_layout: TorrentContentLayout::Subfolder,
         feed_urls: vec![feed_url.into()],
+        ..Default::default()
     };
     let profile = AutomationProfile {
         rss: RssOptions {
@@ -527,4 +528,182 @@ fn rule_with_subfolder_content_layout_publishes_directory_for_single_file_bt() {
     let inner_file = published_dir.join("One-Episode.mkv");
     assert_eq!(std::fs::read(&inner_file).unwrap(), payload);
     drop(seeder);
+}
+
+#[test]
+fn review_regressions_dirs_watch_cursor_dedupe_fair_cache_and_export_sanitization() {
+    use ofdown::automation::{
+        AutomationState, export_rules_json, import_rules_json, parse_feed_xml,
+        plan_rule_downloads_for_articles, resolve_base_folder,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fallback = tmp.path().join("fallback");
+    std::fs::create_dir(&fallback).unwrap();
+    let missing_dir = tmp.path().join("unplugged-drive");
+
+    // 1. 问题 10：明确配置但已失效的默认目录/规则目录绝不静默改存备用目录
+    let bad_dest = SaveOptions {
+        default_folder: Some(missing_dir.clone()),
+        ..Default::default()
+    };
+    assert!(resolve_base_folder(&bad_dest, &fallback).is_err());
+
+    let feed = RssFeedConfig {
+        id: "f1".into(),
+        name: "测试源".into(),
+        url: "https://example.org/rss.xml?token=SUPER_SECRET_TOK".into(),
+        enabled: true,
+        auto_download: true,
+    };
+    let rule = RssRule {
+        id: "r1".into(),
+        name: "剧集规则".into(),
+        enabled: true,
+        save_to_other: true,
+        save_folder: Some(missing_dir),
+        feed_urls: vec![feed.url.clone()],
+        ..Default::default()
+    };
+    let profile = AutomationProfile {
+        rss: RssOptions {
+            enabled: true,
+            auto_download_enabled: true,
+            feeds: vec![feed.clone()],
+            ..Default::default()
+        },
+        rules: vec![rule.clone()],
+        watch: WatchOptions::default(),
+    };
+    let xml = r#"<rss version="2.0"><channel>
+        <item><title>Show.S01E01</title><guid>ep-1</guid><enclosure url="https://cdn.example.org/ep1.torrent?sig=aaa"/></item>
+        <item><title>Show.S01E01</title><guid>ep-1</guid><enclosure url="https://cdn.example.org/ep1.torrent?sig=bbb"/></item>
+        <item><title>Show.S01E01.REPACK</title><guid>ep-1</guid><enclosure url="https://cdn.example.org/ep1-r.torrent?sig=ccc"/></item>
+    </channel></rss>"#;
+    let parsed = parse_feed_xml(&feed, xml, 50).unwrap();
+    // 问题 12：同 GUID 仅更换 query 应去重，REPACK 更新应保留，.torrent 标为「种子附件」
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].protocol_label, "种子附件");
+    let mut st = AutomationState::default();
+    let (planned, errs) = plan_rule_downloads_for_articles(
+        &profile,
+        &parsed,
+        &mut st,
+        &SaveOptions::default(),
+        &fallback,
+        1_000_000,
+    );
+    assert!(planned.is_empty());
+    assert_eq!(errs.len(), 1);
+    assert!(errs[0].contains("剧集规则"));
+    assert!(
+        st.seen_entries.is_empty(),
+        "目录失效跳过时不得提前写入去重状态"
+    );
+
+    // 2. 问题 16：导出规则绝不含查询参数中的明文令牌
+    let mut exportable_rule = rule;
+    exportable_rule.save_folder = Some(fallback.clone());
+    let exported = export_rules_json(&[exportable_rule]).unwrap();
+    assert!(!exported.contains("SUPER_SECRET_TOK"));
+    let imported = import_rules_json(&exported).unwrap();
+    assert!(imported[0].needs_feed_rebind);
+    assert!(imported[0].feed_urls.is_empty());
+
+    // 3. 问题 12：公平缓存裁切，3 个源各 500 条不得把第一个源挤成 0 条
+    let mut cache = AutomationState::default();
+    for fid in ["a", "b", "c"] {
+        let arts: Vec<_> = (0..500)
+            .map(|i| ofdown::automation::RssArticle {
+                entry_key: format!("{fid}-{i}"),
+                feed_id: fid.into(),
+                feed_name: fid.into(),
+                title: format!("Item {fid}-{i}"),
+                download_url: format!("https://cdn.example.org/{fid}/{i}.zip"),
+                source_label: "https://cdn.example.org".into(),
+                protocol_label: "HTTP".into(),
+                published_at: None,
+                guid: format!("{fid}-{i}"),
+            })
+            .collect();
+        cache.merge_feed_articles(fid, 1000, arts, 100);
+    }
+    assert!(cache.articles.iter().any(|a| a.feed_id == "a"));
+    assert!(cache.articles.iter().any(|a| a.feed_id == "b"));
+    assert!(cache.articles.iter().any(|a| a.feed_id == "c"));
+
+    // 4. 问题 12：预编译正则性能验证（1000 条 × 8 条正则规则）
+    let mut perf_rules = Vec::new();
+    for i in 0..8 {
+        perf_rules.push(RssRule {
+            id: format!("pr-{i}"),
+            name: format!("正则-{i}"),
+            enabled: true,
+            use_regex: true,
+            must_contain: format!("never_match_{i}_[0-9]{{2,4}}"),
+            ..Default::default()
+        });
+    }
+    let perf_profile = AutomationProfile {
+        rss: RssOptions {
+            enabled: true,
+            auto_download_enabled: true,
+            feeds: vec![feed.clone()],
+            ..Default::default()
+        },
+        rules: perf_rules,
+        watch: WatchOptions::default(),
+    };
+    let mut perf_state = AutomationState::default();
+    let t0 = Instant::now();
+    let _ = plan_rule_downloads_for_articles(
+        &perf_profile,
+        &cache.articles,
+        &mut perf_state,
+        &SaveOptions::default(),
+        &fallback,
+        1_000_000,
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "预编译正则评估 1000 条 × 8 条规则不应耗时过久，实际 {:?}",
+        t0.elapsed()
+    );
+
+    // 5. 问题 11：监控目录有 512 个普通文件时，排在后方的 `.torrent` 必须被扫描发现
+    #[cfg(feature = "bt")]
+    {
+        let watch_dir = tmp.path().join("watch");
+        std::fs::create_dir(&watch_dir).unwrap();
+        for i in 0..512 {
+            std::fs::write(watch_dir.join(format!("aaa-{i:04}.txt")), b"noise").unwrap();
+        }
+        let seed_dir = tmp.path().join("seed");
+        std::fs::create_dir(&seed_dir).unwrap();
+        let src_file = seed_dir.join("cursor.bin");
+        std::fs::write(&src_file, b"hello watch cursor").unwrap();
+        let torrent_path = seed_dir.join("cursor.torrent");
+        let seeder = seeder::Seeder::new(&seed_dir);
+        let _ = seeder.share(&src_file, &torrent_path, 16 * 1024, Vec::new());
+        let torrent_bytes = std::fs::read(&torrent_path).unwrap();
+        std::fs::write(watch_dir.join("zzz-target.torrent"), torrent_bytes).unwrap();
+        let watch_opts = WatchOptions {
+            enabled: true,
+            folders: vec![WatchFolder {
+                id: "w1".into(),
+                folder: watch_dir,
+                save_folder: None,
+                enabled: true,
+                auto_start: false,
+            }],
+        };
+        let mut ws = AutomationState::default();
+        let cands = ofdown::automation::scan_watch_folders_cursor(
+            &watch_opts,
+            &mut ws,
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].file_name, "zzz-target.torrent");
+    }
 }

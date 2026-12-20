@@ -83,6 +83,7 @@ fn existing(j: &Job) -> Result<fs::File> {
     Ok(f)
 }
 pub fn clean(j: &Job) -> Result<()> {
+    hls::clean_state(&j.key_dir, &j.id);
     platform::clean(j)
 }
 
@@ -101,7 +102,7 @@ fn checkpoint(db: &Db, j: &mut Job, f: &fs::File, h: &Sha256) -> Result<()> {
         return Err(io(e));
     }
     j.digest = hex(h.clone());
-    db.save(j)
+    db.save_progress(j)
 }
 const WRITE_BUF_CAP: usize = 256 * 1024;
 
@@ -151,14 +152,19 @@ impl<'a> BufferedWriter<'a> {
     }
 }
 
-fn prepare(db: &Db, j: &mut Job, stop: &watch::Receiver<bool>) -> Result<(fs::File, Sha256)> {
+fn prepare(
+    db: &Db,
+    j: &mut Job,
+    stop: &watch::Receiver<bool>,
+    notify: &dyn Fn(&Job),
+) -> Result<(fs::File, Sha256)> {
     let mut h = Sha256::new();
     if j.file_id.is_none() {
         let f = open_part(j, true)?;
         j.file_id = Some(file_id(&f)?);
         // 新建零字节暂存文件尚未写入载荷，仅落库 file_id 即可识别归属，避免冗余空文件 sync_all。
         j.digest = hex(h.clone());
-        db.save(j)?;
+        db.save_progress(j)?;
         return Ok((f, h));
     }
     let mut f = existing(j)?;
@@ -167,6 +173,8 @@ fn prepare(db: &Db, j: &mut Job, stop: &watch::Receiver<bool>) -> Result<(fs::Fi
     }
     let mut buf = vec![0u8; 256 * 1024];
     let mut left = j.bytes;
+    let total_prefix = j.bytes;
+    let mut last_notify = Instant::now();
     while left > 0 {
         if *stop.borrow() {
             return Ok((f, h));
@@ -175,6 +183,12 @@ fn prepare(db: &Db, j: &mut Job, stop: &watch::Receiver<bool>) -> Result<(fs::Fi
         f.read_exact(&mut buf[..n]).map_err(io)?;
         h.update(&buf[..n]);
         left -= n as u64;
+        if total_prefix >= 4 * 1024 * 1024 && last_notify.elapsed() >= Duration::from_millis(300) {
+            let done = total_prefix - left;
+            j.strategy = format!("正在校验本地已保存数据 ({done}/{total_prefix} B)");
+            notify(j);
+            last_notify = Instant::now();
+        }
     }
     if hex(h.clone()) != j.digest {
         return Err("本地文件内容已变化，不能安全续传".into());
@@ -212,16 +226,66 @@ fn resource_key(source: &str, r: &reqwest::Response) -> String {
         r.url().as_str()
     }))
 }
-pub(super) fn safe_referer(target_url: &str, referrer: &str) -> Option<HeaderValue> {
+/// 从响应头提取唯一的强 ETag（排除弱 ETag `W/`、重复头与非法引号格式）。
+pub(super) fn strong_etag(headers: &HeaderMap) -> Option<String> {
+    if headers.get_all(ETAG).iter().count() != 1 {
+        return None;
+    }
+    headers
+        .get(ETAG)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| {
+            s.len() >= 2
+                && s.starts_with('"')
+                && s.ends_with('"')
+                && !s[1..s.len() - 1].contains('"')
+        })
+        .map(str::to_owned)
+}
+
+fn mime_base(raw: &str) -> String {
+    raw.split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn is_html_mime(mime: &str) -> bool {
+    matches!(mime, "text/html" | "application/xhtml+xml")
+}
+
+fn expects_html_file(j: &Job) -> bool {
+    if !j.expected_mime.is_empty() {
+        return is_html_mime(&mime_base(&j.expected_mime));
+    }
+    let ext = Path::new(&j.name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    matches!(ext.as_deref(), Some("html" | "htm" | "xhtml"))
+}
+
+pub(super) fn safe_referer(
+    target_url: &str,
+    referrer: &str,
+    allow_full: bool,
+) -> Option<HeaderValue> {
     if referrer.is_empty() {
         return None;
     }
-    let ref_url = address(referrer).ok()?;
+    let mut ref_url = address(referrer).ok()?;
     let target = Url::parse(target_url).ok()?;
     // 禁止从 HTTPS 来源页向 HTTP 下载地址泄露 Referer
     if ref_url.scheme() == "https" && target.scheme() == "http" {
         return None;
     }
+    // 默认去掉路径与查询参数，仅发送 Origin；仅用户显式允许时保留无片段完整地址。
+    if !allow_full {
+        ref_url.set_path("/");
+        ref_url.set_query(None);
+    }
+    ref_url.set_fragment(None);
     HeaderValue::from_str(ref_url.as_str()).ok()
 }
 
@@ -233,7 +297,10 @@ async fn open(j: &mut Job, client: &Client) -> Result<reqwest::Response> {
         url
     };
     let mut req = client.get(&req_url).header(ACCEPT_ENCODING, "identity");
-    if let Some(referer) = safe_referer(&req_url, &j.referrer) {
+    if let Some(referer) = j
+        .referrer_url()
+        .and_then(|r| safe_referer(&req_url, &r, j.full_referrer))
+    {
         req = req.header(REFERER, referer);
     }
     if j.bytes > 0 {
@@ -293,19 +360,59 @@ fn validate(j: &mut Job, r: &reqwest::Response) -> Result<()> {
     }) {
         return Err("不支持多区间混合响应，已保留原进度".into());
     }
-    let tag = val(ETAG)
-        .filter(|s| {
-            s.len() >= 2
-                && s.starts_with('"')
-                && s.ends_with('"')
-                && !s[1..s.len() - 1].contains('"')
-        })
-        .map(str::to_owned);
+    let tag = strong_etag(headers);
     if headers.get_all(ETAG).iter().count() > 1
         || headers.get_all(CONTENT_RANGE).iter().count() > 1
         || headers.get_all(CONTENT_ENCODING).iter().count() > 1
     {
         return Err("响应中存在重复的文件标识或区间信息".into());
+    }
+    if j.bytes == 0 && r.status() == StatusCode::OK {
+        // 检查浏览器接管或目标文件预期类型与实际响应是否显著不符（防止把登录页存成 ZIP）。
+        if let Some(actual_ct) = val(CONTENT_TYPE) {
+            let actual_mime = mime_base(actual_ct);
+            let target_is_non_html = !expects_html_file(j)
+                && (!j.expected_mime.is_empty() || Path::new(&j.name).extension().is_some());
+            if is_html_mime(&actual_mime) && target_is_non_html && j.expected.is_empty() {
+                return Err(
+                    "服务器返回了网页（text/html），与预期文件类型不符，可能是登录页或链接已失效，请检查或在浏览器中下载"
+                        .into(),
+                );
+            }
+            if !j.expected_mime.is_empty()
+                && !actual_mime.is_empty()
+                && actual_mime != "application/octet-stream"
+                && mime_base(&j.expected_mime) != "application/octet-stream"
+                && actual_mime != mime_base(&j.expected_mime)
+                && !is_html_mime(&actual_mime)
+                && j.expected.is_empty()
+            {
+                let note = format!(
+                    "响应类型（{actual_mime}）与浏览器预期（{}）不一致，请核对文件内容",
+                    mime_base(&j.expected_mime)
+                );
+                if !j.archive_notice.contains(&note) {
+                    if !j.archive_notice.is_empty() {
+                        j.archive_notice.push('\n');
+                    }
+                    j.archive_notice.push_str(&note);
+                }
+            }
+        }
+        if let (Some(exp), Some(actual)) = (j.expected_size.filter(|&n| n > 0), r.content_length())
+            && ((actual < exp / 2 && exp - actual > 1024)
+                || (actual > exp.saturating_mul(2) && actual - exp > 64 * 1024))
+            && j.expected.is_empty()
+        {
+            let note =
+                format!("响应体积（{actual} B）与浏览器预期（{exp} B）差异显著，请核对文件内容");
+            if !j.archive_notice.contains(&note) {
+                if !j.archive_notice.is_empty() {
+                    j.archive_notice.push('\n');
+                }
+                j.archive_notice.push_str(&note);
+            }
+        }
     }
     let resource = resource_key(&j.url()?, r);
     let len = r.content_length();
@@ -412,11 +519,12 @@ fn publish(db: &Db, j: &mut Job, file: &fs::File) -> Result<()> {
     for _ in 0..32 {
         j.name = candidate(&j.folder, &original, |_| false)?;
         j.phase = Phase::Publishing;
-        db.save(j)?;
+        db.save_progress(j)?;
         match rename_checked(file, &j.part(), &j.target()) {
             Ok(()) => {
+                hls::clean_state(db.root(), &j.id);
                 j.complete();
-                return db.save(j);
+                return db.save_progress(j);
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(io(err)),
@@ -457,7 +565,7 @@ pub async fn run(
         Phase::Connecting
     };
     notify(j);
-    let (mut f, mut h) = prepare(db, j, &stop)?;
+    let (mut f, mut h) = prepare(db, j, &stop, &notify)?;
     if *stop.borrow() {
         return Ok(());
     }
@@ -501,7 +609,7 @@ pub async fn run(
         j.phase = Phase::Running;
         // 已知不超过 512 KiB 且首次下载的小文件，省去写入前的中间状态刷盘以降低小文件写放大。
         if j.bytes > 0 || j.total.is_none_or(|t| t > 512 * 1024) {
-            db.save(j)?;
+            db.save_progress(j)?;
         }
         notify(j);
         let mut writer = BufferedWriter::new(&mut f);

@@ -320,6 +320,7 @@ test("chromium onDeterminingFilename forwards metadata without cookies and clean
   const { events, calls, dlActions, ui } = setupDownloads("chrome", {
     chromiumStyle: true,
     initialRules: { autoCapture: true, autoStart: true },
+    nativeReply: () => ({ status: "accepted", taskId: "task-42" }),
   });
   let suggested = false;
   const asyncWait = events.determining({
@@ -391,7 +392,8 @@ test("firefox waits on onCreated/onChanged until metadata resolves before takeov
   };
   const { events, calls, dlActions } = setupDownloads("browser", {
     chromiumStyle: false,
-    initialRules: { autoCapture: true, minimumMiB: 1 },
+    initialRules: { autoCapture: true, autoStart: true, minimumMiB: 1 },
+    nativeReply: () => ({ status: "accepted", taskId: "task-19" }),
     searchItem: () => [resolved],
   });
   events.created({ id: 19, state: "in_progress", url: "https://origin.example/download", filename: "", totalBytes: -1 });
@@ -403,4 +405,66 @@ test("firefox waits on onCreated/onChanged until metadata resolves before takeov
   assert.equal(calls[0].url, "https://cdn.example/setup.exe");
   assert.equal(calls[0].filename, "setup.exe");
   assert.deepEqual(dlActions, [["pause", 19], ["cancel", 19], ["erase", 19]]);
+});
+
+test("confirm mode, missing taskId, late reply and duplicates never cancel browser download", async () => {
+  // 1. 确认模式返回 opened：保留浏览器原下载
+  let openedSuggested = false;
+  const opened = setupDownloads("chrome", {
+    chromiumStyle: true,
+    initialRules: { autoCapture: true, autoStart: false },
+    nativeReply: () => ({ status: "opened" }),
+  });
+  opened.events.determining({
+    id: 101, state: "in_progress", url: "https://cdn.example/confirm.zip", filename: "confirm.zip",
+  }, () => { openedSuggested = true; });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(openedSuggested, true);
+  assert.deepEqual(opened.dlActions, []);
+
+  // 2. 自动模式缺少 taskId 的 accepted：严禁取消浏览器原下载
+  let noIdSuggested = false;
+  const noId = setupDownloads("chrome", {
+    chromiumStyle: true,
+    initialRules: { autoCapture: true, autoStart: true },
+    nativeReply: () => ({ status: "accepted" }),
+  });
+  noId.events.determining({
+    id: 102, state: "in_progress", url: "https://cdn.example/noid.zip", filename: "noid.zip",
+  }, () => { noIdSuggested = true; });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(noIdSuggested, true);
+  assert.deepEqual(noId.dlActions, []);
+
+  // 3. 重复投递自动接管只发送一次宿主请求
+  const dup = setupDownloads("chrome", {
+    chromiumStyle: true,
+    initialRules: { autoCapture: true, autoStart: true },
+    nativeReply: () => ({ status: "accepted", taskId: "task-dup" }),
+  });
+  dup.events.determining({
+    id: 201, state: "in_progress", url: "https://cdn.example/dup.zip", filename: "dup.zip",
+  }, () => {});
+  await new Promise(resolve => setTimeout(resolve, 20));
+  let dupSuggested = false;
+  dup.events.determining({
+    id: 202, state: "in_progress", url: "https://cdn.example/dup.zip", filename: "dup.zip",
+  }, () => { dupSuggested = true; });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(dup.calls.length, 1);
+  assert.equal(dupSuggested, true);
+
+  // 4. 宿主迟到回执（超过 2.5s 放行窗口）不得取消已放行下载
+  let lateSuggested = false;
+  const late = setupDownloads("chrome", {
+    chromiumStyle: true,
+    initialRules: { autoCapture: true, autoStart: true },
+    nativeReply: () => new Promise(resolve => setTimeout(() => resolve({ status: "accepted", taskId: "late-1" }), 2700)),
+  });
+  late.events.determining({
+    id: 301, state: "in_progress", url: "https://cdn.example/late.zip", filename: "late.zip",
+  }, () => { lateSuggested = true; });
+  await new Promise(resolve => setTimeout(resolve, 2900));
+  assert.equal(lateSuggested, true);
+  assert.deepEqual(late.dlActions, []);
 });

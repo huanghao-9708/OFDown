@@ -83,6 +83,7 @@ fn hls_server(mut s: TcpStream, log: &Mutex<Vec<String>>) -> std::io::Result<()>
         }
         request.push_str(&line);
     }
+    let method = request.split_whitespace().next().unwrap_or("GET");
     let path = request.split_whitespace().nth(1).unwrap_or("");
     log.lock().unwrap().push(request.clone());
     let list=match path {
@@ -94,7 +95,12 @@ fn hls_server(mut s: TcpStream, log: &Mutex<Vec<String>>) -> std::io::Result<()>
             return reply(&mut s,"206 Partial Content",&format!("Content-Range: bytes {from}-{}/8\r\n",from+2),&b"XabcdefY"[from..from+3]);
         }
         "/slow.m3u8"=>format!("{HEAD}#EXTINF:2,\nfirst.ts\n#EXTINF:2,\nsecond.ts\n#EXT-X-ENDLIST\n"),
-        "/first.ts"=>return reply(&mut s,"200 OK","",b"first"),
+        "/first.ts"=>{
+            if method == "HEAD" {
+                return write!(s, "HTTP/1.1 200 OK\r\nETag: \"first-v1\"\r\nContent-Length: 5\r\nConnection: close\r\n\r\n");
+            }
+            return reply(&mut s,"200 OK","ETag: \"first-v1\"\r\n",b"first");
+        }
         "/second.ts"=>{
             write!(s,"HTTP/1.1 200 OK\r\nContent-Length: 524288\r\nConnection: close\r\n\r\n")?;
             for _ in 0..64 {s.write_all(&[17;8192])?;thread::sleep(Duration::from_millis(8));}
@@ -248,10 +254,113 @@ fn hls_interruption_restarts_only_unfinished_units() {
             .lock()
             .unwrap()
             .iter()
-            .filter(|cmd| cmd.contains("/first.ts"))
+            .filter(|cmd| cmd.starts_with("GET /first.ts"))
             .count(),
         1
     );
+}
+#[test]
+fn hls_resume_stops_on_changed_etag_or_missing_validator() {
+    use std::sync::atomic::AtomicU8;
+    for with_etag in [true, false] {
+        let phase = Arc::new(AtomicU8::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let done_flag = stop.clone();
+        let phase_srv = phase.clone();
+        thread::spawn(move || {
+            while !done_flag.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let p = phase_srv.load(Ordering::SeqCst);
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(s.try_clone().unwrap());
+                    let mut req = String::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        req.push_str(&line);
+                    }
+                    let method = req.split_whitespace().next().unwrap_or("GET");
+                    let path = req.split_whitespace().nth(1).unwrap_or("");
+                    match path {
+                        "/mix.m3u8" => {
+                            let body = format!(
+                                "{HEAD}#EXTINF:2,\nseg1.ts\n#EXTINF:2,\nseg2.ts\n#EXT-X-ENDLIST\n"
+                            );
+                            let _ = reply(&mut s, "200 OK", "", body.as_bytes());
+                        }
+                        "/seg1.ts" => {
+                            let (tag, body) = if p == 0 {
+                                ("\"v1\"", vec![b'A'; 188])
+                            } else {
+                                ("\"v2\"", vec![b'B'; 188])
+                            };
+                            let extra = if with_etag {
+                                format!("ETag: {tag}\r\n")
+                            } else {
+                                String::new()
+                            };
+                            if method == "HEAD" {
+                                let _ = write!(
+                                    s,
+                                    "HTTP/1.1 200 OK\r\n{extra}Content-Length: 188\r\nConnection: close\r\n\r\n"
+                                );
+                            } else {
+                                let _ = reply(&mut s, "200 OK", &extra, &body);
+                            }
+                        }
+                        "/seg2.ts" => {
+                            if p == 0 {
+                                let _ = reply(&mut s, "500 Internal Server Error", "", b"fail");
+                            } else {
+                                let _ = reply(&mut s, "200 OK", "", &[b'B'; 188]);
+                            }
+                        }
+                        _ => {
+                            let _ = reply(&mut s, "404 Not Found", "", b"");
+                        }
+                    }
+                });
+            }
+        });
+
+        let d = tempfile::tempdir().unwrap();
+        let (svc, rx) = start(d.path());
+        add(&svc, d.path(), format!("{base}/mix.m3u8"), String::new());
+        let failed = loop {
+            let snap = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            if let Some(j) = snap.jobs.into_iter().next()
+                && j.phase == Phase::Problem
+                && j.units_done == 1
+            {
+                break j;
+            }
+        };
+        assert!(!failed.target().exists());
+        assert!(failed.part().exists());
+        // 原地替换两个分片内容并切换版本
+        phase.store(1, Ordering::SeqCst);
+        svc.send(Command::Toggle(failed.id));
+        let stopped = loop {
+            let snap = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            if let Some(j) = snap.jobs.into_iter().next()
+                && j.phase == Phase::Problem
+                && (j.message.contains("版本") || j.message.contains("ETag"))
+            {
+                break j;
+            }
+        };
+        assert!(!stopped.target().exists());
+        assert!(stopped.part().exists());
+        stop.store(true, Ordering::Relaxed);
+    }
 }
 #[test]
 fn hls_rejects_live_encrypted_and_incorrect_ranges() {

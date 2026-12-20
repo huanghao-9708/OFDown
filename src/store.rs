@@ -361,6 +361,30 @@ impl Db {
         }
         tx.commit().map_err(db_err)
     }
+    pub fn insert_automation_batch(
+        &mut self,
+        jobs: &mut [Job],
+        state: &crate::automation::AutomationState,
+    ) -> Result<()> {
+        let state_json = serde_json::to_vec(state).map_err(|_| "无法序列化自动化状态")?;
+        let state_blob = crypt(&self.1, &state_json, true)?;
+        let tx = self.0.transaction().map_err(db_err)?;
+        if jobs.iter().any(|job| job.bt_files.is_some()) {
+            tx.pragma_update(None, "user_version", 2).map_err(db_err)?;
+        }
+        for j in jobs {
+            let data = serde_json::to_string(j).map_err(|_| "任务信息无法序列化")?;
+            tx.execute("INSERT INTO tasks(id,data) VALUES(?1,?2)", [&j.id, &data])
+                .map_err(db_err)?;
+            j.order = tx.last_insert_rowid();
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO settings VALUES (7,?1)",
+            [state_blob],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)
+    }
     pub fn save(&self, j: &Job) -> Result<()> {
         let data = serde_json::to_string(j).map_err(|_| "任务信息无法序列化")?;
         let done = j.phase == Phase::Done;
@@ -369,12 +393,54 @@ impl Db {
               rusqlite::params![j.id,data,done.then(||j.name.to_lowercase()),done.then(||category(&j.name))]).map_err(db_err)?;
         Ok(())
     }
+    /// 后台工作线程持久化传输进度专用：在 IMMEDIATE 事务内保留数据库最新的用户控制字段（如 allow_upload），
+    /// 避免旧任务快照覆盖管理线程刚提交的撤权决定。
+    pub fn save_progress(&self, j: &Job) -> Result<()> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let existing: Option<String> = tx
+            .query_row("SELECT data FROM tasks WHERE id=?1", [&j.id], |r| r.get(0))
+            .optional()
+            .map_err(db_err)?;
+        let mut value = serde_json::to_value(j).map_err(|_| "任务信息无法序列化")?;
+        if let Some(prev_raw) = existing
+            && let Ok(prev) = serde_json::from_str::<serde_json::Value>(&prev_raw)
+            && let Some(obj) = value.as_object_mut()
+        {
+            let allowed = prev
+                .get("allow_upload")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if allowed {
+                obj.insert("allow_upload".into(), serde_json::Value::Bool(true));
+            } else {
+                obj.remove("allow_upload");
+            }
+        }
+        let data = serde_json::to_string(&value).map_err(|_| "任务信息无法序列化")?;
+        let done = j.phase == Phase::Done;
+        tx.execute(
+            "INSERT INTO tasks(id,data,name_key,kind) VALUES (?1,?2,?3,?4)
+              ON CONFLICT(id) DO UPDATE SET data=excluded.data,name_key=excluded.name_key,kind=excluded.kind",
+            rusqlite::params![
+                j.id,
+                data,
+                done.then(|| j.name.to_lowercase()),
+                done.then(|| category(&j.name))
+            ],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)
+    }
     pub fn get(&self, id: &str) -> Option<Job> {
         let data: String = self
             .0
             .query_row("SELECT data FROM tasks WHERE id=?1", [id], |r| r.get(0))
             .ok()?;
-        serde_json::from_str(&data).ok()
+        let mut job = serde_json::from_str::<Job>(&data).ok()?;
+        job.key_dir = self.1.clone();
+        job.migrate_legacy_referrer();
+        Some(job)
     }
     pub fn remove(&self, id: &str) -> Result<()> {
         self.0
@@ -400,11 +466,15 @@ impl Db {
             let (seq, data, kib) = row.map_err(db_err)?;
             let mut job = decode(&data, seq, kib)?;
             job.key_dir = self.1.clone();
+            let migrated_ref = job.migrate_legacy_referrer();
             if job.phase == Phase::Scheduled
                 && job
                     .start_at
                     .is_some_and(|t| t > chrono::Utc::now().timestamp())
             {
+                if migrated_ref {
+                    recovered.push(job.clone());
+                }
                 jobs.push(job);
                 continue;
             }
@@ -437,6 +507,8 @@ impl Db {
                     job.start_at = None;
                 }
                 recovered.push(job.clone());
+            } else if migrated_ref {
+                recovered.push(job.clone());
             }
             if job.phase != Phase::Done {
                 jobs.push(job);
@@ -459,7 +531,7 @@ impl Db {
             .query_row(
                 &format!("SELECT count(*) FROM tasks INDEXED BY tasks_history WHERE {condition}"),
                 args,
-                |row| row.get(0),
+                |row| Ok(row.get::<_, i64>(0)?.max(0) as usize),
             )
             .map_err(db_err)?;
         let mut history = History { filter, total };
@@ -473,20 +545,35 @@ impl Db {
         let args = rusqlite::params![
             history.filter.query,
             history.filter.kind,
-            PAGE_SIZE,
-            history.filter.page * PAGE_SIZE
+            PAGE_SIZE as i64,
+            history.filter.page.saturating_mul(PAGE_SIZE) as i64
         ];
         for r in stmt
             .query_map(args, |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
             .map_err(db_err)?
         {
             let (seq, data) = r.map_err(db_err)?;
-            let job = decode(&data, seq, 0)?;
+            let mut job = decode(&data, seq, 0)?;
+            job.key_dir = self.1.clone();
+            if job.migrate_legacy_referrer() {
+                let _ = self.save(&job);
+            }
             if job.phase == Phase::Done {
                 jobs.push(job);
             }
         }
         Ok((history, jobs))
+    }
+    /// 直接统计已完成历史总条数（不受进程模式或桌面当前筛选页影响）。
+    pub fn history_count(&self, query: &str, kind: &str) -> Result<usize> {
+        let q = query.trim().to_lowercase();
+        self.0
+            .query_row(
+                "SELECT count(*) FROM tasks INDEXED BY tasks_history WHERE name_key IS NOT NULL AND (?1='' OR instr(name_key,?1)>0) AND (?2='' OR kind=?2)",
+                rusqlite::params![q, kind],
+                |row| Ok(row.get::<_, i64>(0)?.max(0) as usize),
+            )
+            .map_err(db_err)
     }
     pub fn list(&self, offset: usize, count: usize) -> Result<Vec<Job>> {
         let mut stmt = self
@@ -495,7 +582,7 @@ impl Db {
             .map_err(db_err)?;
         let mut jobs = vec![];
         for row in stmt
-            .query_map([count.min(PAGE_SIZE), offset], |row| {
+            .query_map([count.min(PAGE_SIZE) as i64, offset as i64], |row| {
                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(db_err)?
@@ -800,5 +887,75 @@ mod tests {
             .unwrap();
         assert!(db.get(&pending.id).is_some());
         assert_eq!(db.history(Default::default()).unwrap().0.total, 99999);
+    }
+
+    #[test]
+    fn save_progress_preserves_revoked_upload_and_migrates_legacy_referrer() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("db");
+        fs::create_dir(&data).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let db = Db::open(&data).unwrap();
+        let mut worker_copy = Job::prepare(
+            "magnet:?xt=urn:btih:0011223344556677889900112233445566778899",
+            "seed.bin",
+            dir.path(),
+            "",
+            false,
+            &data,
+            |_| false,
+        )
+        .unwrap();
+        worker_copy.allow_upload = true;
+        db.save(&worker_copy).unwrap();
+
+        // 管理线程撤销授权
+        let mut revoked = worker_copy.clone();
+        revoked.allow_upload = false;
+        db.save(&revoked).unwrap();
+
+        // 后台工作线程随后用旧快照保存进度，不得把 allow_upload 写回 true
+        worker_copy.bytes = 4096;
+        db.save_progress(&worker_copy).unwrap();
+        let loaded = db.get(&worker_copy.id).unwrap();
+        assert!(!loaded.allow_upload);
+        assert_eq!(loaded.bytes, 4096);
+
+        // 旧版明文 referrer 迁移测试
+        let mut legacy = Job::prepare(
+            sample::URL,
+            "legacy.bin",
+            dir.path(),
+            "",
+            false,
+            &data,
+            |_| false,
+        )
+        .unwrap();
+        let mut val = serde_json::to_value(&legacy).unwrap();
+        val["referrer"] =
+            serde_json::Value::String("https://legacy.example/private?token=OLD_TOK".into());
+        let raw_legacy = serde_json::to_string(&val).unwrap();
+        db.0.execute(
+            "INSERT INTO tasks(id,data) VALUES(?1,?2)",
+            rusqlite::params![legacy.id, raw_legacy],
+        )
+        .unwrap();
+        let active_loaded = db.load().unwrap();
+        let migrated = active_loaded.iter().find(|j| j.id == legacy.id).unwrap();
+        assert!(migrated.referrer_url().as_deref().is_some());
+        let raw_migrated: String =
+            db.0.query_row("SELECT data FROM tasks WHERE id=?1", [&legacy.id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(!raw_migrated.contains("OLD_TOK"));
+        assert!(!raw_migrated.contains(r#""referrer":"#));
+        legacy.complete();
+        assert!(legacy.referrer_url().is_none());
     }
 }

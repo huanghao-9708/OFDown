@@ -88,9 +88,32 @@ enum Request {
     Ping,
     OpenBt(String),
 }
+/// 浏览器扩展接收到的宿主回执（`task_id` 仅在自动接管已写入任务库后返回）。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DownloadReply {
+    pub status: &'static str,
+    pub task_id: Option<String>,
+}
+
+/// 桌面端处理结构化浏览器下载请求后的回执状态。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BrowserAck {
+    /// 自动接管任务已写入数据库并返回真实任务编号。
+    Created(String),
+    /// 确认模式仅打开了桌面弹窗，尚未建立任务，浏览器应保留原下载。
+    Opened,
+    /// 桌面正忙或超时。
+    Busy,
+    /// 校验失败、目录不可用或协议不受支持，明确拒绝接管。
+    Rejected,
+}
+
 #[derive(Serialize, Deserialize)]
 enum Response {
     Accepted,
+    Created(String),
+    Opened,
+    Rejected,
     Busy,
     Invalid,
     Report(Answer),
@@ -109,6 +132,7 @@ fn pipe_name(root: &Path) -> String {
 pub(crate) fn listen(
     root: &Path,
     accept: impl Fn(Incoming, oneshot::Sender<bool>) + Send + Sync + 'static,
+    download_accept: impl Fn(BrowserDownload, oneshot::Sender<BrowserAck>) + Send + Sync + 'static,
     control: impl Fn(Control, oneshot::Sender<Answer>) + Send + Sync + 'static,
     automation: impl Fn(AutomationControl, oneshot::Sender<crate::Result<AutomationReply>>)
     + Send
@@ -140,6 +164,7 @@ pub(crate) fn listen(
                     &home,
                     &mut server,
                     &accept,
+                    &download_accept,
                     &control,
                     &automation,
                     &web,
@@ -168,6 +193,7 @@ pub(crate) fn listen(
                     &home,
                     &mut stream,
                     &accept,
+                    &download_accept,
                     &control,
                     &automation,
                     &web,
@@ -212,10 +238,12 @@ async fn write<T: Serialize>(
     pipe.write_all(&sealed).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn receive(
     root: &Path,
     pipe: &mut (impl AsyncRead + AsyncWrite + Unpin),
     accept: &(impl Fn(Incoming, oneshot::Sender<bool>) + Sync),
+    download_accept: &(impl Fn(BrowserDownload, oneshot::Sender<BrowserAck>) + Sync),
     control: &(impl Fn(Control, oneshot::Sender<Answer>) + Sync),
     automation: &(impl Fn(AutomationControl, oneshot::Sender<crate::Result<AutomationReply>>) + Sync),
     web: &(impl Fn(WebControl, oneshot::Sender<crate::Result<WebStatus>>) + Sync),
@@ -280,16 +308,13 @@ async fn receive(
         Request::Download(item) => match validate_download(&item) {
             Ok(clean) => {
                 let (tx, rx) = oneshot::channel();
-                accept(Incoming::Download(clean), tx);
-                if timeout(wait, rx)
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or(false)
-                {
-                    Response::Accepted
-                } else {
-                    Response::Busy
+                download_accept(clean, tx);
+                // 严格控制在 Chromium 2.5s 放行窗口以内，避免迟到回执与已放行下载竞态。
+                match timeout(Duration::from_millis(2000), rx).await {
+                    Ok(Ok(BrowserAck::Created(id))) => Response::Created(id),
+                    Ok(Ok(BrowserAck::Opened)) => Response::Opened,
+                    Ok(Ok(BrowserAck::Rejected)) => Response::Rejected,
+                    _ => Response::Busy,
                 }
             }
             Err(_) => Response::Invalid,
@@ -414,15 +439,45 @@ pub async fn send(root: &Path, input: &str) -> &'static str {
 }
 
 /// 发送带建议文件名、来源页与自动开始标志的结构化浏览器下载请求。
-pub async fn send_download(root: &Path, item: &BrowserDownload) -> &'static str {
+pub async fn send_download(root: &Path, item: &BrowserDownload) -> DownloadReply {
     let Ok(clean) = validate_download(item) else {
-        return "invalid";
+        return DownloadReply {
+            status: "invalid",
+            task_id: None,
+        };
     };
-    match exchange(root, Request::Download(clean)).await {
-        Ok(Response::Accepted) => "accepted",
-        Ok(Response::Busy) => "busy",
-        Ok(Response::Invalid) => "invalid",
-        Err(e) if e.raw_os_error() == Some(231) => "busy",
-        _ => "offline",
+    match exchange_with(root, Request::Download(clean), Duration::from_millis(2200)).await {
+        Ok(Response::Created(id)) => DownloadReply {
+            status: "accepted",
+            task_id: (!id.is_empty()).then_some(id),
+        },
+        Ok(Response::Opened) => DownloadReply {
+            status: "opened",
+            task_id: None,
+        },
+        Ok(Response::Rejected) => DownloadReply {
+            status: "rejected",
+            task_id: None,
+        },
+        Ok(Response::Accepted) => DownloadReply {
+            status: "accepted",
+            task_id: None,
+        },
+        Ok(Response::Busy) => DownloadReply {
+            status: "busy",
+            task_id: None,
+        },
+        Ok(Response::Invalid) => DownloadReply {
+            status: "invalid",
+            task_id: None,
+        },
+        Err(e) if e.raw_os_error() == Some(231) => DownloadReply {
+            status: "busy",
+            task_id: None,
+        },
+        _ => DownloadReply {
+            status: "offline",
+            task_id: None,
+        },
     }
 }

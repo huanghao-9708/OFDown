@@ -302,6 +302,8 @@ impl Draft {
                     } else {
                         rule.feed_urls.push(id.to_owned());
                     }
+                    rule.needs_feed_rebind = false;
+                    rule.feed_bindings.clear();
                     self.dirty = true;
                     self.sync_rule_feed_rows(ui);
                     self.refresh_rule_preview(ui);
@@ -319,7 +321,11 @@ impl Draft {
                         {
                             match fs::write(&path, json) {
                                 Ok(()) => ui.set_auto_notice(
-                                    format!("已导出 {} 条规则", self.profile.rules.len()).into(),
+                                    format!(
+                                        "已导出 {} 条规则（已剥离订阅令牌，导入后需重新关联订阅源）",
+                                        self.profile.rules.len()
+                                    )
+                                    .into(),
                                 ),
                                 Err(e) => ui.set_auto_notice(format!("导出规则失败：{e}").into()),
                             }

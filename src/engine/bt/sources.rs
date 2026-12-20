@@ -414,7 +414,13 @@ pub(super) async fn seed_session(
     policy: &BtPolicy,
     notify: &dyn Fn(&Job),
 ) -> Result<SeedReady> {
-    if !policy.upload_enabled || !j.allow_upload {
+    if !policy.upload_enabled
+        || !j.allow_upload
+        || limits
+            .upload_allowed
+            .as_ref()
+            .is_some_and(|rx| !*rx.borrow())
+    {
         return Err("尚未授予全局或当前任务做种上传权限".into());
     }
     let source = Source::torrent(raw_torrent.to_vec())?;
@@ -548,7 +554,7 @@ pub(super) async fn resolve(
     if is_private && source.private.is_none() {
         j.private_magnet = true;
         j.public_magnet = false;
-        db.save(j)?;
+        db.save_progress(j)?;
     }
     if confirmed && is_private {
         return Err("元数据显示这是私有种子，已停止。请使用原始种子文件重新添加".into());
@@ -561,7 +567,9 @@ pub(super) async fn resolve(
     }
     let actual_dht = !proxied && dht(p.dht, Some(is_private), confirmed, fallback);
     let actual_local = !proxied && !is_private && p.local;
-    let upload_now = policy.upload_enabled && j.allow_upload;
+    let upload_now = policy.upload_enabled
+        && j.allow_upload
+        && limits.upload_allowed.as_ref().is_none_or(|rx| *rx.borrow());
     if actual_dht != use_dht || actual_local != local || upload_now {
         // 确定隐私标记后按策略切换正式传输会话（默认禁用上传，仅明确授权时开启边下边传与可选监听）
         drop(guard);
@@ -697,6 +705,7 @@ pub(super) async fn preview(root: &Path, source: Source, public: bool) -> Result
         upload_local: crate::limits::Bucket::new(0),
         bt_queue: None,
         bt_policy: Some(policy.clone()),
+        upload_allowed: None,
         logger: None,
     };
     let client = session(&folder, &limits, dht, local, &extra, &policy, false, None).await?;

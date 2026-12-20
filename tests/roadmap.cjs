@@ -74,11 +74,30 @@ const { chromium } = require("playwright-core");
       assert.equal(await count(),258);
       await fit();
       if(width===1440){
+        const parseCsv = text => {
+          const clean = text.replace(/^\uFEFF/, "").replaceAll("\r\n", "\n");
+          const rows = [];
+          let row = [], cell = "", quoted = false;
+          for (let i = 0; i < clean.length; i++) {
+            const ch = clean[i];
+            if (quoted) {
+              if (ch === '"' && clean[i + 1] === '"') { cell += '"'; i++; }
+              else if (ch === '"') quoted = false;
+              else cell += ch;
+            } else if (ch === '"') quoted = true;
+            else if (ch === ',') { row.push(cell); cell = ""; }
+            else if (ch === '\n') { row.push(cell); rows.push(row); row = []; cell = ""; }
+            else cell += ch;
+          }
+          if (cell.length || row.length) { row.push(cell); rows.push(row); }
+          return rows.filter(r => r.some(c => c.length));
+        };
         const all=page.waitForEvent("download");
         await page.click("#export");
         const original=fs.readFileSync(path.resolve(__dirname,"../doc/roadmap/backlog.csv"),"utf8");
         const exported=fs.readFileSync(await (await all).path(),"utf8");
-        assert.equal(exported.replaceAll("\r\n","\n"),original.replaceAll("\r\n","\n"));
+        assert.ok(exported.startsWith("\uFEFF"), "exported CSV should include UTF-8 BOM for Excel");
+        assert.deepEqual(parseCsv(exported), parseCsv(original));
         await page.keyboard.press("Control+k");
         assert.equal(await page.evaluate(()=>document.activeElement.id),"search");
         await page.fill("#search","PeX XD-06.02");

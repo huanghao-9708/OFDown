@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check-and-test:
+    name: Rust 检查与测试 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Linux 桌面构建依赖
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake ninja-build libfontconfig1-dev libxkbcommon-dev \
+            libwayland-dev libx11-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libssl-dev libglib2.0-dev libgtk-3-dev
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: 缓存 Cargo 依赖
+        uses: Swatinem/rust-cache@v2
+
+      - name: 检查代码格式
+        run: cargo fmt --check
+
+      - name: Clippy 全特性检查
+        run: cargo clippy --locked --all-features --all-targets -- -D warnings
+
+      - name: Clippy 仅 BT CLI 检查
+        run: cargo clippy --locked --no-default-features --features bt --all-targets -- -D warnings
+
+      - name: 运行单元与集成测试
+        run: cargo test --locked -- --test-threads=1
+
+  extension-and-scripts:
+    name: 扩展、注册脚本与路线图校验
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: 配置 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 运行浏览器扩展单元测试
+        run: node --test tests/browser.cjs
+
+      - name: 运行本机宿主注册脚本测试
+        run: python -B tests/test_registration.py
+
+      - name: 校验路线图静态一致性
+        run: python -B scripts/roadmap.py --check
+
+  audit:
+    name: 依赖安全审计
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 运行 cargo-audit
+        uses: rustsec/audit-check@v2
+        with:
+          # 上游 librqbit 9.1.0 间接引入 ringbuf 0.4.8，待上游发布兼容升级后移除忽略项
+          ignore: RUSTSEC-2026-0293

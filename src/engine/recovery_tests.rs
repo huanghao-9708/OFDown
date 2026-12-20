@@ -54,7 +54,7 @@ fn interrupted_writer() {
     j.total = Some(data.len() as u64);
     j.phase = Phase::Running;
     let (_cancel, stop) = watch::channel(false);
-    let (mut f, mut hash) = prepare(&db, &mut j, &stop).unwrap();
+    let (mut f, mut hash) = prepare(&db, &mut j, &stop, &|_| {}).unwrap();
     f.write_all(&data[..offset]).unwrap();
     hash.update(&data[..offset]);
     j.bytes = offset as u64;

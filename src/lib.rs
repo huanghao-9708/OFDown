@@ -386,8 +386,21 @@ pub struct Job {
     finish_torrent_in: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub archive_notice: String,
+    /// 仅用于读取旧版任务库中的明文来源页，写入时统一迁入 referrer_sealed 并清空。
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub referrer: String,
+    referrer: String,
+    /// 来源页地址（与原下载链接同等级本地加密保护，完成后清除）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    referrer_sealed: Vec<u8>,
+    /// 用户是否明确授权发送完整来源页路径和查询参数（默认仅发送 Origin）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full_referrer: bool,
+    /// 浏览器接管时报告的预期 MIME 类型（用于检测登录页 HTML 等异常响应）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub expected_mime: String,
+    /// 浏览器接管时报告的预期文件体积（用于提示显著体积差异）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_size: Option<u64>,
     pub host: String,
     #[serde(default)]
     pub protocol: Protocol,
@@ -437,6 +450,8 @@ pub struct Job {
     pub rate: f64,
     #[serde(skip)]
     pub(crate) bt_can_yield: bool,
+    #[serde(skip)]
+    pub(crate) upload_revoked: bool,
     #[serde(skip)]
     pub yielded: bool,
     #[serde(skip)]
@@ -681,6 +696,10 @@ impl Job {
             finish_torrent_in: None,
             archive_notice: String::new(),
             referrer: String::new(),
+            referrer_sealed: Vec::new(),
+            full_referrer: false,
+            expected_mime: String::new(),
+            expected_size: None,
             phase: Phase::Queued,
             bytes: 0,
             total: None,
@@ -696,6 +715,7 @@ impl Job {
             upload_limit_kib: 0,
             rate: 0.,
             bt_can_yield: false,
+            upload_revoked: false,
             yielded: false,
             yield_count: 0,
             bt: None,
@@ -799,6 +819,88 @@ impl Job {
             _ => Ok(raw),
         }
     }
+    /// 设置经过格式校验并本地加密保存的来源页 Referer。
+    pub fn set_referrer(&mut self, raw: &str, allow_full: bool) -> Result<()> {
+        let trimmed = raw.trim();
+        self.referrer.clear();
+        if trimmed.is_empty() {
+            self.referrer_sealed.clear();
+            self.full_referrer = false;
+            return Ok(());
+        }
+        let clean = address(trimmed)?;
+        self.referrer_sealed = store::crypt(&self.key_dir, clean.as_str().as_bytes(), true)?;
+        self.full_referrer = allow_full;
+        Ok(())
+    }
+    /// 解密当前任务的来源页 Referer（仅在内存中使用，严禁写入日志）。
+    pub fn referrer_url(&self) -> Option<String> {
+        if !self.referrer_sealed.is_empty() {
+            return store::crypt(&self.key_dir, &self.referrer_sealed, false)
+                .ok()
+                .and_then(|plain| String::from_utf8(plain).ok());
+        }
+        if !self.referrer.is_empty() {
+            return Some(self.referrer.clone());
+        }
+        None
+    }
+    /// 将旧版明文 referrer 迁移为加密存储或随完成状态清除；返回是否发生了变更。
+    pub(crate) fn migrate_legacy_referrer(&mut self) -> bool {
+        if self.referrer.is_empty() {
+            return false;
+        }
+        let raw = std::mem::take(&mut self.referrer);
+        if self.phase == Phase::Done || self.completed_at.is_some() {
+            self.referrer_sealed.clear();
+            self.full_referrer = false;
+            return true;
+        }
+        if self.referrer_sealed.is_empty()
+            && let Ok(clean) = address(&raw)
+            && let Ok(sealed) = store::crypt(&self.key_dir, clean.as_str().as_bytes(), true)
+        {
+            self.referrer_sealed = sealed;
+        }
+        true
+    }
+    /// 判断任务当前是否允许暂停（供管理器与 Web 界面统一复用）。
+    pub fn can_pause(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Running
+                | Phase::Seeding
+                | Phase::Queued
+                | Phase::Connecting
+                | Phase::RetryWait
+                | Phase::Scheduled
+        ) && !self.needs_restart()
+    }
+    /// 当任务处于活跃阶段但不可安全暂停时，返回面向用户的说明原因。
+    pub fn pause_disabled_reason(&self) -> Option<&'static str> {
+        if matches!(
+            self.phase,
+            Phase::Running
+                | Phase::Seeding
+                | Phase::Queued
+                | Phase::Connecting
+                | Phase::RetryWait
+                | Phase::Scheduled
+        ) && self.needs_restart()
+        {
+            if self.protocol == Protocol::Http && self.tag.is_none() {
+                Some("缺少强 ETag，中断需重下")
+            } else {
+                Some("当前源不支持安全续传")
+            }
+        } else {
+            None
+        }
+    }
+    /// 判断任务当前是否允许继续/重试（供管理器与 Web 界面统一复用）。
+    pub fn can_resume(&self) -> bool {
+        matches!(self.phase, Phase::Paused | Phase::Problem) && !self.needs_restart()
+    }
     fn url(&self) -> Result<String> {
         String::from_utf8(store::crypt(&self.key_dir, &self.source, false)?)
             .map_err(|_| "无法读取原链接，请新建下载".into())
@@ -810,6 +912,11 @@ impl Job {
         self.bt = None;
         self.message.clear();
         self.source.clear();
+        self.referrer.clear();
+        self.referrer_sealed.clear();
+        self.full_referrer = false;
+        self.expected_mime.clear();
+        self.expected_size = None;
         self.bt_files = None;
         self.bt_staging = None;
         self.tag = None;

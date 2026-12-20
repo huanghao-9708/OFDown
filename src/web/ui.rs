@@ -5,6 +5,7 @@ pub(super) const HTML: &str = r#"<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 30'%3E%3Crect width='30' height='30' rx='4' fill='%23121212'/%3E%3Cpath d='M15 5v15M8 14l7 7 7-7M7 25h16' fill='none' stroke='%23ffffff' stroke-width='2'/%3E%3C/svg%3E">
 <title>OFDown · Web 管理</title>
 <style>
 :root{--bg:#ffffff;--fg:#121212;--muted:#595959;--line:#dedede;--soft:#f4f4f4;--err:#b91c1c}
@@ -85,6 +86,11 @@ button:disabled{opacity:.45;cursor:not-allowed}
     <div id="statusMsg" class="msg" style="margin-bottom:8px"></div>
     <div id="taskList" class="list"></div>
     <div id="emptyHint" class="empty" hidden>暂无符合条件的任务</div>
+    <div id="pager" class="row" style="justify-content:center;margin-top:16px" hidden>
+      <button id="prevPage" type="button">上一页</button>
+      <span class="meta" id="pageInfo"></span>
+      <button id="nextPage" type="button">下一页</button>
+    </div>
   </main>
 </div>
 
@@ -93,6 +99,8 @@ button:disabled{opacity:.45;cursor:not-allowed}
 const $ = id => document.getElementById(id);
 let csrfToken = "";
 let currentGroup = 0;
+let currentPage = 0;
+let totalPages = 1;
 let pollTimer = null;
 let bypassMode = false;
 
@@ -121,7 +129,7 @@ async function api(path, opts = {}) {
   if (opts.method && opts.method !== "GET" && csrfToken) {
     headers["X-OFDown-CSRF"] = csrfToken;
   }
-  const resp = await fetch(path, Object.assign({ credentials: "same-origin", headers }, opts));
+  const resp = await fetch(path, Object.assign({ credentials: "same-origin" }, opts, { headers }));
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     const err = new Error(data.error || ("HTTP " + resp.status));
@@ -141,8 +149,9 @@ function buildFilters() {
     b.setAttribute("aria-pressed", String(currentGroup === id));
     b.onclick = () => {
       currentGroup = id;
+      currentPage = 0;
       buildFilters();
-      loadTasks();
+      loadTasks(true);
     };
     bar.append(b);
   }
@@ -151,7 +160,14 @@ function buildFilters() {
 function renderTasks(data) {
   const list = $("taskList");
   const tasks = data.tasks || [];
-  $("summary").textContent = "共 " + tasks.length + " 项（活跃 " + (data.active || 0) + " / 总已完成历史 " + (data.history_total || 0) + "）";
+  currentPage = data.page || 0;
+  totalPages = Math.max(1, data.pages || 1);
+  $("summary").textContent = "本页 " + tasks.length + " 项（活跃 " + (data.active || 0) + " / 总已完成历史 " + (data.history_total || 0) + "）";
+  const showPager = (currentGroup === 0 || currentGroup === 4) && totalPages > 1;
+  $("pager").hidden = !showPager;
+  $("pageInfo").textContent = "历史第 " + (currentPage + 1) + " / " + totalPages + " 页";
+  $("prevPage").disabled = currentPage <= 0;
+  $("nextPage").disabled = currentPage + 1 >= totalPages;
   list.replaceChildren();
   $("emptyHint").hidden = tasks.length !== 0;
   for (const t of tasks) {
@@ -188,7 +204,19 @@ function renderTasks(data) {
       b.onclick = fn;
       ops.append(b);
     };
-    if (t.can_pause) addBtn("暂停", () => act(t.id, "pause"));
+    if (t.can_pause) {
+      addBtn("暂停", () => act(t.id, "pause"));
+    } else if (t.pause_reason) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = "暂停";
+      b.disabled = true;
+      b.title = t.pause_reason;
+      const hint = document.createElement("span");
+      hint.className = "sub";
+      hint.textContent = t.pause_reason;
+      ops.append(b, hint);
+    }
     if (t.can_resume) addBtn("继续", () => act(t.id, "resume"));
     if (t.can_prioritize) addBtn("优先", () => act(t.id, "prioritize"));
     if (t.group !== 1) addBtn(t.group === 4 ? "删记录" : "取消", () => act(t.id, "remove"));
@@ -198,12 +226,12 @@ function renderTasks(data) {
   }
 }
 
-async function loadTasks() {
+async function loadTasks(clearMsg = false) {
   try {
     const q = encodeURIComponent($("query").value.trim());
-    const data = await api("/api/tasks?group=" + currentGroup + "&q=" + q);
+    const data = await api("/api/tasks?group=" + currentGroup + "&page=" + currentPage + "&q=" + q);
     renderTasks(data);
-    showMsg($("statusMsg"), "", false);
+    if (clearMsg) showMsg($("statusMsg"), "", false);
   } catch (e) {
     if (e.status === 401) {
       enterLoggedOut();
@@ -216,7 +244,7 @@ async function loadTasks() {
 async function act(id, op) {
   try {
     await api("/api/tasks/" + encodeURIComponent(id) + "/" + op, { method: "POST" });
-    await loadTasks();
+    await loadTasks(true);
   } catch (e) {
     if (e.status === 401) enterLoggedOut();
     else showMsg($("statusMsg"), e.message, true);
@@ -229,9 +257,9 @@ function enterLoggedIn() {
   $("refreshBtn").hidden = false;
   $("logoutBtn").hidden = bypassMode;
   buildFilters();
-  loadTasks();
+  loadTasks(true);
   if (pollTimer) clearInterval(pollTimer);
-  pollTimer = setInterval(loadTasks, 2000);
+  pollTimer = setInterval(() => loadTasks(false), 2000);
 }
 
 function enterLoggedOut() {
@@ -289,15 +317,17 @@ $("addForm").onsubmit = async e => {
     });
     $("addUrl").value = "";
     showMsg($("statusMsg"), "任务已加入默认下载队列", false);
-    await loadTasks();
+    await loadTasks(false);
   } catch (err) {
     if (err.status === 401) enterLoggedOut();
     else showMsg($("statusMsg"), err.message, true);
   }
 };
 
-$("refreshBtn").onclick = () => loadTasks();
-$("query").oninput = () => loadTasks();
+$("refreshBtn").onclick = () => loadTasks(true);
+$("query").oninput = () => { currentPage = 0; loadTasks(true); };
+$("prevPage").onclick = () => { if (currentPage > 0) { currentPage--; loadTasks(true); } };
+$("nextPage").onclick = () => { if (currentPage + 1 < totalPages) { currentPage++; loadTasks(true); } };
 $("logoutBtn").onclick = async () => {
   try { await api("/api/logout", { method: "POST" }); } catch (_) {}
   csrfToken = "";

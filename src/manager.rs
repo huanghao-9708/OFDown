@@ -119,7 +119,7 @@ pub enum Command {
         folder: PathBuf,
         expected: String,
     },
-    /// 来自浏览器扩展接管的 HTTP(S) 下载，支持可选 Referer（不含 Cookie）。
+    /// 来自浏览器扩展接管的 HTTP(S)/HLS 下载，支持可选加密 Referer（不含 Cookie）。
     AddBrowser {
         single: bool,
         url: String,
@@ -127,6 +127,9 @@ pub enum Command {
         folder: PathBuf,
         expected: String,
         referrer: String,
+        full_referrer: bool,
+        expected_mime: String,
+        expected_size: Option<u64>,
     },
     AddHttp {
         range_limit: u8,
@@ -194,6 +197,12 @@ pub(crate) enum Event {
         results: Vec<(String, i64, Result<Vec<crate::automation::RssArticle>>)>,
         run_rules: bool,
         reply: Option<tokio::sync::oneshot::Sender<Result<crate::automation::AutomationReply>>>,
+    },
+    AddBrowserConfirmed {
+        item: bridge::BrowserDownload,
+        single: bool,
+        folder: PathBuf,
+        reply: tokio::sync::oneshot::Sender<Result<String>>,
     },
     Control(Control, tokio::sync::oneshot::Sender<Answer>),
     Tick,
@@ -352,6 +361,7 @@ impl Service {
                 watch_candidates,
                 automation_fetching: false,
                 automation_notice: String::new(),
+                recent_browser: HashMap::new(),
                 rss_next_poll,
                 watch_next_scan,
                 automation_view,
@@ -629,6 +639,14 @@ impl Service {
                         options: state.settings.queue,
                         allow_yield: false,
                     });
+                    #[cfg(feature = "bt")]
+                    let (upload_signal, upload_allowed_rx) = {
+                        let initial_up = bt_policy.as_ref().is_some_and(|p| p.upload_enabled);
+                        let (tx, rx) = watch::channel(initial_up);
+                        (tx, Some(rx))
+                    };
+                    #[cfg(feature = "bt")]
+                    let upload_at_start = bt_policy.as_ref().is_some_and(|p| p.upload_enabled);
                     let limits = Limits {
                         local: Bucket::new(job.limit_kib),
                         global: state.global.clone(),
@@ -638,6 +656,8 @@ impl Service {
                         bt_queue: Some(bt_queue),
                         #[cfg(feature = "bt")]
                         bt_policy,
+                        #[cfg(feature = "bt")]
+                        upload_allowed: upload_allowed_rx,
                         logger: Some(state.logger.clone()),
                     };
                     #[cfg(not(feature = "bt"))]
@@ -648,6 +668,10 @@ impl Service {
                             stop,
                             bucket: limits.local.clone(),
                             yield_signal,
+                            #[cfg(feature = "bt")]
+                            upload_signal,
+                            #[cfg(feature = "bt")]
+                            upload_at_start,
                             protocol: job.protocol,
                             host: job.host.clone(),
                             probing: !is_seeding && job.protocol == Protocol::Magnet,
@@ -768,6 +792,35 @@ impl Service {
         &self,
         accept: impl Fn(bridge::Incoming, tokio::sync::oneshot::Sender<bool>) + Send + Sync + 'static,
     ) -> Result<()> {
+        let accept = Arc::new(accept);
+        let dl_accept = Arc::clone(&accept);
+        self.listen_with_ack(
+            move |incoming, reply| accept(incoming, reply),
+            move |item, reply| {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                dl_accept(bridge::Incoming::Download(item), tx);
+                tokio::spawn(async move {
+                    let ok = rx.await.unwrap_or(false);
+                    let _ = reply.send(if ok {
+                        bridge::BrowserAck::Created(String::new())
+                    } else {
+                        bridge::BrowserAck::Busy
+                    });
+                });
+            },
+        )
+    }
+    /// 桌面端专用：接收带真实写库回执语义的浏览器下载接管请求。
+    pub fn listen_with_ack(
+        &self,
+        accept: impl Fn(bridge::Incoming, tokio::sync::oneshot::Sender<bool>) + Send + Sync + 'static,
+        download_accept: impl Fn(
+            bridge::BrowserDownload,
+            tokio::sync::oneshot::Sender<bridge::BrowserAck>,
+        ) + Send
+        + Sync
+        + 'static,
+    ) -> Result<()> {
         let _guard = self.runtime.enter();
         let tx = self.tx.clone();
         let auto_tx = self.tx.clone();
@@ -776,6 +829,7 @@ impl Service {
         bridge::listen(
             &self.root,
             accept,
+            download_accept,
             move |cmd, reply| {
                 let _ = tx.try_send(Event::Control(cmd, reply));
             },
@@ -790,6 +844,33 @@ impl Service {
             },
         )
         .map_err(io)
+    }
+    /// 浏览器自动接管建任务：等待任务校验与 SQLite 写库完成并返回真实任务 ID，不触发桌面弹窗重置。
+    pub fn add_browser_confirmed(
+        &self,
+        item: bridge::BrowserDownload,
+        single: bool,
+        folder: PathBuf,
+        reply: impl FnOnce(Result<String>) + Send + 'static,
+    ) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .tx
+            .try_send(Event::AddBrowserConfirmed {
+                item,
+                single,
+                folder,
+                reply: tx,
+            })
+            .is_err()
+        {
+            reply(Err("任务管理器忙或已退出".into()));
+            return;
+        }
+        self.runtime.spawn(async move {
+            let res = rx.await.unwrap_or_else(|_| Err("任务管理器已退出".into()));
+            reply(res);
+        });
     }
     pub async fn control(&self, cmd: Control) -> Answer {
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -906,6 +987,7 @@ struct Manager {
     watch_candidates: Vec<crate::automation::WatchCandidate>,
     automation_fetching: bool,
     automation_notice: String,
+    recent_browser: HashMap<String, Instant>,
     rss_next_poll: Option<Instant>,
     watch_next_scan: Option<Instant>,
     automation_view: Arc<crate::automation::AutomationSnapshot>,
@@ -941,6 +1023,10 @@ struct Worker {
     stop: watch::Sender<bool>,
     bucket: Bucket,
     yield_signal: watch::Sender<BtQueueSignal>,
+    #[cfg(feature = "bt")]
+    upload_signal: watch::Sender<bool>,
+    #[cfg(feature = "bt")]
+    upload_at_start: bool,
     protocol: Protocol,
     host: String,
     probing: bool,
@@ -1025,6 +1111,7 @@ fn queue_limits_and_manual_priority_respect_cooldown() {
         watch_candidates: Vec::new(),
         automation_fetching: false,
         automation_notice: String::new(),
+        recent_browser: HashMap::new(),
         rss_next_poll: None,
         watch_next_scan: None,
         automation_view: Default::default(),
@@ -1050,6 +1137,8 @@ fn queue_limits_and_manual_priority_respect_cooldown() {
                 stop: watch::channel(false).0,
                 bucket: Bucket::new(0),
                 yield_signal: watch::channel(BtQueueSignal::default()).0,
+                upload_signal: watch::channel(false).0,
+                upload_at_start: false,
                 protocol: Protocol::Magnet,
                 host: String::new(),
                 probing: false,
@@ -1439,8 +1528,47 @@ impl Manager {
         {
             self.stop_seeding(id)?;
         }
+        self.sync_bt_uploads();
         let _ = self.refresh_upload_limit();
         Ok(())
+    }
+    /// 实时将最新上传授权（单任务、全局做种开关、边下边传开关）同步给所有活跃 BT 会话。
+    fn sync_bt_uploads(&mut self) {
+        #[cfg(not(feature = "bt"))]
+        {
+            return;
+        }
+        #[cfg(feature = "bt")]
+        {
+            for job in &mut self.jobs {
+                let Some(worker) = self.workers.get(&job.id) else {
+                    continue;
+                };
+                if !worker.protocol.p2p() {
+                    continue;
+                }
+                let allowed = self.settings.seeding.enabled
+                    && job.allow_upload
+                    && (worker.seeding || self.settings.seeding.allow_while_downloading);
+                worker.upload_signal.send_if_modified(|old| {
+                    if *old == allowed {
+                        false
+                    } else {
+                        *old = allowed;
+                        true
+                    }
+                });
+                if !allowed && worker.seeding && job.phase != Phase::Pausing {
+                    job.phase = Phase::Pausing;
+                    job.rate = 0.;
+                    job.upload_rate = 0.;
+                    job.bt = None;
+                    let _ = worker.stop.send(true);
+                } else if !allowed && !worker.seeding && worker.upload_at_start {
+                    job.upload_rate = 0.;
+                }
+            }
+        }
     }
     fn start_seeding(&mut self, id: &str) -> Result<()> {
         if !self.settings.seeding.enabled {
@@ -1562,6 +1690,7 @@ impl Manager {
                 }
             }
         }
+        self.sync_bt_uploads();
         let _ = self.refresh_upload_limit();
         Ok(())
     }
@@ -1625,9 +1754,10 @@ impl Manager {
         self.automation_state
             .build_report(&self.automation, self.watch_candidates.clone())
     }
-    fn enqueue_planned_jobs(
+    fn enqueue_planned_jobs_with_state(
         &mut self,
         planned: Vec<crate::automation::PlannedAutomationJob>,
+        state_to_commit: Option<&crate::automation::AutomationState>,
     ) -> Result<Vec<String>> {
         if planned.is_empty() {
             return Ok(Vec::new());
@@ -1663,7 +1793,11 @@ impl Manager {
             }
             jobs.push(j);
         }
-        self.db.insert_batch(&mut jobs)?;
+        if let Some(state) = state_to_commit {
+            self.db.insert_automation_batch(&mut jobs, state)?;
+        } else {
+            self.db.insert_batch(&mut jobs)?;
+        }
         for job in &mut jobs {
             self.archive_on_add(job);
         }
@@ -1733,11 +1867,46 @@ impl Manager {
         });
         self.refresh_automation_view();
         self.runtime.spawn(async move {
-            let mut results = Vec::with_capacity(feeds.len());
+            // 有界并发刷新（最多 4 路并发 + 整体 35s 截止），避免多源慢响应阻塞 CLI/桥接等待。
+            let sem = Arc::new(tokio::sync::Semaphore::new(4));
+            let total_feeds = feeds.len();
+            let mut set = tokio::task::JoinSet::new();
             for feed in feeds {
-                let ts = chrono::Utc::now().timestamp();
-                let res = crate::automation::fetch_rss_feed(&client, &feed, max_articles).await;
-                results.push((feed.id, ts, res));
+                let permit_sem = Arc::clone(&sem);
+                let client = client.clone();
+                set.spawn(async move {
+                    let Ok(_permit) = permit_sem.acquire_owned().await else {
+                        return (
+                            feed.id,
+                            chrono::Utc::now().timestamp(),
+                            Err("RSS 刷新取消".into()),
+                        );
+                    };
+                    let ts = chrono::Utc::now().timestamp();
+                    let res = match tokio::time::timeout(
+                        Duration::from_secs(15),
+                        crate::automation::fetch_rss_feed(&client, &feed, max_articles),
+                    )
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(_) => Err("RSS 订阅请求超时".into()),
+                    };
+                    (feed.id, ts, res)
+                });
+            }
+            let mut results = Vec::with_capacity(total_feeds);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+            loop {
+                match tokio::time::timeout_at(deadline, set.join_next()).await {
+                    Ok(Some(Ok(item))) => results.push(item),
+                    Ok(Some(Err(_))) => continue,
+                    Ok(None) => break,
+                    Err(_) => {
+                        set.abort_all();
+                        break;
+                    }
+                }
             }
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = events.send(Event::RssFetched {
@@ -1751,13 +1920,14 @@ impl Manager {
     }
     fn run_watch_cycle(&mut self, import: bool) -> Result<(usize, usize)> {
         let hashes = self.active_bt_hashes();
-        let candidates = crate::automation::scan_watch_folders(
+        let candidates = crate::automation::scan_watch_folders_cursor(
             &self.automation.watch,
-            &self.automation_state,
+            &mut self.automation_state,
             &hashes,
         );
         let found = candidates.len();
         let mut imported = 0usize;
+        let mut errors = Vec::new();
         if import {
             let fallback = self.default_fallback_folder();
             let mut planned = Vec::new();
@@ -1766,20 +1936,30 @@ impl Manager {
                 if cand.already_seen {
                     continue;
                 }
-                if let Some(job) =
-                    crate::automation::job_from_watch(cand, &self.destinations, &fallback)
-                {
-                    fingerprints.push(cand.fingerprint.clone());
-                    planned.push(job);
+                match crate::automation::job_from_watch(cand, &self.destinations, &fallback) {
+                    Ok(job) => {
+                        fingerprints.push(cand.fingerprint.clone());
+                        planned.push(job);
+                    }
+                    Err(err) => {
+                        errors.push(format!("{}：{err}", cand.file_name));
+                    }
                 }
             }
             if !planned.is_empty() {
-                imported = self.enqueue_planned_jobs(planned)?.len();
+                let mut next_state = self.automation_state.clone();
                 for fp in fingerprints {
-                    self.automation_state.record_watch_seen(&fp);
+                    next_state.record_watch_seen(&fp);
                 }
-                self.db.save_automation_state(&self.automation_state)?;
+                imported = self
+                    .enqueue_planned_jobs_with_state(planned, Some(&next_state))?
+                    .len();
+                self.automation_state = next_state;
+            } else {
+                let _ = self.db.save_automation_state(&self.automation_state);
             }
+        } else {
+            let _ = self.db.save_automation_state(&self.automation_state);
         }
         let post_hashes = self.active_bt_hashes();
         self.watch_candidates = crate::automation::scan_watch_folders(
@@ -1787,11 +1967,24 @@ impl Manager {
             &self.automation_state,
             &post_hashes,
         );
-        self.automation_notice = if import {
+        self.automation_notice = if !errors.is_empty() {
+            format!(
+                "监控扫描完成：发现 {found} 项，导入 {imported} 项，跳过 {} 项（{}）",
+                errors.len(),
+                errors[0]
+            )
+        } else if import {
             format!("监控扫描完成：发现 {found} 项，新导入 {imported} 项")
         } else {
             format!("监控扫描完成：当前目录共 {found} 个待添种子")
         };
+        if !errors.is_empty() {
+            self.logger.record(
+                "WATCH",
+                None,
+                &format!("监控目录跳过异常项: {}", errors.join("；")),
+            );
+        }
         self.refresh_automation_view();
         Ok((found, imported))
     }
@@ -1833,6 +2026,7 @@ impl Manager {
     fn import_rules_into_profile(&mut self, raw_json: &str) -> Result<(usize, usize)> {
         let imported = crate::automation::import_rules_json(raw_json)?;
         let count = imported.len();
+        let rebind_count = imported.iter().filter(|r| r.needs_feed_rebind).count();
         let mut next = self.automation.clone();
         for rule in imported {
             if let Some(slot) = next.rules.iter_mut().find(|r| r.id == rule.id) {
@@ -1850,10 +2044,17 @@ impl Manager {
         let validated = next.normalized(&self.automation)?;
         self.db.save_automation_profile(&validated)?;
         self.automation = validated;
-        self.automation_notice = format!(
-            "已导入 {count} 条规则（当前共 {} 条）",
-            self.automation.rules.len()
-        );
+        self.automation_notice = if rebind_count > 0 {
+            format!(
+                "已导入 {count} 条规则（当前共 {} 条），其中 {rebind_count} 条需重新关联本地订阅源后生效",
+                self.automation.rules.len()
+            )
+        } else {
+            format!(
+                "已导入 {count} 条规则（当前共 {} 条）",
+                self.automation.rules.len()
+            )
+        };
         self.refresh_automation_view();
         Ok((count, self.automation.rules.len()))
     }
@@ -1992,9 +2193,29 @@ impl Manager {
     }
     fn handle_web_command(&mut self, cmd: WebCommand) -> Result<serde_json::Value> {
         match cmd {
-            WebCommand::Tasks { query, group } => {
-                let payload =
-                    WebTasksResponse::from_jobs(&self.jobs, self.history.total, &query, group);
+            WebCommand::Tasks { query, group, page } => {
+                // 直接基于 SQLite 有界分页查询已完成历史，与桌面当前页码/筛选以及 serve 模式彻底解耦。
+                let history_total = self.db.history_count("", "")?;
+                let (done_jobs, eff_page, pages) = if group == 0 || group == 4 {
+                    let (hist, rows) = self.db.history(HistoryFilter {
+                        query: query.clone(),
+                        kind: String::new(),
+                        oldest: false,
+                        page,
+                    })?;
+                    (rows, hist.filter.page, hist.pages())
+                } else {
+                    (Vec::new(), 0, 1)
+                };
+                let payload = WebTasksResponse::from_parts(
+                    &self.jobs,
+                    &done_jobs,
+                    history_total,
+                    eff_page,
+                    pages,
+                    &query,
+                    group,
+                );
                 serde_json::to_value(payload).map_err(|_| "序列化任务列表失败".into())
             }
             WebCommand::Add { url, single } => {
@@ -2020,17 +2241,11 @@ impl Manager {
             }
             WebCommand::Pause(id) => {
                 let j = self.jobs.iter().find(|j| j.id == id).ok_or("未找到任务")?;
-                if !matches!(
-                    j.phase,
-                    Phase::Running
-                        | Phase::Seeding
-                        | Phase::Queued
-                        | Phase::Connecting
-                        | Phase::RetryWait
-                        | Phase::Scheduled
-                ) || j.needs_restart()
-                {
-                    return Err("当前状态不可暂停".into());
+                if !j.can_pause() {
+                    return Err(j
+                        .pause_disabled_reason()
+                        .unwrap_or("当前状态不可暂停")
+                        .into());
                 }
                 if j.is_seeding_task() {
                     self.handle(Event::Input(Command::StopSeed(id.clone())))?;
@@ -2041,7 +2256,7 @@ impl Manager {
             }
             WebCommand::Resume(id) => {
                 let j = self.jobs.iter().find(|j| j.id == id).ok_or("未找到任务")?;
-                if !matches!(j.phase, Phase::Paused | Phase::Problem) || j.needs_restart() {
+                if !j.can_resume() {
                     return Err("当前状态不可恢复".into());
                 }
                 self.handle(Event::Input(Command::Toggle(id.clone())))?;
@@ -2053,11 +2268,17 @@ impl Manager {
                 Ok(serde_json::json!({ "ok": true, "id": id }))
             }
             WebCommand::Remove(id) => {
-                let exists = self.jobs.iter().any(|j| j.id == id);
-                if !exists {
+                let in_mem = self.jobs.iter().any(|j| j.id == id);
+                if in_mem {
+                    self.handle(Event::Input(Command::Remove(id.clone())))?;
+                } else if let Some(job) = self.db.get(&id)
+                    && job.phase == Phase::Done
+                {
+                    self.db.remove(&id)?;
+                    let _ = self.history(self.history.filter.clone());
+                } else {
                     return Err("未找到任务".into());
                 }
-                self.handle(Event::Input(Command::Remove(id.clone())))?;
                 Ok(serde_json::json!({ "ok": true, "id": id }))
             }
         }
@@ -2154,6 +2375,71 @@ impl Manager {
                     }
                 }
             }
+            Event::AddBrowserConfirmed {
+                item,
+                single,
+                folder,
+                reply,
+            } => {
+                let now = Instant::now();
+                self.recent_browser
+                    .retain(|_, at| now.duration_since(*at) <= Duration::from_secs(5));
+                let dedupe_key = format!(
+                    "{}\n{}\n{}",
+                    item.url,
+                    item.filename.as_deref().unwrap_or(""),
+                    item.referrer.as_deref().unwrap_or("")
+                );
+                if self.recent_browser.contains_key(&dedupe_key) {
+                    if !reply.is_closed() {
+                        let _ = reply.send(Err("重复的浏览器接管请求，已忽略".into()));
+                    }
+                    return Ok(None);
+                }
+                let res = (|| -> Result<String> {
+                    let mut j = Job::prepare_with_layout(
+                        &item.url,
+                        item.filename.as_deref().unwrap_or(""),
+                        &folder,
+                        "",
+                        self.settings
+                            .categorize
+                            .then_some(self.destinations.category_group.as_str()),
+                        self.db.root(),
+                        |p| {
+                            self.jobs
+                                .iter()
+                                .any(|other| other.phase != Phase::Done && other.target() == p)
+                        },
+                    )?;
+                    j.single = single;
+                    if let Some(ref raw_ref) = item.referrer
+                        && !raw_ref.trim().is_empty()
+                    {
+                        if !matches!(j.protocol, Protocol::Http | Protocol::Hls) {
+                            return Err("仅 HTTP(S) 或 HLS 任务支持来源页 Referer".into());
+                        }
+                        j.set_referrer(raw_ref, false)?;
+                    }
+                    if let Some(mime) = &item.mime {
+                        j.expected_mime = mime.trim().to_owned();
+                    }
+                    j.expected_size = item.file_size.filter(|&n| n > 0);
+                    self.prepare_archive(&mut j);
+                    self.db.insert_batch(std::slice::from_mut(&mut j))?;
+                    self.archive_on_add(&mut j);
+                    let id = j.id.clone();
+                    self.jobs.insert(0, j);
+                    self.queue.push_back(id.clone());
+                    self.recent_browser.insert(dedupe_key, now);
+                    Ok(id)
+                })();
+                if !reply.is_closed() {
+                    let _ = reply.send(res);
+                }
+                // 注意：此处刻意不返回 Ok(Some(id))，避免后台自动接管触发 snap.created 重置用户正在编辑的桌面弹窗。
+                return Ok(None);
+            }
             Event::Control(cmd, reply) => {
                 if !reply.is_closed() {
                     let _ = reply.send(self.control(cmd));
@@ -2223,12 +2509,15 @@ impl Manager {
                     .clamp(100, crate::automation::MAX_CACHED_ARTICLES);
                 let mut ok_feeds = 0usize;
                 let mut first_err = String::new();
+                let mut fresh_map: HashMap<String, Vec<crate::automation::RssArticle>> =
+                    HashMap::new();
+                let mut pending_merges = Vec::new();
                 for (feed_id, ts, res) in results {
                     match res {
                         Ok(articles) => {
                             ok_feeds += 1;
-                            self.automation_state
-                                .merge_feed_articles(&feed_id, max_total, articles, ts);
+                            fresh_map.insert(feed_id.clone(), articles.clone());
+                            pending_merges.push((feed_id, ts, articles));
                         }
                         Err(err) => {
                             if first_err.is_empty() {
@@ -2238,35 +2527,70 @@ impl Manager {
                         }
                     }
                 }
+                // 先在未裁切的本轮完整文章集合上执行规则评估，再按订阅源公平配额裁切预览缓存。
                 let mut queued_count = 0usize;
                 let mut rule_err = String::new();
+                let mut rule_warnings = Vec::new();
                 if run_rules
                     && self.automation.rss.enabled
                     && self.automation.rss.auto_download_enabled
                 {
+                    let mut eval_articles = Vec::new();
+                    for (_, _, arts) in &pending_merges {
+                        eval_articles.extend(arts.iter().cloned());
+                    }
+                    for old in &self.automation_state.articles {
+                        if !fresh_map.contains_key(&old.feed_id) {
+                            eval_articles.push(old.clone());
+                        }
+                    }
                     let fallback = self.default_fallback_folder();
                     let now_secs = chrono::Utc::now().timestamp();
                     let mut next_state = self.automation_state.clone();
-                    let planned = crate::automation::plan_rule_downloads(
+                    let (planned, warnings) = crate::automation::plan_rule_downloads_for_articles(
                         &self.automation,
+                        &eval_articles,
                         &mut next_state,
                         &self.destinations,
                         &fallback,
                         now_secs,
                     );
+                    rule_warnings = warnings;
+                    if !rule_warnings.is_empty() {
+                        self.logger.record(
+                            "RSS",
+                            None,
+                            &format!("规则评估跳过异常项: {}", rule_warnings.join("；")),
+                        );
+                    }
+                    for (feed_id, ts, arts) in &pending_merges {
+                        next_state.merge_feed_articles(feed_id, max_total, arts.clone(), *ts);
+                    }
                     if !planned.is_empty() {
-                        match self.enqueue_planned_jobs(planned) {
+                        match self.enqueue_planned_jobs_with_state(planned, Some(&next_state)) {
                             Ok(ids) => {
                                 queued_count = ids.len();
                                 self.automation_state = next_state;
                             }
                             Err(e) => rule_err = e,
                         }
+                    } else {
+                        self.automation_state = next_state;
+                    }
+                } else {
+                    for (feed_id, ts, arts) in pending_merges {
+                        self.automation_state
+                            .merge_feed_articles(&feed_id, max_total, arts, ts);
                     }
                 }
                 let _ = self.db.save_automation_state(&self.automation_state);
                 self.automation_notice = if !rule_err.is_empty() {
                     format!("RSS 已更新，自动规则入队失败：{rule_err}")
+                } else if !rule_warnings.is_empty() {
+                    format!(
+                        "RSS 已更新 {ok_feeds} 个源（入队 {queued_count} 项），部分规则已跳过：{}",
+                        rule_warnings[0]
+                    )
                 } else if ok_feeds > 0 && queued_count > 0 {
                     format!("RSS 已更新 {ok_feeds} 个订阅源，自动匹配并加入 {queued_count} 项任务")
                 } else if ok_feeds > 0 && first_err.is_empty() {
@@ -2349,10 +2673,11 @@ impl Manager {
                 let title = article.title.clone();
                 let fallback = self.default_fallback_folder();
                 let plan =
-                    crate::automation::job_from_article(&article, &self.destinations, &fallback);
-                self.enqueue_planned_jobs(vec![plan])?;
-                self.automation_state.record_seen_entry(&entry_key);
-                self.db.save_automation_state(&self.automation_state)?;
+                    crate::automation::job_from_article(&article, &self.destinations, &fallback)?;
+                let mut next_state = self.automation_state.clone();
+                next_state.record_seen_entry(&entry_key);
+                self.enqueue_planned_jobs_with_state(vec![plan], Some(&next_state))?;
+                self.automation_state = next_state;
                 self.automation_notice = format!("已加入下载队列：{title}");
                 self.refresh_automation_view();
             }
@@ -2372,11 +2697,11 @@ impl Manager {
                     .ok_or("监控目录中已找不到该种子文件")?;
                 let name = cand.torrent_name.clone();
                 let fallback = self.default_fallback_folder();
-                let plan = crate::automation::job_from_watch(cand, &self.destinations, &fallback)
-                    .ok_or("监控条目对应的保存目录无效")?;
-                self.enqueue_planned_jobs(vec![plan])?;
-                self.automation_state.record_watch_seen(&fingerprint);
-                self.db.save_automation_state(&self.automation_state)?;
+                let plan = crate::automation::job_from_watch(cand, &self.destinations, &fallback)?;
+                let mut next_state = self.automation_state.clone();
+                next_state.record_watch_seen(&fingerprint);
+                self.enqueue_planned_jobs_with_state(vec![plan], Some(&next_state))?;
+                self.automation_state = next_state;
                 let post_hashes = self.active_bt_hashes();
                 self.watch_candidates = crate::automation::scan_watch_folders(
                     &self.automation.watch,
@@ -2623,6 +2948,9 @@ impl Manager {
                     folder,
                     expected,
                     referrer,
+                    full_referrer,
+                    expected_mime,
+                    expected_size,
                     public_magnet,
                     paused,
                     selection,
@@ -2639,6 +2967,9 @@ impl Manager {
                         folder,
                         expected,
                         String::new(),
+                        false,
+                        String::new(),
+                        None,
                         true,
                         false,
                         None,
@@ -2657,6 +2988,9 @@ impl Manager {
                         expected,
                         String::new(),
                         false,
+                        String::new(),
+                        None,
+                        false,
                         false,
                         None,
                     ),
@@ -2667,8 +3001,22 @@ impl Manager {
                         folder,
                         expected,
                         referrer,
+                        full_referrer,
+                        expected_mime,
+                        expected_size,
                     } => (
-                        single, url, name, folder, expected, referrer, false, false, None,
+                        single,
+                        url,
+                        name,
+                        folder,
+                        expected,
+                        referrer,
+                        full_referrer,
+                        expected_mime,
+                        expected_size,
+                        false,
+                        false,
+                        None,
                     ),
                     Command::AddHttp {
                         url,
@@ -2683,6 +3031,9 @@ impl Manager {
                         folder,
                         expected,
                         String::new(),
+                        false,
+                        String::new(),
+                        None,
                         false,
                         false,
                         None,
@@ -2702,6 +3053,9 @@ impl Manager {
                         folder,
                         expected,
                         String::new(),
+                        false,
+                        String::new(),
+                        None,
                         public,
                         paused,
                         Some(selection),
@@ -2732,11 +3086,13 @@ impl Manager {
                 j.public_magnet = public_magnet;
                 j.single = single;
                 j.range_limit = range_limit;
+                j.expected_mime = expected_mime.trim().to_owned();
+                j.expected_size = expected_size.filter(|&n| n > 0);
                 if !referrer.trim().is_empty() {
-                    if j.protocol != Protocol::Http {
-                        return Err("仅 HTTP(S) 任务支持来源页 Referer".into());
+                    if !matches!(j.protocol, Protocol::Http | Protocol::Hls) {
+                        return Err("仅 HTTP(S) 或 HLS 任务支持来源页 Referer".into());
                     }
-                    j.referrer = crate::address(&referrer)?.to_string();
+                    j.set_referrer(&referrer, full_referrer)?;
                 }
                 if let Some(mut selection) = selection {
                     if !j.protocol.p2p()
@@ -2909,6 +3265,7 @@ impl Manager {
             Event::Finish(j) => {
                 let finished_worker = self.workers.remove(&j.id);
                 let mut auto_seed_id = None;
+                let mut requeue_no_upload = None;
                 if let Some(job) = self.jobs.iter_mut().find(|x| x.id == j.id) {
                     let limit = job.limit_kib;
                     let upload_limit = job.upload_limit_kib;
@@ -2924,6 +3281,19 @@ impl Manager {
                         job.rate = 0.;
                         job.upload_rate = 0.;
                         job.bt = None;
+                        job.upload_revoked = false;
+                    } else if job.upload_revoked {
+                        job.upload_revoked = false;
+                        job.rate = 0.;
+                        job.upload_rate = 0.;
+                        job.bt = None;
+                        if self.shutdown || pausing {
+                            job.phase = Phase::Paused;
+                        } else {
+                            job.phase = Phase::Queued;
+                            job.message = "上传授权已撤销，已切换为仅下载模式继续".into();
+                            requeue_no_upload = Some(job.id.clone());
+                        }
                     } else {
                         if job.yielded {
                             if job.phase == Phase::Paused && !self.shutdown && !pausing {
@@ -2982,6 +3352,9 @@ impl Manager {
                             job.phase, job.bytes, job.uploaded_bytes, job.message
                         ),
                     );
+                }
+                if let Some(id) = requeue_no_upload {
+                    self.queue.push_front(id);
                 }
                 if let Some(id) = auto_seed_id {
                     self.queue.push_back(id);

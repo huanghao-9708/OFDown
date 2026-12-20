@@ -102,3 +102,9 @@ Windows 执行 `.\scripts\smoke.ps1` 做独立桌面回归，`.\scripts\package.
 - `doc/v1/` 是当前实现文档。`doc/product.md` 是最初设想，`doc/v2/` 保留早期设计方案。
 
 桌面界面使用 [Slint](https://slint.dev/)。当前为本地验收构建，未做发行签名或扩展商店发布。第三方清单见各程序包的 `THIRD-PARTY.txt`。
+
+## 许可证
+
+Copyright (C) 2026 huanghao
+
+本项目基于 [GNU General Public License v3.0](LICENSE)（SPDX: `GPL-3.0-only`）开源发布，详见根目录的 `LICENSE` 文件。

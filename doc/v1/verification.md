@@ -1,5 +1,27 @@
 # OFDown 验证报告
 
+## 00　1.10.0 评审修复与发行包复验
+
+针对 `doc/project-review-1.10.0.md` 列出的 16 项代码与交付问题完成修复，并同步补齐 `GPL-3.0-only` 许可证（`LICENSE`、`Cargo.toml`、`README.md` 及打包清单）、依赖安全升级与 Web 管理页内联 SVG favicon：
+
+- **P0 核心修复复验**：
+  - BT 上传授权撤销（问题 01）：新增实时 `upload_allowed` watch 通道与 `Db::save_progress`（`TransactionBehavior::Immediate` 事务保留库内最新 `allow_upload`）。使用新打包 `dist/OFDown-1.10.0-Windows-x64/ofdown-cli.exe` 复跑原复现脚本 `bt_ctrl2.py task global while`，三组撤权后会话均切为 `upload_enabled = false`，回环节点主动请求 16 KiB 分块收到 **0 字节**，单任务撤权后数据库 `allow_upload` 始终保持 `false` 且成品 SHA-256 校验通过；`bt_ctrl3.py interrupted` 复测撤权并强制终止进程重启后恢复为 `Paused`，`allow_upload = false`、`db = false`。
+  - HLS 续传版本校验（问题 02）：按分片记录强 ETag、长度与 SHA-256，续传时通过 `HEAD`（解析 `Content-Length` 响应头）/ 条件 `GET` 核对强 ETag；缺失可靠验证器或版本变更时停止并保留现场。原复现脚本 `hls_resume.py` 两组（无/有预期 SHA-256）均在重验第 1 片时拦截，未请求第 2 片，未发布混合成品。
+  - 浏览器回执与建任务脱节（问题 03）：自动接管仅在 SQLite 写入并返回 `taskId` 后回报 `accepted`，确认模式回报 `opened` 保留原下载，扩展端通过共享 `lease.released` 防止迟到回执取消已放行下载并增加重复投递去重。`node --test tests/browser.cjs` 15/15 通过（含确认模式、缺 `taskId`、重复投递与延迟 2.7 秒迟到回执）。
+- **Web、自动化、隐私与桌面体验**：
+  - Web 页面 CSRF 请求头修复、SQLite 有界分页历史（105 条跨页搜索与删除）、统一 `can_pause` / `pause_disabled_reason`、轮询不覆盖错误提示及内联 SVG favicon：`tests/web.rs` 6/6 通过；使用新发行包在真实无头 Microsoft Edge 中完整跑通登录 + 加入队列（HTTP 200）、无 CSRF 拒绝（HTTP 403）、暂停、继续、取消移除、退出登录，零 404 错误、零 JS 异常。
+  - 浏览器登录页 HTML 拦截与 `Referer` 加密最小化（问题 06、07）：`tests/download.rs` 21/21 通过（默认仅发送 Origin，完成后清除 `referrer_sealed`，`login.zip` 返回 `text/html` 时拒绝发布）。
+  - 自动化目录失效报错不改盘、监控目录字典序游标分批扫描、RSS 公平缓存与预编译正则、同事务原子入队、`.torrent` 标签修正为「种子附件」、规则导出 v2 脱敏及导入需重新关联（问题 10、11、12、16）：`tests/automation.rs` 4/4 通过。
+  - 桌面表头更正为「活跃节点」「已连节点」「完成比例」，动态列排序变化触发重排，已完成页非默认排序提示页内排序（问题 13）。
+- **依赖升级与安全审计（问题 08）**：
+  - 已升级并锁定：`rustls 0.23.49`、`rustls-webpki 0.103.17`、`serde_json 1.0.157`、`quinn-proto 0.11.19`、`rusqlite 0.44.0`（`libsqlite3-sys 0.41.0`）。离线 `cargo audit --no-fetch` 仅剩上游最新 `librqbit 9.1.0` 间接引入的 `ringbuf 0.4.8`（`RUSTSEC-2026-0293`），待上游发布兼容升级后跟进。
+- **回归、冒烟与发行包（问题 09）**：
+  - Rust 全量测试：`lib` 39/39、`main` 4/4、`automation` 4/4、`bridge` 3/3、`cli` 3/3、`download` 21/21、`management` 7/7、`parallel` 10/10、`protocols` 6/6、`seeding` 5/5、`torrent` 16/16、`web` 6/6 全部通过；`cargo fmt --check` 与 `cargo clippy --locked --all-features --all-targets -- -D warnings` 均零警告通过。
+  - 桌面冒烟 `scripts/smoke.ps1`：通过（对齐 17 项核心新截图清单，第 27 步恢复样例下载并等待 `OFDown-Sample.bin` 完成发布，SHA-256 校验一致）。
+  - 路线图 `tests/roadmap.cjs`（Edge）：1440–320 px 全部 6 个视口通过（修复 RFC 4180 CSV 解析对比与 `backlog.csv` 两处裸双引号转义）。
+  - 发行包 `dist/OFDown-1.10.0-Windows-x64.zip`（18,071,005 字节，29 项含 `LICENSE`）、`dist/OFDown-1.10.0-Windows-x64.msi`（14,073,856 字节，29 项）与 `dist/OFDown-1.10.0-Source.tar.gz`（11,009,865 字节，201 项含 `LICENSE`）已重建；`tests/test_archive.py --http-connections` 与 `tests/test_bt_release.py`（停发 7.504s 后恢复，SHA-256 `f1b564c9d9903f64e33d24f951f8edaa818a279faa4c72750c184b70edab15d8`）均通过。
+- **待后续独立验收项**：Windows 代码签名、干净环境 MSI 安装/升级/卸载、Chrome/Edge/Firefox 真实全局接管联调与商店发布、Linux/macOS 同版本实机验收及四平台 `SHA256SUMS.txt` 汇总。
+
 ## 00　1.9.0 可选的做种与上传
 
 在本地隔离环境中分别验证：全局做种开关及单任务上传权限默认严格关闭，默认模式下载与完成后始终 `disable_upload = true` 且未开启入站监听端口（请求独立做种显式拒绝）；在同时开启全局 `SeedingOptions` 与单任务授权的回环双实例对传测试中，实例 A 完成后自动以 `ReadOnlyFactory` / `ReadOnlyPieces` 只读句柄映射成品并在随机受控端口做种，在移除原始初始种源后由保持默认禁传策略的实例 B 仅通过实例 A 监听端口拉取全量分块并校验 SHA-256 一致，实例 A 精确触发 `1.00x`（千分比 `1000`）分享率上限自动优雅停种回到 `Phase::Done`、释放监听端口且盘上只读成品字节分毫不改；同步验证了常规/备用上传限速时段切换、启用 BT 代理强制禁用入站端口防本机真实 IP 泄漏、部分选文件任务不产生 `.seed` 缓存且禁止独立做种、磁盘成品被外部篡改长度后拒绝启动做种且不删文件、`ReadOnlyPieces::pwrite_all` 显式报错拒写、做种中断崩溃重启后安全恢复 `Phase::Done`、删除完成记录仅清理 `seeds/<id>.seed` 而保留成品，以及 `ofdown-cli seeding-config` / `download --seed` / `seed` / `stop-seed` / `allow-upload` 全链路通过；确认路由器 UPnP 映射已禁止，内置 Tracker 服务端（`XD-09.15..09.16`）与引擎底层槽位/发送缓冲/淘汰算法（`XD-04.10..04.13`、`XD-09.25..09.29`、`XD-09.36..09.37`）沿用默认并在界面明示。

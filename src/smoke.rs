@@ -246,7 +246,23 @@ pub fn start(ui: &App) {
                     ui.set_dark(false);
                     ui.invoke_execute("settings-back".into(), "".into());
                     assert_eq!(ui.get_modal(), 0);
-                    // 验证批量删除真实生效：先勾选并删除非活动任务（跳过活动）
+                    // 恢复第 4 步暂停的本地试下载，等待其完成发布并校验 SHA-256。
+                    if let Some(sample_row) = ui
+                        .get_rows()
+                        .iter()
+                        .find(|r| r.name == "OFDown-Sample.bin" && r.group == 2)
+                    {
+                        ui.invoke_execute("act".into(), sample_row.key);
+                    }
+                }
+                28 => {
+                    if !folder.join("OFDown-Sample.bin").is_file() {
+                        if start.elapsed() < Duration::from_secs(75) {
+                            return;
+                        }
+                        shot("error");
+                        panic!("样例下载未在超时内完成发布");
+                    }
                     let _ = slint::quit_event_loop();
                 }
                 _ => return,

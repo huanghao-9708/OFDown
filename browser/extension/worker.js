@@ -9,8 +9,10 @@ const menuId = "ofdown-send-link";
 const host = "org.ofdown.bridge";
 const messages = {
   accepted: "已发送，请在 OFDown 确认下载。",
-  started: "已接管并直接加入 OFDown 下载队列。",
-  busy: "OFDown 正在编辑任务，请关闭弹窗后重试。",
+  started: "已接管并加入 OFDown 下载队列。",
+  opened: "已在 OFDown 打开确认窗口，原浏览器下载已保留。",
+  rejected: "OFDown 未能建立任务，已保留浏览器原下载。",
+  busy: "OFDown 正在编辑任务或响应超时，已保留浏览器原下载。",
   invalid: "请使用不带账号密码的 HTTP(S) 直链。",
   offline: "请先打开 OFDown 桌面版，再重新发送。",
   missing: "无法连接本机组件，请按说明注册浏览器连接。",
@@ -19,6 +21,7 @@ const messages = {
 let cachedRules = null;
 const handledDownloads = new Set();
 const pendingDownloads = new Map();
+const recentAutoKeys = new Map();
 
 async function loadRules() {
   if (!webext.storage?.local || !policy) return null;
@@ -69,16 +72,16 @@ webext.runtime.onInstalled.addListener(() => {
 
 async function forward(raw, meta = null) {
   if (typeof raw !== "string" || !/^https?:\/\//i.test(raw) ||
-      /[\s\u0000-\u001f\u007f]/.test(raw) || raw.length > 16384) return "invalid";
+      /[\s\u0000-\u001f\u007f]/.test(raw) || raw.length > 16384) return { status: "invalid", taskId: null };
   let url;
   try {
     url = new URL(raw);
   } catch {
-    return "invalid";
+    return { status: "invalid", taskId: null };
   }
-  if (url.username || url.password || !url.hostname) return "invalid";
+  if (url.username || url.password || !url.hostname) return { status: "invalid", taskId: null };
   url.hash = "";
-  if (url.href.length > 16384) return "invalid";
+  if (url.href.length > 16384) return { status: "invalid", taskId: null };
   const payload = { url: url.href };
   if (meta) {
     if (meta.filename) payload.filename = meta.filename;
@@ -89,21 +92,25 @@ async function forward(raw, meta = null) {
   }
   try {
     const reply = await webext.runtime.sendNativeMessage(host, payload);
-    return Object.hasOwn(messages, reply?.status) ? reply.status : "missing";
+    const status = Object.hasOwn(messages, reply?.status) ? reply.status : "missing";
+    const taskId = typeof reply?.taskId === "string" && reply.taskId.length > 0 ? reply.taskId : null;
+    return { status, taskId };
   } catch {
-    return "missing";
+    return { status: "missing", taskId: null };
   }
 }
 
 async function sendLink(url, meta = null) {
-  const status = await forward(url, meta);
-  const message = status === "accepted" && meta?.autoStart ? messages.started : messages[status];
+  const { status, taskId } = await forward(url, meta);
+  const created = status === "accepted" && meta?.autoStart && Boolean(taskId);
+  const message = created ? messages.started : (status === "accepted" && meta?.autoStart ? messages.rejected : messages[status]);
+  const badgeOk = created || (status === "accepted" && !meta?.autoStart) || status === "opened";
   await Promise.allSettled([
     webext.action.setBadgeBackgroundColor({ color: "#141414" }),
-    webext.action.setBadgeText({ text: status === "accepted" ? "✓" : "!" }),
+    webext.action.setBadgeText({ text: badgeOk ? "✓" : "!" }),
     webext.action.setTitle({ title: message }),
   ]);
-  return { status, message };
+  return { status, taskId, message };
 }
 
 function buildMeta(item, rules) {
@@ -122,13 +129,24 @@ function buildMeta(item, rules) {
   return Object.keys(meta).length ? meta : null;
 }
 
-async function takeoverDownload(item, allowPending, deferSuggest = false) {
+function isDuplicateAuto(key) {
+  const now = Date.now();
+  for (const [k, at] of recentAutoKeys) {
+    if (now - at > 3000) recentAutoKeys.delete(k);
+  }
+  if (recentAutoKeys.has(key)) return true;
+  recentAutoKeys.set(key, now);
+  return false;
+}
+
+async function takeoverDownload(item, allowPending, deferSuggest = false, lease = null) {
   if (!webext.downloads || !policy || !item || !Number.isInteger(item.id)) return false;
   if (handledDownloads.has(item.id) || item.state === "complete" || item.state === "interrupted") {
     clearPending(item.id);
     return false;
   }
   const rules = cachedRules ?? await loadRules();
+  if (lease?.released) return false;
   if (!rules?.options?.autoCapture) {
     clearPending(item.id);
     return false;
@@ -149,20 +167,28 @@ async function takeoverDownload(item, allowPending, deferSuggest = false) {
   }
   clearPending(item.id);
   if (decision !== "eligible") return false;
-  rememberHandled(item.id);
   const targetUrl = policy.webUrl(item.finalUrl)?.href || policy.webUrl(item.url)?.href;
   if (!targetUrl) return false;
+  const meta = buildMeta(item, rules);
+  const dedupeKey = `${targetUrl}\n${meta?.filename || ""}\n${meta?.referrer || ""}`;
+  if (meta?.autoStart && isDuplicateAuto(dedupeKey)) return false;
+  rememberHandled(item.id);
   // Chromium 延迟 suggest 期间下载处于确定目标阶段，不会弹「另存为」框也不会落盘
   if (!deferSuggest) {
     try {
       await webext.downloads.pause(item.id);
     } catch { /* 部分浏览器状态不允许暂停，后续仍会安全校验 */ }
   }
-  const meta = buildMeta(item, rules);
+  if (lease?.released) return false;
   const result = await sendLink(targetUrl, meta);
-  if (result.status === "accepted") {
+  // 共享截止时间检查：若放行定时器已经触发，严禁迟到回执取消或擦除浏览器原下载。
+  if (lease?.released) return false;
+  // 只有自动接管模式明确收到 taskId（已写入桌面任务库）才允许取消原下载；确认模式保留原下载。
+  const confirmedCreated = meta?.autoStart === true && result.status === "accepted" && Boolean(result.taskId);
+  if (confirmedCreated) {
     try {
       const [latest] = await webext.downloads.search({ id: item.id });
+      if (lease?.released) return false;
       if (latest && latest.state !== "complete") {
         await webext.downloads.cancel(item.id);
         await webext.downloads.erase({ id: item.id });
@@ -175,7 +201,7 @@ async function takeoverDownload(item, allowPending, deferSuggest = false) {
   if (!deferSuggest) {
     try {
       await webext.downloads.resume(item.id);
-    } catch { /* 桌面端未接收时尽力交还浏览器继续下载 */ }
+    } catch { /* 未完成自动建任务时交还浏览器继续下载 */ }
   }
   return false;
 }
@@ -183,20 +209,21 @@ async function takeoverDownload(item, allowPending, deferSuggest = false) {
 if (webext.downloads) {
   if (webext.downloads.onDeterminingFilename) {
     webext.downloads.onDeterminingFilename.addListener((item, suggest) => {
-      let finished = false;
+      const lease = { finished: false, released: false };
       const finish = () => {
-        if (finished) return;
-        finished = true;
+        if (lease.finished) return;
+        lease.finished = true;
+        lease.released = true;
         clearTimeout(guard);
         try { suggest(); } catch { /* 下载可能已取消 */ }
       };
-      // 极端异常情况下兜底放行，避免阻塞浏览器后续下载队列
+      // 极端异常情况下兜底放行，并与异步接管共享 lease 避免迟到取消。
       const guard = setTimeout(finish, 2500);
-      takeoverDownload(item, false, true).then(
+      takeoverDownload(item, false, true, lease).then(
         cancelled => {
           clearTimeout(guard);
-          if (cancelled) {
-            finished = true;
+          if (cancelled && !lease.released) {
+            lease.finished = true;
             return;
           }
           finish();

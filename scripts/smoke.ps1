@@ -12,8 +12,28 @@ try {
     $proc = Start-Process -FilePath (Resolve-Path (Join-Path $target 'release/ofdown.exe')) -PassThru -WindowStyle Hidden -RedirectStandardError "$out/error.log"
     $null = $proc.Handle
     if (!$proc.WaitForExit(90000)) { throw "UI test timed out. Check $out" }
-    if ($null -eq $proc.ExitCode -or $proc.ExitCode -ne 0 -or !(Test-Path "$out/mixed-dark.png") -or !(Test-Path "$out/about.png") -or !(Test-Path "$out/bt-proxy.png") -or !(Test-Path "$out/bt-connections-filter.png") -or !(Test-Path "$out/diagnostics-log.png") -or !(Test-Path "$out/rss-feeds.png") -or !(Test-Path "$out/rss-rules.png") -or !(Test-Path "$out/watch-folders.png") -or !(Test-Path "$out/web-general.png") -or !(Test-Path "$out/web-security.png") -or !(Test-Path "$out/seeding-settings.png") -or (Test-Path "$out/error.png")) {
-        throw "UI test failed. Check $out"
+    $expectedShots = @(
+        'mixed-dark.png',
+        'settings-general.png',
+        'settings-download.png',
+        'settings-folders.png',
+        'settings-desktop.png',
+        'settings-proxy.png',
+        'settings-bt.png',
+        'settings-bt-queue.png',
+        'settings-seeding.png',
+        'settings-rss.png',
+        'settings-rss-rules.png',
+        'settings-watch.png',
+        'settings-web.png',
+        'settings-web-sec.png',
+        'settings-log.png',
+        'settings-about.png',
+        'settings-download-dark.png'
+    )
+    $missing = @($expectedShots | Where-Object { !(Test-Path (Join-Path $out $_)) })
+    if ($null -eq $proc.ExitCode -or $proc.ExitCode -ne 0 -or $missing.Count -gt 0 -or (Test-Path "$out/error.png")) {
+        throw "UI test failed (missing: $($missing -join ', ')). Check $out"
     }
     $stream = [IO.File]::OpenRead("$out/OFDown-Sample.bin")
     try {

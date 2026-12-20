@@ -320,8 +320,15 @@ pub enum WebControl {
 
 /// 来自 Web 管理端受控操作到管理线程的内部指令（与桌面 `Control` 共用统一状态机）。
 pub(crate) enum WebCommand {
-    Tasks { query: String, group: i32 },
-    Add { url: String, single: bool },
+    Tasks {
+        query: String,
+        group: i32,
+        page: usize,
+    },
+    Add {
+        url: String,
+        single: bool,
+    },
     Pause(String),
     Resume(String),
     Prioritize(String),
@@ -343,6 +350,7 @@ pub(crate) struct WebTaskItem {
     pub group: i32,
     pub message: String,
     pub can_pause: bool,
+    pub pause_reason: Option<&'static str>,
     pub can_resume: bool,
     pub can_prioritize: bool,
 }
@@ -352,79 +360,109 @@ pub(crate) struct WebTasksResponse {
     pub tasks: Vec<WebTaskItem>,
     pub active: usize,
     pub history_total: usize,
+    pub page: usize,
+    pub pages: usize,
 }
 
 impl WebTasksResponse {
-    pub fn from_jobs(jobs: &[crate::Job], history_total: usize, query: &str, group: i32) -> Self {
+    fn project_item(j: &crate::Job) -> WebTaskItem {
+        let g = j.phase.group();
+        let units = j.total.is_none() && j.units_total > 0;
+        let done_like = matches!(j.phase, Phase::Done | Phase::Seeding);
+        let ratio = if done_like {
+            1.0
+        } else if units {
+            j.units_done as f32 / j.units_total as f32
+        } else {
+            j.total
+                .filter(|t| *t != 0)
+                .map_or(0.0, |t| j.bytes as f32 / t as f32)
+        };
+        let percent = if done_like || j.total.is_some() || units {
+            format!("{}%", (ratio * 100.0) as i32)
+        } else {
+            "—".into()
+        };
+        let can_pause = j.can_pause();
+        let pause_reason = j.pause_disabled_reason();
+        let can_resume = j.can_resume();
+        let can_prioritize = j.phase == Phase::Queued || (j.phase == Phase::RetryWait && j.yielded);
+        WebTaskItem {
+            id: j.id.clone(),
+            name: j.name.clone(),
+            protocol: j.protocol.label(),
+            host: j.host.clone(),
+            bytes: j.bytes,
+            total: j.total,
+            ratio,
+            percent,
+            bytes_per_second: if j.phase == Phase::Seeding {
+                j.upload_rate.max(0.0) as u64
+            } else {
+                j.rate.max(0.0) as u64
+            },
+            state: j.phase.label(),
+            group: g,
+            message: logging::sanitize_message(&j.message),
+            can_pause,
+            pause_reason,
+            can_resume,
+            can_prioritize,
+        }
+    }
+
+    pub fn from_parts(
+        active_jobs: &[crate::Job],
+        done_jobs: &[crate::Job],
+        history_total: usize,
+        page: usize,
+        pages: usize,
+        query: &str,
+        group: i32,
+    ) -> Self {
         let q = query.trim().to_lowercase();
-        let active = jobs.iter().filter(|j| j.phase.group() == 1).count();
+        let active = active_jobs.iter().filter(|j| j.phase.group() == 1).count();
         let mut tasks = Vec::new();
-        for j in jobs {
-            let g = j.phase.group();
-            if group != 0 && g != group {
-                continue;
+        let mut seen = std::collections::HashSet::new();
+        if group != 4 {
+            for j in active_jobs {
+                let g = j.phase.group();
+                if g == 4 || (group != 0 && g != group) {
+                    continue;
+                }
+                if !q.is_empty()
+                    && !j.name.to_lowercase().contains(&q)
+                    && !j.host.to_lowercase().contains(&q)
+                {
+                    continue;
+                }
+                if seen.insert(j.id.as_str()) {
+                    tasks.push(Self::project_item(j));
+                }
             }
-            if !q.is_empty()
-                && !j.name.to_lowercase().contains(&q)
-                && !j.host.to_lowercase().contains(&q)
-            {
-                continue;
+        }
+        if group == 0 || group == 4 {
+            for j in done_jobs {
+                if j.phase != Phase::Done {
+                    continue;
+                }
+                if !q.is_empty()
+                    && !j.name.to_lowercase().contains(&q)
+                    && !j.host.to_lowercase().contains(&q)
+                {
+                    continue;
+                }
+                if seen.insert(j.id.as_str()) {
+                    tasks.push(Self::project_item(j));
+                }
             }
-            let units = j.total.is_none() && j.units_total > 0;
-            let done_like = matches!(j.phase, Phase::Done | Phase::Seeding);
-            let ratio = if done_like {
-                1.0
-            } else if units {
-                j.units_done as f32 / j.units_total as f32
-            } else {
-                j.total
-                    .filter(|t| *t != 0)
-                    .map_or(0.0, |t| j.bytes as f32 / t as f32)
-            };
-            let percent = if done_like || j.total.is_some() || units {
-                format!("{}%", (ratio * 100.0) as i32)
-            } else {
-                "—".into()
-            };
-            let can_pause = matches!(
-                j.phase,
-                Phase::Queued
-                    | Phase::Connecting
-                    | Phase::Running
-                    | Phase::Seeding
-                    | Phase::RetryWait
-                    | Phase::Scheduled
-            );
-            let can_resume =
-                matches!(j.phase, Phase::Paused | Phase::Problem) && !j.needs_restart();
-            let can_prioritize =
-                j.phase == Phase::Queued || (j.phase == Phase::RetryWait && j.yielded);
-            tasks.push(WebTaskItem {
-                id: j.id.clone(),
-                name: j.name.clone(),
-                protocol: j.protocol.label(),
-                host: j.host.clone(),
-                bytes: j.bytes,
-                total: j.total,
-                ratio,
-                percent,
-                bytes_per_second: if j.phase == Phase::Seeding {
-                    j.upload_rate.max(0.0) as u64
-                } else {
-                    j.rate.max(0.0) as u64
-                },
-                state: j.phase.label(),
-                group: g,
-                message: logging::sanitize_message(&j.message),
-                can_pause,
-                can_resume,
-                can_prioritize,
-            });
         }
         Self {
             tasks,
             active,
             history_total,
+            page,
+            pages,
         }
     }
 }
@@ -1105,6 +1143,7 @@ struct TasksQuery {
     query: String,
     q: String,
     group: i32,
+    page: usize,
 }
 
 fn decode_query_component(raw: &str) -> String {
@@ -1153,6 +1192,11 @@ fn parse_tasks_query(raw: Option<&str>) -> TasksQuery {
                     out.group = g;
                 }
             }
+            "page" => {
+                if let Ok(p) = val.parse::<usize>() {
+                    out.page = p;
+                }
+            }
             _ => {}
         }
     }
@@ -1174,6 +1218,7 @@ async fn list_tasks_handler(
         .call_manager(WebCommand::Tasks {
             query,
             group: q.group,
+            page: q.page,
         })
         .await
     {

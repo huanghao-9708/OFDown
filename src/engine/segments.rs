@@ -280,7 +280,9 @@ impl Reader {
             return Ok(());
         };
         let job_url = j.url()?;
-        let referrer = safe_referer(&job_url, &j.referrer);
+        let referrer = j
+            .referrer_url()
+            .and_then(|r| safe_referer(&job_url, &r, j.full_referrer));
         let source = Source {
             limits: self.limits.clone(),
             client: client.clone(),
@@ -457,6 +459,8 @@ mod tests {
                 bt_queue: None,
                 #[cfg(feature = "bt")]
                 bt_policy: None,
+                #[cfg(feature = "bt")]
+                upload_allowed: None,
                 logger: None,
                 local: Bucket::new(0),
                 global: Bucket::new(0),

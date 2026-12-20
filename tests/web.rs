@@ -897,3 +897,145 @@ fn cli_web_commands_enforces_security_and_persists_json() {
     let st2: WebStatus = serde_json::from_slice(&st2_out.stdout).unwrap();
     assert!(st2.options.enabled && st2.has_password && st2.options.port == port);
 }
+
+#[test]
+fn web_ui_preserves_csrf_header_and_serve_queries_sqlite_history_across_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    fs::create_dir_all(&root).unwrap();
+    let dl_dir = dir.path().join("dl");
+    fs::create_dir_all(&dl_dir).unwrap();
+
+    // 预置 105 条已完成历史记录（覆盖超过单页 100 条的分页与跨页搜索）
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let port = free_port();
+    let mut svc = Service::serve(root.clone()).unwrap();
+    rt.block_on(svc.web(WebControl::SetPassword("Hist#Pass99!".into())))
+        .unwrap();
+    let mut opts = WebOptions {
+        enabled: true,
+        port,
+        ..Default::default()
+    };
+    opts.csrf_protection = true;
+    rt.block_on(svc.web(WebControl::SaveProfile {
+        options: Box::new(opts),
+        new_password: None,
+    }))
+    .unwrap();
+    svc.shutdown();
+
+    let conn = rusqlite::Connection::open(root.join("tasks.sqlite3")).unwrap();
+    for i in 0..105 {
+        let mut job = ofdown::Job::create(
+            &format!("http://127.0.0.1:9/item-{i}.bin"),
+            &format!("history-file-{i:03}.bin"),
+            &dl_dir,
+            "",
+        )
+        .unwrap();
+        job.phase = Phase::Done;
+        job.completed_at = Some(1_700_000_000 + i);
+        let data = serde_json::to_string(&job).unwrap();
+        let name_key = job.name.to_lowercase();
+        conn.execute(
+            "INSERT INTO tasks(id,data,name_key,kind) VALUES(?1,?2,?3,?4)",
+            rusqlite::params![job.id, data, name_key, ofdown::category(&job.name)],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    // 使用无界面 serve 模式启动，验证 Web 历史直接查询 SQLite 而非空内存列表
+    let mut serve = Service::serve(root).unwrap();
+    let client = client_no_proxy();
+    let base = format!("http://127.0.0.1:{port}");
+    rt.block_on(async {
+        let html = client
+            .get(&base)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(
+            html.contains(r#"Object.assign({ credentials: "same-origin" }, opts, { headers })"#),
+            "Web 前端 fetch 选项合并不得覆盖 X-OFDown-CSRF 请求头"
+        );
+        let login = client
+            .post(format!("{base}/api/login"))
+            .json(&serde_json::json!({"username":"admin","password":"Hist#Pass99!"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login.status(), 200);
+        let cookie_kv = parse_cookie_kv(login.headers().get(SET_COOKIE).unwrap().to_str().unwrap());
+        let csrf = login.json::<serde_json::Value>().await.unwrap()["csrf_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let p0: serde_json::Value = client
+            .get(format!("{base}/api/tasks?group=4&page=0"))
+            .header(COOKIE, &cookie_kv)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(p0["history_total"], 105);
+        assert_eq!(p0["pages"], 2);
+        assert_eq!(p0["tasks"].as_array().unwrap().len(), 100);
+
+        let p1: serde_json::Value = client
+            .get(format!("{base}/api/tasks?group=4&page=1"))
+            .header(COOKIE, &cookie_kv)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(p1["tasks"].as_array().unwrap().len(), 5);
+
+        let found: serde_json::Value = client
+            .get(format!(
+                "{base}/api/tasks?group=4&page=0&q=history-file-001"
+            ))
+            .header(COOKIE, &cookie_kv)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(found["tasks"].as_array().unwrap().len(), 1);
+        let del_id = found["tasks"][0]["id"].as_str().unwrap().to_string();
+
+        let removed = client
+            .post(format!("{base}/api/tasks/{del_id}/remove"))
+            .header(COOKIE, &cookie_kv)
+            .header("x-ofdown-csrf", &csrf)
+            .header(ORIGIN, &base)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(removed.status(), 200);
+        let after: serde_json::Value = client
+            .get(format!("{base}/api/tasks?group=4&page=0"))
+            .header(COOKIE, &cookie_kv)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(after["history_total"], 104);
+    });
+    serve.shutdown();
+}

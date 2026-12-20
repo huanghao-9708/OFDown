@@ -23,7 +23,11 @@ fn read_request(mut input: impl Read) -> Option<Message> {
     serde_json::from_slice(&frame).ok()
 }
 
-fn run() -> &'static str {
+fn run() -> bridge::DownloadReply {
+    let reply = |status| bridge::DownloadReply {
+        status,
+        task_id: None,
+    };
     let mut args = std::env::args_os().skip(1);
     let first = args.next().unwrap_or_default();
     let manifest = std::path::Path::new(&first);
@@ -33,30 +37,35 @@ fn run() -> &'static str {
         })
         && args.next().as_deref() == Some(bridge::FIREFOX_ORIGIN.as_ref());
     if !firefox && first != bridge::ORIGIN {
-        return "invalid";
+        return reply("invalid");
     }
     let Some(message) = read_request(io::stdin().lock()) else {
-        return "invalid";
+        return reply("invalid");
     };
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     else {
-        return "offline";
+        return reply("offline");
     };
     let root = data_folder();
     runtime.block_on(async {
         match message {
-            Message::Link { url } => bridge::send(&root, &url).await,
-            Message::Probe { probe: true } => bridge::probe(&root).await,
-            Message::Probe { probe: false } => "invalid",
+            Message::Link { url } => reply(bridge::send(&root, &url).await),
+            Message::Probe { probe: true } => reply(bridge::probe(&root).await),
+            Message::Probe { probe: false } => reply("invalid"),
             Message::Download(item) => bridge::send_download(&root, &item).await,
         }
     })
 }
 
 fn main() -> io::Result<()> {
-    let response = serde_json::json!({ "status": run() }).to_string();
+    let result = run();
+    let response = if let Some(task_id) = result.task_id {
+        serde_json::json!({ "status": result.status, "taskId": task_id }).to_string()
+    } else {
+        serde_json::json!({ "status": result.status }).to_string()
+    };
     let mut out = io::stdout().lock();
     out.write_all(&(response.len() as u32).to_le_bytes())?;
     out.write_all(response.as_bytes())?;

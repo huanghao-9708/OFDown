@@ -86,6 +86,8 @@ pub(crate) struct Limits {
     pub bt_queue: Option<tokio::sync::watch::Receiver<crate::queue::BtQueueSignal>>,
     #[cfg(feature = "bt")]
     pub bt_policy: Option<crate::engine::bt::sources::BtPolicy>,
+    #[cfg(feature = "bt")]
+    pub upload_allowed: Option<tokio::sync::watch::Receiver<bool>>,
     pub logger: Option<Arc<crate::Logger>>,
 }
 impl Limits {

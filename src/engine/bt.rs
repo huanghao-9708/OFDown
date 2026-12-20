@@ -289,10 +289,24 @@ impl Transfer<'_> {
         if old_size != 0 && old_size != selected.staging_bytes {
             return Err("BT 临时文件长度变化，已停止写入".into());
         }
+        let upload_is_revoked = || {
+            stats.upload_enabled
+                && self
+                    .limits
+                    .upload_allowed
+                    .as_ref()
+                    .is_some_and(|rx| !*rx.borrow())
+        };
+        if upload_is_revoked() {
+            j.upload_revoked = true;
+            j.upload_rate = 0.;
+            j.bt = None;
+            return Ok(());
+        }
         j.total = Some(selected.output_bytes);
         j.phase = Phase::Checking;
         j.strategy = "BT · 正在复核已有分块".into();
-        self.db.save(j)?;
+        self.db.save_progress(j)?;
         (self.notify)(j);
         self.file
             .write()
@@ -337,6 +351,13 @@ impl Transfer<'_> {
         let mut cap = self.limits.peer_rate();
         let mut up_cap = self.limits.peer_upload_rate();
         loop {
+            if upload_is_revoked() {
+                let _ = session.pause(&handle).await;
+                j.upload_revoked = true;
+                j.upload_rate = 0.;
+                j.bt = None;
+                return Ok(());
+            }
             let state = handle.stats();
             if state.error.is_some() || matches!(state.state, TorrentStatsState::Error) {
                 return Err("BT 传输失败，已保留可复核的分块".into());
@@ -439,7 +460,7 @@ impl Transfer<'_> {
                         .unwrap()
                         .sync_all()
                         .map_err(io)?;
-                    self.db.save(j)?;
+                    self.db.save_progress(j)?;
                     saved = Instant::now();
                     synced_verified = j.bytes;
                     synced_received = received_now;
@@ -469,10 +490,50 @@ impl Transfer<'_> {
             (self.notify)(j);
             // Drain only until the next measurement. A whole 4 MiB piece must
             // never hold back updates or changes to the peer rate limit.
-            if unpaid > 0. {
-                let _ = timeout_at(next_tick, self.limits.charge_pending(&mut unpaid)).await;
+            if let Some(mut watch_upload) = stats
+                .upload_enabled
+                .then(|| self.limits.upload_allowed.clone())
+                .flatten()
+            {
+                if !*watch_upload.borrow() {
+                    let _ = session.pause(&handle).await;
+                    j.upload_revoked = true;
+                    j.upload_rate = 0.;
+                    j.bt = None;
+                    return Ok(());
+                }
+                if unpaid > 0. {
+                    tokio::select! {
+                        biased;
+                        _ = watch_upload.changed(), if !*watch_upload.borrow() => {
+                            let _ = session.pause(&handle).await;
+                            j.upload_revoked = true;
+                            j.upload_rate = 0.;
+                            j.bt = None;
+                            return Ok(());
+                        }
+                        _ = timeout_at(next_tick, self.limits.charge_pending(&mut unpaid)) => {}
+                    }
+                }
+                tokio::select! {
+                    biased;
+                    _ = watch_upload.changed() => {
+                        if !*watch_upload.borrow() {
+                            let _ = session.pause(&handle).await;
+                            j.upload_revoked = true;
+                            j.upload_rate = 0.;
+                            j.bt = None;
+                            return Ok(());
+                        }
+                    }
+                    _ = sleep_until(next_tick) => {}
+                }
+            } else {
+                if unpaid > 0. {
+                    let _ = timeout_at(next_tick, self.limits.charge_pending(&mut unpaid)).await;
+                }
+                sleep_until(next_tick).await;
             }
-            sleep_until(next_tick).await;
         }
     }
 }
@@ -598,7 +659,7 @@ pub(super) async fn run(
     } else {
         let f = open_part(j, true)?;
         j.file_id = Some(file_id(&f)?);
-        db.save(j)?;
+        db.save_progress(j)?;
         f
     };
     let shared = Arc::new(RwLock::new(Some(file)));
@@ -622,7 +683,7 @@ pub(super) async fn run(
     let Some(()) = result.transpose()? else {
         return Ok(());
     };
-    if j.yielded {
+    if j.yielded || j.upload_revoked {
         return Ok(());
     }
     j.phase = Phase::Checking;
@@ -639,7 +700,7 @@ pub(super) async fn run(
         .staging_digest
         .map(|digest| (selected.staging_bytes, digest));
     j.eof = true;
-    db.save(j)?;
+    db.save_progress(j)?;
     if !j.expected.is_empty() && j.expected != j.digest {
         return Err(format!("SHA-256 不匹配，未发布文件。实际值 {}", j.digest));
     }
@@ -671,7 +732,7 @@ pub(super) async fn run(
             j.archive_notice
                 .push_str(&format!("完成后种子副本未保存 · {err}"));
         }
-        db.save(j)?;
+        db.save_progress(j)?;
     }
     Ok(())
 }
@@ -847,7 +908,7 @@ pub(super) async fn seed(
         j.rate = 0.;
         j.upload_rate = 0.;
         j.message = "做种已达上限（分享率或时长阈值）".into();
-        db.save(j)?;
+        db.save_progress(j)?;
         return Ok(());
     }
 
@@ -861,7 +922,7 @@ pub(super) async fn seed(
         biased;
         _ = stop.changed() => {
             j.phase = Phase::Done;
-            db.save(j)?;
+            db.save_progress(j)?;
             return Ok(());
         }
         res = sources::seed_session(j, &raw_torrent, db, limits, policy, notify) => res?
@@ -915,7 +976,12 @@ pub(super) async fn seed(
     let mut stop_reason: Option<String> = None;
 
     loop {
-        if *stop.borrow() {
+        if *stop.borrow()
+            || limits
+                .upload_allowed
+                .as_ref()
+                .is_some_and(|rx| !*rx.borrow())
+        {
             break;
         }
         let state = handle.stats();
@@ -926,7 +992,7 @@ pub(super) async fn seed(
             j.rate = 0.;
             j.upload_rate = 0.;
             j.bt = None;
-            let _ = db.save(j);
+            let _ = db.save_progress(j);
             return Err("只读做种会话异常中止，已保留本地完成文件".into());
         }
         let new_up = limits.peer_upload_rate();
@@ -948,7 +1014,7 @@ pub(super) async fn seed(
                 j.rate = 0.;
                 j.upload_rate = 0.;
                 j.bt = None;
-                let _ = db.save(j);
+                let _ = db.save_progress(j);
                 return Err("磁盘文件校验未通过完整分块检查，已拒绝对外做种".into());
             }
             if active_started.is_none() {
@@ -960,7 +1026,7 @@ pub(super) async fn seed(
                     Some(p) => format!("BT · 做种中（端口 {p}）"),
                     None => "BT · 做种中（出站连接）".into(),
                 };
-                db.save(j)?;
+                db.save_progress(j)?;
             }
             let now_up = state.uploaded_bytes;
             if now_up > session_uploaded {
@@ -1000,16 +1066,29 @@ pub(super) async fn seed(
                 break;
             }
             if saved.elapsed() >= Duration::from_secs(5) {
-                db.save(j)?;
+                db.save_progress(j)?;
                 saved = now;
             }
         }
         notify(j);
         let tick = tokio::time::sleep(Duration::from_millis(500));
-        tokio::select! {
-            biased;
-            _ = stop.changed() => break,
-            _ = tick => {}
+        if let Some(mut watch_upload) = limits.upload_allowed.clone() {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => break,
+                _ = watch_upload.changed() => {
+                    if !*watch_upload.borrow() {
+                        break;
+                    }
+                }
+                _ = tick => {}
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => break,
+                _ = tick => {}
+            }
         }
     }
 
@@ -1038,5 +1117,5 @@ pub(super) async fn seed(
             ),
         );
     }
-    db.save(j)
+    db.save_progress(j)
 }
