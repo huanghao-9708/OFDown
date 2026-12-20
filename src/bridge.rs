@@ -21,10 +21,66 @@ pub const ORIGIN: &str = "chrome-extension://macbmhegdelidgfioppnpekccnnhgnih/";
 pub const FIREFOX_ORIGIN: &str = "ofdown@openfastdown.local";
 const MAX_PACKET: usize = 512 * 1024;
 
+/// 浏览器扩展传递的结构化下载请求（严禁包含 Cookie 或自定义请求头）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BrowserDownload {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referrer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size: Option<u64>,
+    #[serde(default)]
+    pub auto_start: bool,
+}
+
+/// 桌面端通过本机管道接收到的外部唤醒或浏览器下载请求。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Incoming {
+    Show,
+    Link(String),
+    OpenBt(String),
+    Download(BrowserDownload),
+}
+
+pub fn validate_download(item: &BrowserDownload) -> crate::Result<BrowserDownload> {
+    let url = address(&item.url)?.to_string();
+    let referrer = match item.referrer.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => Some(address(raw)?.to_string()),
+        _ => None,
+    };
+    let filename = match item.filename.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => Some(crate::valid_browser_filename(raw)?),
+        _ => None,
+    };
+    let mime = match item.mime.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => {
+            if raw.len() > 128 || raw.chars().any(char::is_control) {
+                return Err("MIME 类型无效".into());
+            }
+            Some(raw.to_owned())
+        }
+        _ => None,
+    };
+    Ok(BrowserDownload {
+        url,
+        filename,
+        referrer,
+        mime,
+        file_size: item.file_size,
+        auto_start: item.auto_start,
+    })
+}
+
 #[derive(Serialize, Deserialize)]
 enum Request {
     Show,
     Link(String),
+    Download(BrowserDownload),
     Command(Control),
     Automation(AutomationControl),
     Web(WebControl),
@@ -52,7 +108,7 @@ fn pipe_name(root: &Path) -> String {
 
 pub(crate) fn listen(
     root: &Path,
-    accept: impl Fn(String, oneshot::Sender<bool>) + Send + Sync + 'static,
+    accept: impl Fn(Incoming, oneshot::Sender<bool>) + Send + Sync + 'static,
     control: impl Fn(Control, oneshot::Sender<Answer>) + Send + Sync + 'static,
     automation: impl Fn(AutomationControl, oneshot::Sender<crate::Result<AutomationReply>>)
     + Send
@@ -159,7 +215,7 @@ async fn write<T: Serialize>(
 async fn receive(
     root: &Path,
     pipe: &mut (impl AsyncRead + AsyncWrite + Unpin),
-    accept: &(impl Fn(String, oneshot::Sender<bool>) + Sync),
+    accept: &(impl Fn(Incoming, oneshot::Sender<bool>) + Sync),
     control: &(impl Fn(Control, oneshot::Sender<Answer>) + Sync),
     automation: &(impl Fn(AutomationControl, oneshot::Sender<crate::Result<AutomationReply>>) + Sync),
     web: &(impl Fn(WebControl, oneshot::Sender<crate::Result<WebStatus>>) + Sync),
@@ -221,13 +277,31 @@ async fn receive(
         }
         Request::Link(url) if address(&url).is_err() => Response::Invalid,
         Request::OpenBt(input) if !is_bt(&input) => Response::Invalid,
+        Request::Download(item) => match validate_download(&item) {
+            Ok(clean) => {
+                let (tx, rx) = oneshot::channel();
+                accept(Incoming::Download(clean), tx);
+                if timeout(wait, rx)
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .unwrap_or(false)
+                {
+                    Response::Accepted
+                } else {
+                    Response::Busy
+                }
+            }
+            Err(_) => Response::Invalid,
+        },
         action => {
             let (tx, rx) = oneshot::channel();
-            let arg = match action {
-                Request::Link(url) | Request::OpenBt(url) => url,
-                _ => String::new(),
+            let incoming = match action {
+                Request::Link(url) => Incoming::Link(url),
+                Request::OpenBt(url) => Incoming::OpenBt(url),
+                _ => Incoming::Show,
             };
-            accept(arg, tx);
+            accept(incoming, tx);
             if timeout(wait, rx)
                 .await
                 .ok()
@@ -331,6 +405,20 @@ pub async fn send(root: &Path, input: &str) -> &'static str {
         return "invalid";
     };
     match exchange(root, Request::Link(url.into())).await {
+        Ok(Response::Accepted) => "accepted",
+        Ok(Response::Busy) => "busy",
+        Ok(Response::Invalid) => "invalid",
+        Err(e) if e.raw_os_error() == Some(231) => "busy",
+        _ => "offline",
+    }
+}
+
+/// 发送带建议文件名、来源页与自动开始标志的结构化浏览器下载请求。
+pub async fn send_download(root: &Path, item: &BrowserDownload) -> &'static str {
+    let Ok(clean) = validate_download(item) else {
+        return "invalid";
+    };
+    match exchange(root, Request::Download(clean)).await {
         Ok(Response::Accepted) => "accepted",
         Ok(Response::Busy) => "busy",
         Ok(Response::Invalid) => "invalid",

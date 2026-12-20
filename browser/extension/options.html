@@ -30,9 +30,12 @@
 </style>
 <header>
   <h1>OFDown · 接管规则</h1>
-  <p>规则用于「接管本页下载链接」。手动粘贴和右键发送仍可直接使用。</p>
+  <p>规则用于全局自动接管浏览器下载（downloads API）及「接管本页下载链接」。手动粘贴和右键发送不受规则限制，不转发 Cookie。</p>
 </header>
 <form id="rules">
+  <label><input id="autoCapture" type="checkbox"> 启用全局自动接管浏览器下载</label>
+  <label><input id="autoStart" type="checkbox"> 接管后直接加入队列开始下载（不弹窗确认）</label>
+  <small>桌面端未启动或处于繁忙状态时，扩展会自动恢复浏览器下载。</small>
   <label for="suffixes">文件后缀</label>
   <textarea id="suffixes" maxlength="2048" placeholder="zip tar.gz mp4" spellcheck="false"></textarea>
   <label><input id="download" type="checkbox"> 也匹配带 download 标记的链接</label>

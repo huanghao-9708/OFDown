@@ -458,6 +458,7 @@ struct View {
     selected: String,
     pending: Option<Pending>,
     last_guess: String,
+    pending_referrer: String,
     hide_seen: bool,
     actions: completion::Actions,
 }
@@ -735,6 +736,7 @@ impl View {
         }
     }
     fn new_form(&mut self, ui: &App, url: String) {
+        self.pending_referrer.clear();
         self.torrent.close(ui);
         self.form_folder(ui);
         source_hint(ui, &url);
@@ -745,6 +747,23 @@ impl View {
         ui.set_single(self.settings.single);
         ui.set_task_ranges("".into());
         ui.invoke_new_task();
+    }
+    fn browser_form(&mut self, ui: &App, item: ofdown::bridge::BrowserDownload) {
+        let has_ref = item.referrer.as_deref().is_some_and(|r| !r.is_empty());
+        let has_name = item.filename.as_deref().is_some_and(|n| !n.is_empty());
+        self.new_form(ui, item.url);
+        if let Some(name) = item.filename.filter(|n| !n.is_empty()) {
+            self.last_guess = name.clone();
+            ui.set_filename(name.into());
+        }
+        self.pending_referrer = item.referrer.unwrap_or_default();
+        let hint = match (has_name, has_ref) {
+            (true, true) => "来自浏览器 · 已带入文件名与来源页（未转发 Cookie）。",
+            (true, false) => "来自浏览器 · 已带入文件名（未转发 Cookie）。",
+            (false, true) => "来自浏览器 · 已带入来源页（未转发 Cookie）。",
+            (false, false) => "来自浏览器 · 请核对下载地址。未带入登录信息。",
+        };
+        ui.set_warning(hint.into());
     }
     fn form_folder(&self, ui: &App) {
         ui.set_categorize(self.settings.categorize);
@@ -1138,6 +1157,16 @@ impl View {
                         name,
                         folder,
                         expected,
+                    }
+                } else if ui.get_protocol() == "HTTP" && !self.pending_referrer.is_empty() {
+                    let referrer = std::mem::take(&mut self.pending_referrer);
+                    Command::AddBrowser {
+                        single: ui.get_single(),
+                        url,
+                        name,
+                        folder,
+                        expected,
+                        referrer,
                     }
                 } else {
                     Command::Add {
@@ -1979,11 +2008,59 @@ pub fn run() -> Result<(), String> {
             v.summary(&ui);
         }
     });
+    let browser_queue = Arc::new(Mutex::new(std::collections::VecDeque::<(
+        ofdown::bridge::BrowserDownload,
+        tokio::sync::oneshot::Sender<bool>,
+    )>::new()));
+    let exec_browser = browser_queue.clone();
     let state = view.clone();
     let weak = ui.as_weak();
     let svc = service.clone();
     ui.on_execute(move |cmd: SharedString, id: SharedString| {
         if let Some(ui) = weak.upgrade() {
+            if cmd == "browser-download" {
+                let next = exec_browser.lock().unwrap().pop_front();
+                let Some((item, reply)) = next else {
+                    return;
+                };
+                if reply.is_closed() {
+                    return;
+                }
+                if item.auto_start {
+                    let (single, folder) = {
+                        let v = state.borrow();
+                        (
+                            v.settings.single,
+                            v.recent.initial(&v.destinations).to_path_buf(),
+                        )
+                    };
+                    let name = item.filename.unwrap_or_default();
+                    let display = if name.is_empty() {
+                        suggested_name(&item.url)
+                    } else {
+                        name.clone()
+                    };
+                    svc.send(Command::AddBrowser {
+                        single,
+                        url: item.url,
+                        name,
+                        folder,
+                        expected: String::new(),
+                        referrer: item.referrer.unwrap_or_default(),
+                    });
+                    ui.set_info(format!("已从浏览器直接添加下载：{display}").into());
+                    let _ = reply.send(true);
+                } else {
+                    if ui.get_modal() != 0 || ui.get_busy() || ui.show().is_err() {
+                        let _ = reply.send(false);
+                        return;
+                    }
+                    ui.window().set_minimized(false);
+                    state.borrow_mut().browser_form(&ui, item);
+                    let _ = reply.send(ui.get_modal() == 1);
+                }
+                return;
+            }
             // Native folder pickers may pump progress events while the dialog is open.
             if cmd == "torrent" {
                 if let Some(torrent) = rfd::FileDialog::new()
@@ -2086,30 +2163,39 @@ pub fn run() -> Result<(), String> {
         }
     });
     let weak = ui.as_weak();
+    let listen_queue = browser_queue.clone();
     if service
-        .listen(move |url, reply| {
+        .listen_browser(move |incoming, reply| {
+            let listen_queue = listen_queue.clone();
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 if reply.is_closed() {
                     return;
                 }
-                if url.is_empty() {
-                    let visible = ui.show().is_ok();
-                    ui.window().set_minimized(false);
-                    let _ = reply.send(visible);
-                    return;
+                match incoming {
+                    ofdown::bridge::Incoming::Show => {
+                        let visible = ui.show().is_ok();
+                        ui.window().set_minimized(false);
+                        let _ = reply.send(visible);
+                    }
+                    ofdown::bridge::Incoming::Download(item) => {
+                        listen_queue.lock().unwrap().push_back((item, reply));
+                        ui.invoke_execute("browser-download".into(), "".into());
+                    }
+                    ofdown::bridge::Incoming::Link(url) | ofdown::bridge::Incoming::OpenBt(url) => {
+                        if ui.get_modal() != 0 || ui.get_busy() || ui.show().is_err() {
+                            let _ = reply.send(false);
+                            return;
+                        }
+                        ui.window().set_minimized(false);
+                        let cmd = if parse_source(&url).is_ok_and(|(protocol, _)| protocol.p2p()) {
+                            "system-open"
+                        } else {
+                            "browser"
+                        };
+                        ui.invoke_execute(cmd.into(), url.into());
+                        let _ = reply.send(ui.get_modal() == 1);
+                    }
                 }
-                if ui.get_modal() != 0 || ui.get_busy() || ui.show().is_err() {
-                    let _ = reply.send(false);
-                    return;
-                }
-                ui.window().set_minimized(false);
-                let cmd = if parse_source(&url).is_ok_and(|(protocol, _)| protocol.p2p()) {
-                    "system-open"
-                } else {
-                    "browser"
-                };
-                ui.invoke_execute(cmd.into(), url.into());
-                let _ = reply.send(ui.get_modal() == 1);
             });
         })
         .is_err()

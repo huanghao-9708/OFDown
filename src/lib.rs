@@ -386,6 +386,8 @@ pub struct Job {
     finish_torrent_in: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub archive_notice: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub referrer: String,
     pub host: String,
     #[serde(default)]
     pub protocol: Protocol,
@@ -490,6 +492,14 @@ pub fn address(raw: &str) -> Result<Url> {
     }
     url.set_fragment(None);
     Ok(url)
+}
+
+pub fn valid_browser_filename(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.encode_utf16().count() > 240 || !valid_name(trimmed) {
+        return Err("文件名不可用，请去掉路径、保留名或特殊字符".into());
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn valid_name(s: &str) -> bool {
@@ -670,6 +680,7 @@ impl Job {
             base_folder,
             finish_torrent_in: None,
             archive_notice: String::new(),
+            referrer: String::new(),
             phase: Phase::Queued,
             bytes: 0,
             total: None,

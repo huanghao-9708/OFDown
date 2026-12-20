@@ -212,15 +212,30 @@ fn resource_key(source: &str, r: &reqwest::Response) -> String {
         r.url().as_str()
     }))
 }
+pub(super) fn safe_referer(target_url: &str, referrer: &str) -> Option<HeaderValue> {
+    if referrer.is_empty() {
+        return None;
+    }
+    let ref_url = address(referrer).ok()?;
+    let target = Url::parse(target_url).ok()?;
+    // 禁止从 HTTPS 来源页向 HTTP 下载地址泄露 Referer
+    if ref_url.scheme() == "https" && target.scheme() == "http" {
+        return None;
+    }
+    HeaderValue::from_str(ref_url.as_str()).ok()
+}
+
 async fn open(j: &mut Job, client: &Client) -> Result<reqwest::Response> {
     let url = j.url()?;
-    let mut req = client
-        .get(if url == sample::URL {
-            sample::serve(j.bytes as usize, None)?
-        } else {
-            url
-        })
-        .header(ACCEPT_ENCODING, "identity");
+    let req_url = if url == sample::URL {
+        sample::serve(j.bytes as usize, None)?
+    } else {
+        url
+    };
+    let mut req = client.get(&req_url).header(ACCEPT_ENCODING, "identity");
+    if let Some(referer) = safe_referer(&req_url, &j.referrer) {
+        req = req.header(REFERER, referer);
+    }
     if j.bytes > 0 {
         req = req
             .header(RANGE, format!("bytes={}-", j.bytes))

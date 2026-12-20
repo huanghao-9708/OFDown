@@ -21,12 +21,13 @@ test("package IDs, least privileges and native host agree", () => {
     assert.ok(read("../src/bridge.rs").includes(origin));
   }
   for (const m of [manifest,firefox]) {
-    assert.deepEqual(m.permissions, ["contextMenus","nativeMessaging","activeTab","scripting","storage"]);
+    assert.deepEqual(m.permissions, ["contextMenus","nativeMessaging","activeTab","scripting","storage","downloads"]);
     assert.equal(m.host_permissions, undefined);
     assert.equal(m.content_scripts, undefined);
     assert.equal(m.options_ui.page, "options.html");
     assert.equal(m.version, read("../Cargo.toml").match(/^version = "(.+)"/m)[1]);
   }
+  assert.deepEqual(firefox.background.scripts, ["rules.js","worker.js"]);
 });
 
 function setup(browser, reply) {
@@ -235,4 +236,171 @@ test("HEAD filters require observed same-origin size and type, with one fallback
   assert.equal(head.length,6);
   handlers.changed({captureRules:{newValue:{excludeDomains:true,domains:"cross.example"}}},"local");
   assert.equal(click().blocked,false);
+});
+
+function setupDownloads(browser, { chromiumStyle = true, initialRules = {}, nativeReply = () => ({ status: "accepted" }), searchItem = null } = {}) {
+  const calls = [], events = {}, dlActions = [], ui = {}, storage = { captureRules: initialRules };
+  const listen = name => ({ addListener: fn => events[name] = fn });
+  const downloads = {
+    pause: async id => { dlActions.push(["pause", id]); },
+    resume: async id => { dlActions.push(["resume", id]); },
+    cancel: async id => { dlActions.push(["cancel", id]); },
+    erase: async ({ id }) => { dlActions.push(["erase", id]); },
+    search: async ({ id }) => {
+      if (typeof searchItem === "function") return searchItem(id);
+      return searchItem ? [searchItem] : [{ id, state: "in_progress" }];
+    },
+  };
+  if (chromiumStyle) {
+    downloads.onDeterminingFilename = listen("determining");
+  } else {
+    downloads.onCreated = listen("created");
+    downloads.onChanged = listen("changed");
+  }
+  const api = {
+    runtime: {
+      id: "ofdown",
+      getURL: name => "app://" + name,
+      onInstalled: listen("installed"),
+      onMessage: listen("message"),
+      sendNativeMessage: async (host, msg) => { calls.push({ host, ...msg }); return nativeReply(msg); },
+    },
+    storage: {
+      local: { get: async key => ({ [key]: storage[key] }) },
+      onChanged: listen("storageChanged"),
+    },
+    contextMenus: { create: spec => ui.spec = spec, onClicked: listen("click") },
+    action: {
+      setTitle: async ({ title }) => ui.title = title,
+      setBadgeText: async ({ text }) => ui.badge = text,
+      setBadgeBackgroundColor: async () => {},
+    },
+    downloads,
+  };
+  const ctx = vm.createContext({ [browser]: api, URL, setTimeout, clearTimeout });
+  vm.runInContext(read("extension/rules.js"), ctx);
+  vm.runInContext(read("extension/worker.js"), ctx);
+  events.installed();
+  return { ctx, ui, calls, events, dlActions, storage };
+}
+
+test("download takeover rules match metadata, filename, referrer and boundaries", () => {
+  const { ctx } = setupDownloads("chrome");
+  const policy = ctx.ofdownRules;
+  assert.equal(policy.sanitizeFilename("C:\\Users\\demo\\archive.zip"), "archive.zip");
+  assert.equal(policy.sanitizeFilename("../evil.exe"), "");
+  assert.equal(policy.sanitizeFilename("file\u0000.zip"), "");
+  const off = policy.parse({});
+  assert.equal(policy.matchDownload(off, { id: 1, url: "https://a.example/x.zip" }), "disabled");
+  const rules = policy.parse({ autoCapture: true, domains: "skip.example", minimumMiB: 2, types: "application/zip" });
+  assert.equal(policy.matchDownload(rules, {
+    id: 1, url: "https://cdn.example/dl?id=1", finalUrl: "https://cdn.example/pkg.zip",
+    filename: "C:\\Downloads\\pkg.zip", referrer: "https://app.example/dl", mime: "application/zip", totalBytes: 3 * 1048576,
+  }), "eligible");
+  assert.equal(policy.matchDownload(rules, {
+    id: 2, url: "https://cdn.example/pkg.zip", referrer: "https://sub.skip.example/", mime: "application/zip", totalBytes: 3 * 1048576,
+  }), "excluded");
+  assert.equal(policy.matchDownload(rules, {
+    id: 3, byExtensionId: "other", url: "https://cdn.example/pkg.zip", mime: "application/zip", totalBytes: 3 * 1048576,
+  }), "excluded");
+  assert.equal(policy.matchDownload(rules, {
+    id: 4, url: "https://cdn.example/pkg.zip", totalBytes: 1024, mime: "application/zip",
+  }), "unmatched");
+  assert.equal(policy.matchDownload(rules, {
+    id: 5, url: "https://cdn.example/pkg.zip", totalBytes: -1, mime: "",
+  }, true), "pending");
+  assert.equal(policy.matchDownload(rules, {
+    id: 6, url: "https://cdn.example/pkg.zip", totalBytes: -1, mime: "",
+  }, false), "unmatched");
+  const sizeOnly = policy.parse({ autoCapture: true, suffixes: "", minimumMiB: 1 });
+  assert.equal(policy.matchDownload(sizeOnly, { id: 7, url: "https://cdn.example/blob", totalBytes: 2 * 1048576 }), "eligible");
+});
+
+test("chromium onDeterminingFilename forwards metadata without cookies and cleans accepted download", async () => {
+  const { events, calls, dlActions, ui } = setupDownloads("chrome", {
+    chromiumStyle: true,
+    initialRules: { autoCapture: true, autoStart: true },
+  });
+  let suggested = false;
+  const asyncWait = events.determining({
+    id: 42,
+    state: "in_progress",
+    url: "https://origin.example/redir",
+    finalUrl: "https://cdn.example/release.zip#frag",
+    filename: "C:\\Users\\hao\\Downloads\\release.zip",
+    referrer: "https://origin.example/page#section",
+    mime: "application/zip",
+    totalBytes: 4096,
+  }, () => { suggested = true; });
+  assert.equal(asyncWait, true);
+  assert.equal(suggested, false);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(calls, [{
+    host: native.name,
+    url: "https://cdn.example/release.zip",
+    filename: "release.zip",
+    referrer: "https://origin.example/page",
+    mime: "application/zip",
+    fileSize: 4096,
+    autoStart: true,
+  }]);
+  // 已接管并取消时不得调用 suggest，避免 Chrome 弹出「另存为」对话框
+  assert.equal(suggested, false);
+  assert.deepEqual(dlActions, [["cancel", 42], ["erase", 42]]);
+  assert.equal(ui.badge, "✓");
+});
+
+test("chromium resumes browser download via suggest when desktop rejects and never erases completed files", async () => {
+  let busySuggested = false;
+  const busy = setupDownloads("chrome", {
+    chromiumStyle: true,
+    initialRules: { autoCapture: true },
+    nativeReply: () => ({ status: "offline" }),
+  });
+  assert.equal(busy.events.determining({
+    id: 7, state: "in_progress", url: "https://cdn.example/a.zip", filename: "a.zip",
+  }, () => { busySuggested = true; }), true);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(busySuggested, true);
+  assert.deepEqual(busy.dlActions, []);
+  assert.equal(busy.ui.badge, "!");
+
+  let doneSuggested = false;
+  const done = setupDownloads("chrome", {
+    chromiumStyle: true,
+    initialRules: { autoCapture: true },
+    searchItem: { id: 8, state: "complete" },
+  });
+  assert.equal(done.events.determining({
+    id: 8, state: "in_progress", url: "https://cdn.example/tiny.zip", filename: "tiny.zip",
+  }, () => { doneSuggested = true; }), true);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(doneSuggested, true);
+  assert.deepEqual(done.dlActions, []);
+});
+
+test("firefox waits on onCreated/onChanged until metadata resolves before takeover", async () => {
+  const resolved = {
+    id: 19,
+    state: "in_progress",
+    url: "https://origin.example/download",
+    finalUrl: "https://cdn.example/setup.exe",
+    filename: "/tmp/setup.exe",
+    mime: "application/octet-stream",
+    totalBytes: 5 * 1048576,
+  };
+  const { events, calls, dlActions } = setupDownloads("browser", {
+    chromiumStyle: false,
+    initialRules: { autoCapture: true, minimumMiB: 1 },
+    searchItem: () => [resolved],
+  });
+  events.created({ id: 19, state: "in_progress", url: "https://origin.example/download", filename: "", totalBytes: -1 });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(calls.length, 0);
+  events.changed({ id: 19, filename: { current: "/tmp/setup.exe" }, totalBytes: { current: 5 * 1048576 } });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "https://cdn.example/setup.exe");
+  assert.equal(calls[0].filename, "setup.exe");
+  assert.deepEqual(dlActions, [["pause", 19], ["cancel", 19], ["erase", 19]]);
 });

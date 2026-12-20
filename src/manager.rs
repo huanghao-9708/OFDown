@@ -119,6 +119,15 @@ pub enum Command {
         folder: PathBuf,
         expected: String,
     },
+    /// 来自浏览器扩展接管的 HTTP(S) 下载，支持可选 Referer（不含 Cookie）。
+    AddBrowser {
+        single: bool,
+        url: String,
+        name: String,
+        folder: PathBuf,
+        expected: String,
+        referrer: String,
+    },
     AddHttp {
         range_limit: u8,
         url: String,
@@ -744,6 +753,20 @@ impl Service {
     pub fn listen(
         &self,
         accept: impl Fn(String, tokio::sync::oneshot::Sender<bool>) + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.listen_browser(move |incoming, reply| {
+            let arg = match incoming {
+                bridge::Incoming::Show => String::new(),
+                bridge::Incoming::Link(url) | bridge::Incoming::OpenBt(url) => url,
+                bridge::Incoming::Download(item) => item.url,
+            };
+            accept(arg, reply);
+        })
+    }
+    /// 接收结构化浏览器接管请求（含建议文件名、Referer、MIME、大小与自动开始标志）。
+    pub fn listen_browser(
+        &self,
+        accept: impl Fn(bridge::Incoming, tokio::sync::oneshot::Sender<bool>) + Send + Sync + 'static,
     ) -> Result<()> {
         let _guard = self.runtime.enter();
         let tx = self.tx.clone();
@@ -2077,6 +2100,7 @@ impl Manager {
                 if matches!(
                     *task,
                     Command::Add { .. }
+                        | Command::AddBrowser { .. }
                         | Command::AddHttp { .. }
                         | Command::AddBt { .. }
                         | Command::PublicMagnet { .. }
@@ -2580,6 +2604,7 @@ impl Manager {
             }
             Event::Input(
                 command @ (Command::Add { .. }
+                | Command::AddBrowser { .. }
                 | Command::AddHttp { .. }
                 | Command::AddBt { .. }
                 | Command::PublicMagnet { .. }),
@@ -2591,48 +2616,98 @@ impl Manager {
                     Command::AddHttp { .. } => return Err("任务分段上限必须是 2–32".into()),
                     _ => 0,
                 };
-                let (single, url, name, folder, expected, public_magnet, paused, selection) =
-                    match command {
-                        Command::PublicMagnet {
-                            url,
-                            name,
-                            folder,
-                            expected,
-                        } => (false, url, name, folder, expected, true, false, None),
-                        Command::Add {
-                            single,
-                            url,
-                            name,
-                            folder,
-                            expected,
-                        } => (single, url, name, folder, expected, false, false, None),
-                        Command::AddHttp {
-                            url,
-                            name,
-                            folder,
-                            expected,
-                            ..
-                        } => (false, url, name, folder, expected, false, false, None),
-                        Command::AddBt {
-                            url,
-                            name,
-                            folder,
-                            expected,
-                            selection,
-                            public,
-                            paused,
-                        } => (
-                            false,
-                            url,
-                            name,
-                            folder,
-                            expected,
-                            public,
-                            paused,
-                            Some(selection),
-                        ),
-                        _ => unreachable!(),
-                    };
+                let (
+                    single,
+                    url,
+                    name,
+                    folder,
+                    expected,
+                    referrer,
+                    public_magnet,
+                    paused,
+                    selection,
+                ) = match command {
+                    Command::PublicMagnet {
+                        url,
+                        name,
+                        folder,
+                        expected,
+                    } => (
+                        false,
+                        url,
+                        name,
+                        folder,
+                        expected,
+                        String::new(),
+                        true,
+                        false,
+                        None,
+                    ),
+                    Command::Add {
+                        single,
+                        url,
+                        name,
+                        folder,
+                        expected,
+                    } => (
+                        single,
+                        url,
+                        name,
+                        folder,
+                        expected,
+                        String::new(),
+                        false,
+                        false,
+                        None,
+                    ),
+                    Command::AddBrowser {
+                        single,
+                        url,
+                        name,
+                        folder,
+                        expected,
+                        referrer,
+                    } => (
+                        single, url, name, folder, expected, referrer, false, false, None,
+                    ),
+                    Command::AddHttp {
+                        url,
+                        name,
+                        folder,
+                        expected,
+                        ..
+                    } => (
+                        false,
+                        url,
+                        name,
+                        folder,
+                        expected,
+                        String::new(),
+                        false,
+                        false,
+                        None,
+                    ),
+                    Command::AddBt {
+                        url,
+                        name,
+                        folder,
+                        expected,
+                        selection,
+                        public,
+                        paused,
+                    } => (
+                        false,
+                        url,
+                        name,
+                        folder,
+                        expected,
+                        String::new(),
+                        public,
+                        paused,
+                        Some(selection),
+                    ),
+                    _ => unreachable!(),
+                };
                 let mut j = Job::prepare_with_layout(
                     &url,
                     &name,
@@ -2657,6 +2732,12 @@ impl Manager {
                 j.public_magnet = public_magnet;
                 j.single = single;
                 j.range_limit = range_limit;
+                if !referrer.trim().is_empty() {
+                    if j.protocol != Protocol::Http {
+                        return Err("仅 HTTP(S) 任务支持来源页 Referer".into());
+                    }
+                    j.referrer = crate::address(&referrer)?.to_string();
+                }
                 if let Some(mut selection) = selection {
                     if !j.protocol.p2p()
                         || selection.info_hash.len() != 40

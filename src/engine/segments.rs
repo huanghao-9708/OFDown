@@ -17,6 +17,7 @@ struct Source {
     limits: Limits,
     client: Client,
     url: Arc<str>,
+    referrer: Option<HeaderValue>,
     tag: Arc<str>,
     resource: Arc<str>,
     total: u64,
@@ -39,15 +40,16 @@ impl Source {
         } else {
             self.url.to_string()
         };
-        let r = self
+        let mut req = self
             .client
             .get(url)
             .header(ACCEPT_ENCODING, "identity")
             .header(RANGE, format!("bytes={start}-{}", end - 1))
-            .header(IF_RANGE, self.tag.as_ref())
-            .send()
-            .await
-            .map_err(|_| Failure::Transient(1))?;
+            .header(IF_RANGE, self.tag.as_ref());
+        if let Some(referer) = &self.referrer {
+            req = req.header(REFERER, referer.clone());
+        }
+        let r = req.send().await.map_err(|_| Failure::Transient(1))?;
         if matches!(r.status().as_u16(), 408 | 429 | 500 | 502 | 503 | 504) {
             let delay = retry_delay(r.headers()).unwrap_or(u64::MAX);
             if delay > 15 {
@@ -277,10 +279,13 @@ impl Reader {
             j.strategy = "并发名额已满".into();
             return Ok(());
         };
+        let job_url = j.url()?;
+        let referrer = safe_referer(&job_url, &j.referrer);
         let source = Source {
             limits: self.limits.clone(),
             client: client.clone(),
-            url: j.url()?.into(),
+            url: job_url.into(),
+            referrer,
             tag: j.tag.as_deref().ok_or("缺少强验证器")?.into(),
             resource: j.resource.as_str().into(),
             total,
@@ -460,6 +465,7 @@ mod tests {
             },
             client: client("direct").unwrap(),
             url: sample::URL.into(),
+            referrer: None,
             tag: "\"ofdown-v1\"".into(),
             resource: hex(Sha256::new_with_prefix(sample::URL)).into(),
             total,

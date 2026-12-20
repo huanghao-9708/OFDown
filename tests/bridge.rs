@@ -142,3 +142,51 @@ fn desktop_acknowledges_only_after_the_dialog_accepts() {
         0
     );
 }
+
+#[test]
+fn structured_browser_download_validates_metadata_and_rejects_headers() {
+    let root = tempfile::tempdir().unwrap();
+    let db = root.path().join("db");
+    let p = db.as_path();
+    let (tx, rx) = mpsc::channel();
+    let app = Service::start(p.to_owned(), |_| {}).unwrap();
+    app.listen_browser(move |incoming, reply| {
+        let accepted = match &incoming {
+            bridge::Incoming::Download(item) => !item.url.ends_with("/busy"),
+            _ => true,
+        };
+        tx.send(incoming).unwrap();
+        let _ = reply.send(accepted);
+    })
+    .unwrap();
+    for bad in [
+        frame(r#"{"url":"https://example.org/a.zip","filename":"../evil.exe"}"#),
+        frame(r#"{"url":"https://example.org/a.zip","filename":"dir/a.zip"}"#),
+        frame(r#"{"url":"https://example.org/a.zip","referrer":"file:///C:/secret"}"#),
+        frame(r#"{"url":"https://example.org/a.zip","referrer":"https://u:p@example.org/"}"#),
+        frame(r#"{"url":"https://example.org/a.zip","cookie":"sid=123"}"#),
+        frame(r#"{"url":"https://example.org/a.zip","headers":{"Cookie":"sid=123"}}"#),
+    ] {
+        host(p, bridge::ORIGIN, &bad, "invalid");
+    }
+    assert!(rx.try_recv().is_err());
+    let payload = r#"{"url":"https://cdn.example.org/dl?id=1#frag","filename":"archive.zip","referrer":"https://example.org/list#top","mime":"application/zip","fileSize":2048,"autoStart":true}"#;
+    host(p, bridge::ORIGIN, &frame(payload), "accepted");
+    match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+        bridge::Incoming::Download(item) => {
+            assert_eq!(item.url, "https://cdn.example.org/dl?id=1");
+            assert_eq!(item.filename.as_deref(), Some("archive.zip"));
+            assert_eq!(item.referrer.as_deref(), Some("https://example.org/list"));
+            assert_eq!(item.mime.as_deref(), Some("application/zip"));
+            assert_eq!(item.file_size, Some(2048));
+            assert!(item.auto_start);
+        }
+        other => panic!("unexpected incoming: {other:?}"),
+    }
+    let busy = r#"{"url":"https://cdn.example.org/busy","filename":"busy.zip"}"#;
+    host(p, bridge::ORIGIN, &frame(busy), "busy");
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        bridge::Incoming::Download(_)
+    ));
+}

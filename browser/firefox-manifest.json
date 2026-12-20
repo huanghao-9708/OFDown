@@ -8,7 +8,8 @@
     "nativeMessaging",
     "activeTab",
     "scripting",
-    "storage"
+    "storage",
+    "downloads"
   ],
   "options_ui": { "page": "options.html", "open_in_tab": true },
   "icons": {
@@ -23,6 +24,7 @@
   },
   "background": {
     "scripts": [
+      "rules.js",
       "worker.js"
     ]
   },

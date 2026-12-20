@@ -19,8 +19,11 @@
   button { cursor:pointer; border:0; font-weight:600; color:var(--paper); background:var(--ink); }
   button:disabled { opacity:0.6; cursor:wait; }
   section { margin-top:16px; padding-top:14px; border-top:1px solid var(--line); }
-  #capture { color:var(--ink); background:var(--paper); border:1px solid var(--ink); }
-  #capture[aria-pressed="true"] { background:var(--ink);color:var(--paper); }
+  #capture, #auto-capture { color:var(--ink); background:var(--paper); border:1px solid var(--ink); }
+  #capture[aria-pressed="true"], #auto-capture[aria-pressed="true"] { background:var(--ink); color:var(--paper); }
+  .toggle-row { display:flex; align-items:center; gap:8px; margin-top:10px; color:var(--ink); font-size:13px; cursor:pointer; }
+  .toggle-row input { width:auto; height:auto; margin:0; padding:0; accent-color:var(--ink); }
+  .sub-btn { margin-top:8px; }
   small { display:block; margin-top:8px; color:var(--muted); font-size:12px; }
   #options { display:inline; width:auto; padding:0; height:auto; color:var(--ink); background:transparent; text-decoration:underline; }
   output { margin-top:12px; min-height:20px; }
@@ -34,8 +37,11 @@
 </form>
 <output aria-live="polite">确认后才开始下载。</output>
 <section>
-  <button id="capture" aria-pressed="false" type="button">接管本页下载链接</button>
-  <small>刷新后失效，按住 Shift 点击可跳过接管。<button id="options" type="button">接管规则与连接</button></small>
+  <button id="auto-capture" aria-pressed="false" type="button">开启全局自动接管下载</button>
+  <label class="toggle-row"><input id="auto-start" type="checkbox"> 接管后直接开始下载（不弹窗）</label>
+  <button id="capture" class="sub-btn" aria-pressed="false" type="button">接管本页下载链接</button>
+  <small>按规则拦截浏览器下载（不转发 Cookie）。桌面端未开启或忙时自动交还浏览器。<button id="options" type="button">接管规则与连接</button></small>
 </section>
+<script src="rules.js"></script>
 <script src="popup.js"></script>
 </html>

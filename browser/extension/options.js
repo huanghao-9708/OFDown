@@ -15,6 +15,8 @@ function show(options) {
 }
 function formRules() {
   return policy.parse({
+    autoCapture: element("autoCapture").checked,
+    autoStart: element("autoStart").checked,
     suffixes: element("suffixes").value,
     download: element("download").checked,
     excludeDomains: element("excludeDomains").checked,

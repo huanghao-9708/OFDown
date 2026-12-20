@@ -3,6 +3,8 @@ globalThis.ofdownRules = (() => {
   "use strict";
   const key = "captureRules";
   const defaults = Object.freeze({
+    autoCapture: false,
+    autoStart: false,
     suffixes: "zip 7z rar gz xz bz2 tgz tar iso msi exe dmg pkg deb rpm apk pdf epub mp4 mov mkv webm mp3 flac wav m3u8",
     download: true,
     excludeDomains: true,
@@ -15,8 +17,9 @@ globalThis.ofdownRules = (() => {
 
   function parse(raw) {
     const options = { ...defaults, ...raw };
-    const { suffixes, download, excludeDomains, domains, minimumMiB, types } = options;
+    const { autoCapture, autoStart, suffixes, download, excludeDomains, domains, minimumMiB, types } = options;
     if (![suffixes, domains, types].every(value => typeof value === "string" && value.length <= 2048) ||
+        typeof autoCapture !== "boolean" || typeof autoStart !== "boolean" ||
         typeof download !== "boolean" || typeof excludeDomains !== "boolean") {
       throw new Error("规则格式有误，文本每项最多 2048 个字符。");
     }
@@ -43,7 +46,7 @@ globalThis.ofdownRules = (() => {
       throw new Error("内容类型格式示例为 application/zip 或 video/*。");
     }
     return {
-      options: { suffixes, download, excludeDomains, domains, minimumMiB, types },
+      options: { autoCapture, autoStart, suffixes, download, excludeDomains, domains, minimumMiB, types },
       extensions, hosts, contentTypes, minimumBytes: minimumMiB * 1048576,
     };
   }
@@ -89,5 +92,65 @@ globalThis.ofdownRules = (() => {
     return true;
   }
 
-  return { key, defaults, parse, webUrl, match, matchHeaders };
+  function sanitizeFilename(raw) {
+    if (typeof raw !== "string") return "";
+    const parts = raw.replaceAll("\\", "/").split("/");
+    if (parts.includes("..")) return "";
+    const name = parts[parts.length - 1].trim();
+    if (!name || name === "." || name === ".." || name.length > 240 || /[\u0000-\u001f\u007f<>:"|?*]/.test(name)) {
+      return "";
+    }
+    if (name.endsWith(".") || name.endsWith(" ")) return "";
+    return name;
+  }
+
+  function matchDownload(rules, item, allowPending = false) {
+    if (!rules?.options?.autoCapture) return "disabled";
+    if (!item || item.byExtensionId) return "excluded";
+    const finalUrl = webUrl(item.finalUrl);
+    const originUrl = webUrl(item.url);
+    const url = finalUrl || originUrl;
+    if (!url) return "invalid";
+    const referrer = webUrl(item.referrer);
+    const excluded = candidate => {
+      const hostname = candidate?.hostname.replace(/\.$/, "");
+      return rules.hosts.some(host => hostname === host || hostname?.endsWith(`.${host}`));
+    };
+    if (rules.options.excludeDomains && (excluded(finalUrl) || excluded(originUrl) || excluded(referrer))) {
+      return "excluded";
+    }
+    const filename = sanitizeFilename(item.filename);
+    let urlName = url.pathname.slice(url.pathname.lastIndexOf("/") + 1);
+    try { urlName = decodeURIComponent(urlName); } catch { /* 保留 URL 原始拼写 */ }
+    const hasExt = candidate => {
+      const lower = candidate.toLowerCase();
+      return rules.extensions.some(suffix => lower.endsWith(`.${suffix}`));
+    };
+    const suffixMatch = hasExt(urlName) || (filename ? hasExt(filename) : false);
+    const metadataOnly = !rules.extensions.length && (rules.minimumBytes > 0 || rules.contentTypes.length > 0);
+    if (!suffixMatch && !metadataOnly) {
+      if (allowPending && !filename && !finalUrl) return "pending";
+      return "unmatched";
+    }
+    if (rules.minimumBytes > 0) {
+      const size = Number.isSafeInteger(item.totalBytes) && item.totalBytes > 0
+        ? item.totalBytes
+        : (Number.isSafeInteger(item.fileSize) && item.fileSize > 0 ? item.fileSize : 0);
+      if (!size) return allowPending ? "pending" : "unmatched";
+      if (size < rules.minimumBytes) return "unmatched";
+    }
+    if (rules.contentTypes.length > 0) {
+      const type = typeof item.mime === "string"
+        ? item.mime.split(";", 1)[0].trim().toLowerCase()
+        : "";
+      if (!type) return allowPending ? "pending" : "unmatched";
+      if (!validType.test(type) || type.includes("*")) return "unmatched";
+      const typeMatch = rules.contentTypes.some(pattern => type === pattern ||
+        (pattern.endsWith("/*") && type.startsWith(pattern.slice(0, -1))));
+      if (!typeMatch) return "unmatched";
+    }
+    return "eligible";
+  }
+
+  return { key, defaults, parse, webUrl, sanitizeFilename, match, matchHeaders, matchDownload };
 })();

@@ -8,6 +8,7 @@ use std::io::{self, Read, Write};
 enum Message {
     Link { url: String },
     Probe { probe: bool },
+    Download(bridge::BrowserDownload),
 }
 
 fn read_request(mut input: impl Read) -> Option<Message> {
@@ -49,6 +50,7 @@ fn run() -> &'static str {
             Message::Link { url } => bridge::send(&root, &url).await,
             Message::Probe { probe: true } => bridge::probe(&root).await,
             Message::Probe { probe: false } => "invalid",
+            Message::Download(item) => bridge::send_download(&root, &item).await,
         }
     })
 }
