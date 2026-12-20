@@ -544,7 +544,6 @@ fn partial_selection_tampered_payload_and_crash_recovery_stay_safe() {
 fn ofdown_cli_seeding_config_and_validation_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("cli-home");
-    fs::create_dir_all(&home).unwrap();
     let cli = env!("CARGO_BIN_EXE_ofdown-cli");
 
     let run = |args: &[&str]| {

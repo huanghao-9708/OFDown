@@ -79,6 +79,9 @@ jobs:
   audit:
     name: 依赖安全审计
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -86,5 +89,6 @@ jobs:
       - name: 运行 cargo-audit
         uses: rustsec/audit-check@v2
         with:
+          token: ${{ secrets.GITHUB_TOKEN }}
           # 上游 librqbit 9.1.0 间接引入 ringbuf 0.4.8，待上游发布兼容升级后移除忽略项
           ignore: RUSTSEC-2026-0293

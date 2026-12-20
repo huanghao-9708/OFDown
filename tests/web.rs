@@ -275,7 +275,6 @@ fn parse_cookie_kv(raw: &str) -> String {
 fn web_lifecycle_password_gate_and_port_release() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("data");
-    fs::create_dir_all(&root).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -343,7 +342,6 @@ fn web_security_headers_csrf_host_ban_and_task_control() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
     let dl_dir = dir.path().join("secret_isolation_downloads");
-    fs::create_dir_all(&root).unwrap();
     fs::create_dir_all(&dl_dir).unwrap();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -628,7 +626,6 @@ fn web_security_headers_csrf_host_ban_and_task_control() {
 fn web_bypass_trusts_kernel_peer_ip_never_spoofed_headers() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
-    fs::create_dir_all(&root).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -730,7 +727,6 @@ fn web_bypass_trusts_kernel_peer_ip_never_spoofed_headers() {
 fn web_https_pem_chain_and_secure_cookie() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
-    fs::create_dir_all(&root).unwrap();
     let (ca_pem, chain_pem, key_pem) = generate_test_ca_and_server_pem();
     let cert_path = dir.path().join("server-chain.pem");
     let key_path = dir.path().join("server-key.pem");
@@ -806,7 +802,6 @@ fn cli_web_commands_enforces_security_and_persists_json() {
     let cli = env!("CARGO_BIN_EXE_ofdown-cli");
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    fs::create_dir_all(&home).unwrap();
 
     let run = |args: &[&str], stdin_data: Option<&str>| -> std::process::Output {
         let mut cmd = Process::new(cli);
@@ -902,7 +897,6 @@ fn cli_web_commands_enforces_security_and_persists_json() {
 fn web_ui_preserves_csrf_header_and_serve_queries_sqlite_history_across_pages() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("db");
-    fs::create_dir_all(&root).unwrap();
     let dl_dir = dir.path().join("dl");
     fs::create_dir_all(&dl_dir).unwrap();
 
