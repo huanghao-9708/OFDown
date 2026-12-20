@@ -1,6 +1,6 @@
 # OFDown 验证报告
 
-## 00　1.10.0 评审修复与发行包复验
+## 00　1.10.1 补丁版：1.10.0 评审修复与发行包复验
 
 针对 `doc/project-review-1.10.0.md` 列出的 16 项代码与交付问题完成修复，并同步补齐 `GPL-3.0-only` 许可证（`LICENSE`、`Cargo.toml`、`README.md` 及打包清单）、依赖安全升级与 Web 管理页内联 SVG favicon：
 
@@ -19,7 +19,7 @@
   - Rust 全量测试：`lib` 39/39、`main` 4/4、`automation` 4/4、`bridge` 3/3、`cli` 3/3、`download` 21/21、`management` 7/7、`parallel` 10/10、`protocols` 6/6、`seeding` 5/5、`torrent` 16/16、`web` 6/6 全部通过；`cargo fmt --check` 与 `cargo clippy --locked --all-features --all-targets -- -D warnings` 均零警告通过。
   - 桌面冒烟 `scripts/smoke.ps1`：通过（对齐 17 项核心新截图清单，第 27 步恢复样例下载并等待 `OFDown-Sample.bin` 完成发布，SHA-256 校验一致）。
   - 路线图 `tests/roadmap.cjs`（Edge）：1440–320 px 全部 6 个视口通过（修复 RFC 4180 CSV 解析对比与 `backlog.csv` 两处裸双引号转义）。
-  - 发行包 `dist/OFDown-1.10.0-Windows-x64.zip`（18,071,005 字节，29 项含 `LICENSE`）、`dist/OFDown-1.10.0-Windows-x64.msi`（14,073,856 字节，29 项）与 `dist/OFDown-1.10.0-Source.tar.gz`（11,009,865 字节，201 项含 `LICENSE`）已重建；`tests/test_archive.py --http-connections` 与 `tests/test_bt_release.py`（停发 7.504s 后恢复，SHA-256 `f1b564c9d9903f64e33d24f951f8edaa818a279faa4c72750c184b70edab15d8`）均通过。
+  - 发行包 `dist/OFDown-1.10.1-Windows-x64.zip`（18,074,192 字节，29 项含 `LICENSE`，SHA-256 `9ffa8e6c0113243ad1075590e37c3f25f95d256f48cdb8d39d107505ae7d40c9`）与 `dist/OFDown-1.10.1-Windows-x64.msi`（14,077,952 字节，29 项，SHA-256 `195625246b6b6b015d0a446ecc64226992520665a4a9e4dc74865f51c35915cb`）已重建；`tests/test_archive.py --http-connections`、`tests/test_bt_release.py`（停发 7.509s 后恢复，SHA-256 `f1b564c9d9903f64e33d24f951f8edaa818a279faa4c72750c184b70edab15d8`）、`node --test tests/browser.cjs`（15/15）与 `tests/test_registration.py`（1/1）均通过。源码包散列见发行目录 `OFDown-1.10.1-SHA256SUMS.txt`。
 - **待后续独立验收项**：Windows 代码签名、干净环境 MSI 安装/升级/卸载、Chrome/Edge/Firefox 真实全局接管联调与商店发布、Linux/macOS 同版本实机验收及四平台 `SHA256SUMS.txt` 汇总。
 
 ## 00　1.9.0 可选的做种与上传
