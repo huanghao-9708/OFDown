@@ -410,3 +410,100 @@ fn http_proxy_auth_credentials_persist_encrypted_and_logs_redact_secrets() {
     assert!(!log_text.contains("s3cr3t"));
     assert!(!log_text.contains(&root.to_string_lossy().to_string()));
 }
+
+#[test]
+fn config_json_persists_explicit_defaults_syncs_saves_and_reloads_manual_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db_dir = root.join("db");
+    let edited_dl = root.join("custom-downloads");
+    fs::create_dir_all(&edited_dl).unwrap();
+
+    // 1. 首次启动自动生成含全部显式默认值的 config.json，且返回真实默认保存路径
+    let (mut app, rx) = open(root);
+    let initial = until(&rx, |_| true);
+    let cfg_path = ofdown::config::config_path(&db_dir);
+    assert!(cfg_path.is_file(), "首次启动应自动生成 config.json");
+    assert!(initial.destinations.default_folder.is_some());
+
+    let first_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert!(
+        !first_json["paths"]["default_folder"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        first_json["logging"]["folder"].as_str().unwrap(),
+        ofdown::config::default_log_folder(&db_dir).to_string_lossy()
+    );
+    assert_eq!(
+        first_json["desktop"]["close"].as_str().unwrap(),
+        "AlwaysTray"
+    );
+    assert_eq!(
+        first_json["network"]["bt_proxy_host"].as_str().unwrap(),
+        "127.0.0.1"
+    );
+
+    // 2. 通过 SaveProfile 修改设置并保存代理密码：config.json 实时同步且绝不写明文密码
+    let mut updated = Settings {
+        global_kib: 1024,
+        ..Settings::default()
+    };
+    updated.network.http_proxy_auth = true;
+    app.send(Command::SaveProfile {
+        settings: updated,
+        proxy: "http://127.0.0.1:8888".into(),
+        discovery: None,
+        destinations: Box::new(ofdown::SaveOptions {
+            default_folder: Some(edited_dl.clone()),
+            ..Default::default()
+        }),
+        credentials: Box::new(ofdown::ProxyCredentials {
+            http_username: "demo_user".into(),
+            http_password: "ultra_secret_password".into(),
+            ..Default::default()
+        }),
+        keep_http_password: false,
+        keep_bt_password: false,
+    });
+    until(&rx, |s| s.saved);
+    app.shutdown();
+
+    let saved_raw = fs::read_to_string(&cfg_path).unwrap();
+    assert!(!saved_raw.contains("ultra_secret_password"));
+    let mut manual_cfg: ofdown::config::AppConfig = serde_json::from_str(&saved_raw).unwrap();
+    assert_eq!(manual_cfg.download.global_kib, 1024);
+    assert_eq!(manual_cfg.network.proxy_mode, "manual");
+    assert_eq!(manual_cfg.network.proxy, "http://127.0.0.1:8888");
+
+    // 3. 手动编辑 config.json 后重启服务，验证新配置自动加载生效
+    manual_cfg.download.global_kib = 4096;
+    manual_cfg.download.concurrent = 6;
+    manual_cfg.desktop.close = ofdown::WindowClose::Exit;
+    manual_cfg.network.proxy_mode = "direct".into();
+    manual_cfg.network.proxy.clear();
+    manual_cfg.network.http_proxy_auth = false;
+    manual_cfg.save_atomic(&db_dir).unwrap();
+
+    let (mut app2, rx2) = open(root);
+    let reloaded = until(&rx2, |_| true);
+    assert_eq!(reloaded.settings.global_kib, 4096);
+    assert_eq!(reloaded.settings.concurrent, 6);
+    assert_eq!(reloaded.settings.desktop.close, ofdown::WindowClose::Exit);
+    assert_eq!(reloaded.proxy, "direct");
+    assert_eq!(reloaded.destinations.default_folder, Some(edited_dl));
+    app2.shutdown();
+
+    // 4. 损坏的 config.json 不应导致启动崩溃，且不覆盖用户原文件
+    let broken = "{ invalid json";
+    fs::write(&cfg_path, broken).unwrap();
+    let (mut app3, rx3) = open(root);
+    let fallback = rx3.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(fallback.error.contains("config.json"));
+    assert_eq!(fallback.settings.global_kib, 4096);
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), broken);
+    app3.shutdown();
+}

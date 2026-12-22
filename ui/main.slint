@@ -34,6 +34,7 @@ export component App inherits Window {
     in property <string> version;
     in property <string> shortcut-key: "Ctrl";
     in property <string> build-info;
+    in property <string> config-file;
     in property <bool> windows-desktop;
     in property <bool> bt-enabled;
 
@@ -1324,6 +1325,7 @@ export component App inherits Window {
 
                 version: root.version;
                 build-info: root.build-info;
+                config-file: root.config-file;
                 shortcut-key: root.shortcut-key;
                 windows-desktop: root.windows-desktop;
                 bt-enabled: root.bt-enabled;

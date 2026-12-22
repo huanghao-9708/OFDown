@@ -5,6 +5,100 @@ use crate::{
     IpFilterSet,
     discovery::{self, Dht, Discovery},
 };
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
+
+/// 全球主流公共 DHT 引导节点，显著加快无缓存冷启动与公网磁链节点发现速度。
+const DHT_BOOTSTRAP_NODES: &[&str] = &[
+    "router.bittorrent.com:6881",
+    "router.utorrent.com:6881",
+    "dht.transmissionbt.com:6881",
+    "dht.libtorrent.org:25401",
+    "dht.aelitis.com:6881",
+];
+
+static DHT_PERSIST_OWNERS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+static DHT_COPY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 协调同一数据目录下多个并行 BT 会话安全共享持久化 DHT 路由表（`dht.json`）：
+/// 同一时刻仅有一个主会话定期回写 `dht.json`，其他并行会话从热快照只读预热并自动清理副本。
+pub(super) struct DhtCacheGuard {
+    primary_root: Option<PathBuf>,
+    temp_copy: Option<PathBuf>,
+}
+
+impl DhtCacheGuard {
+    fn acquire(root: &Path) -> (Self, Option<librqbit::dht::DhtPersistenceConfig>) {
+        if !root.is_dir() {
+            return (
+                Self {
+                    primary_root: None,
+                    temp_copy: None,
+                },
+                None,
+            );
+        }
+        let key = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+        let primary_file = key.join("dht.json");
+        let mut owners = DHT_PERSIST_OWNERS
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap();
+        if owners.insert(key.clone()) {
+            return (
+                Self {
+                    primary_root: Some(key),
+                    temp_copy: None,
+                },
+                Some(librqbit::dht::DhtPersistenceConfig {
+                    dump_interval: Some(Duration::from_secs(20)),
+                    config_filename: Some(primary_file),
+                }),
+            );
+        }
+        drop(owners);
+        // 并行任务复用已有热路由表副本快速热启动，不与主写入者竞争同一临时文件。
+        if primary_file.is_file() {
+            let seq = DHT_COPY_SEQ.fetch_add(1, Ordering::Relaxed);
+            let copy_path = key.join(format!("dht-warm-{}-{seq}.json", std::process::id()));
+            if fs::copy(&primary_file, &copy_path).is_ok() {
+                return (
+                    Self {
+                        primary_root: None,
+                        temp_copy: Some(copy_path.clone()),
+                    },
+                    Some(librqbit::dht::DhtPersistenceConfig {
+                        dump_interval: Some(Duration::from_secs(3600)),
+                        config_filename: Some(copy_path),
+                    }),
+                );
+            }
+        }
+        (
+            Self {
+                primary_root: None,
+                temp_copy: None,
+            },
+            None,
+        )
+    }
+}
+
+impl Drop for DhtCacheGuard {
+    fn drop(&mut self) {
+        if let Some(root) = self.primary_root.take()
+            && let Some(owners) = DHT_PERSIST_OWNERS.get()
+            && let Ok(mut guard) = owners.lock()
+        {
+            guard.remove(&root);
+        }
+        if let Some(copy) = self.temp_copy.take() {
+            let _ = fs::remove_file(copy);
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct BtPolicy {
@@ -22,7 +116,7 @@ pub(crate) struct BtPolicy {
 impl Default for BtPolicy {
     fn default() -> Self {
         Self {
-            peer_limit: 40,
+            peer_limit: 120,
             proxy_url: None,
             blocklist_url: None,
             ip_filter: IpFilterSet::default(),
@@ -305,6 +399,7 @@ fn dht(mode: Dht, private: Option<bool>, confirmed: bool, fallback: bool) -> boo
 
 #[allow(clippy::too_many_arguments)]
 async fn session(
+    root: &Path,
     folder: &Path,
     limits: &Limits,
     dht: bool,
@@ -313,26 +408,46 @@ async fn session(
     policy: &BtPolicy,
     upload_active: bool,
     listen_port: Option<u16>,
-) -> Result<Arc<Session>> {
+) -> Result<(Arc<Session>, Option<DhtCacheGuard>)> {
     let force_proxied = policy.proxy_url.is_some();
-    let listen = if !force_proxied && upload_active {
-        listen_port.map(|port| librqbit::ListenerOptions {
-            mode: librqbit::ListenerMode::TcpOnly,
-            listen_addr: SocketAddr::from(([0, 0, 0, 0], port)),
-            // 始终禁用 UPnP 自动外网映射，端口安全策略明确留作人为控制
+    // 启用 BT 代理时强制禁用直连监听与 uTP（UDP），防止本机真实 IP 泄露；
+    // 非代理模式下启用 TCP + uTP 双协议套接字以支持 uTP 出站穿透与入站连接，始终禁用 UPnP。
+    let listen = if force_proxied {
+        None
+    } else {
+        let bind_port = if upload_active {
+            listen_port.unwrap_or(0)
+        } else {
+            0
+        };
+        Some(librqbit::ListenerOptions {
+            mode: librqbit::ListenerMode::TcpAndUtp,
+            listen_addr: SocketAddr::from(([0, 0, 0, 0], bind_port)),
             enable_upnp_port_forwarding: false,
             ..Default::default()
         })
-    } else {
-        None
     };
-    Session::new_with_opts(
+    let (dht_guard, dht_config) = if !force_proxied && dht {
+        let (guard, persistence) = DhtCacheGuard::acquire(root);
+        let cfg = DhtSessionConfig {
+            bootstrap_addrs: Some(
+                DHT_BOOTSTRAP_NODES
+                    .iter()
+                    .map(|addr| (*addr).to_owned())
+                    .collect(),
+            ),
+            // 始终由系统分配空闲 UDP 端口，避免多任务并行共享 dht.json 时发生端口冲突。
+            port: Some(0),
+            persistence,
+        };
+        (Some(guard), Some(cfg))
+    } else {
+        (None, None)
+    };
+    let created = Session::new_with_opts(
         folder.to_owned(),
         SessionOptions {
-            dht: (!force_proxied && dht).then(|| DhtSessionConfig {
-                persistence: None,
-                ..Default::default()
-            }),
+            dht: dht_config,
             disable_upload: !upload_active,
             disable_local_service_discovery: force_proxied || !local,
             persistence: None,
@@ -356,7 +471,8 @@ async fn session(
         },
     )
     .await
-    .map_err(|_| "无法初始化 BT 引擎（请检查监听端口占用、BT 代理或 IP 过滤配置）".into())
+    .map_err(|_| "无法初始化 BT 引擎（请检查监听端口占用、BT 代理或 IP 过滤配置）".to_owned())?;
+    Ok((created, dht_guard))
 }
 
 async fn update(
@@ -397,6 +513,7 @@ pub(super) struct Ready {
     pub peers: Vec<SocketAddr>,
     pub extra: Vec<String>,
     pub stats: BtStats,
+    pub _dht_guard: Option<DhtCacheGuard>,
 }
 
 pub(super) struct SeedReady {
@@ -404,6 +521,7 @@ pub(super) struct SeedReady {
     pub transfer_bytes: bytes::Bytes,
     pub extra: Vec<String>,
     pub stats: BtStats,
+    pub _dht_guard: Option<DhtCacheGuard>,
 }
 
 pub(super) async fn seed_session(
@@ -447,7 +565,8 @@ pub(super) async fn seed_session(
     } else {
         bytes::Bytes::from(raw_torrent.to_vec())
     };
-    let client = session(
+    let (client, dht_guard) = session(
+        db.root(),
         &j.folder,
         limits,
         use_dht,
@@ -458,7 +577,11 @@ pub(super) async fn seed_session(
         policy.listen_port,
     )
     .await?;
-    let actual_port = client.listen_addr().map(|a| a.port());
+    let actual_port = if policy.listen_port.is_some() {
+        client.listen_addr().map(|a| a.port())
+    } else {
+        None
+    };
     if let Some(port) = actual_port {
         j.last_listen_port = Some(port);
     }
@@ -480,6 +603,7 @@ pub(super) async fn seed_session(
         transfer_bytes,
         extra,
         stats,
+        _dht_guard: dht_guard,
     })
 }
 
@@ -543,8 +667,16 @@ pub(super) async fn resolve(
     }
     .into();
     notify(j);
-    let mut client = session(
-        &j.folder, limits, use_dht, local, &initial, policy, false, None,
+    let (mut client, mut dht_guard) = session(
+        db.root(),
+        &j.folder,
+        limits,
+        use_dht,
+        local,
+        &initial,
+        policy,
+        false,
+        None,
     )
     .await?;
     // A cancelled metadata request has no storage handles to flush.
@@ -570,10 +702,13 @@ pub(super) async fn resolve(
     let upload_now = policy.upload_enabled
         && j.allow_upload
         && limits.upload_allowed.as_ref().is_none_or(|rx| *rx.borrow());
+    let mut rebuilt = false;
     if actual_dht != use_dht || actual_local != local || upload_now {
         // 确定隐私标记后按策略切换正式传输会话（默认禁用上传，仅明确授权时开启边下边传与可选监听）
         drop(guard);
-        client = session(
+        drop(dht_guard);
+        let (next_client, next_dht_guard) = session(
+            db.root(),
             &j.folder,
             limits,
             actual_dht,
@@ -584,6 +719,9 @@ pub(super) async fn resolve(
             upload_now.then_some(policy.listen_port).flatten(),
         )
         .await?;
+        client = next_client;
+        dht_guard = next_dht_guard;
+        rebuilt = true;
     } else {
         guard.disarm();
     }
@@ -592,7 +730,7 @@ pub(super) async fn resolve(
     }
     peers.sort_unstable();
     peers.dedup();
-    let extra = if is_private || confirmed {
+    let extra = if is_private || (confirmed && !rebuilt) {
         Vec::new()
     } else {
         filter_extras(&p, &source.trackers, policy).await
@@ -613,7 +751,11 @@ pub(super) async fn resolve(
     } else {
         list.torrent_bytes.clone()
     };
-    let actual_port = client.listen_addr().map(|a| a.port());
+    let actual_port = if upload_now && policy.listen_port.is_some() {
+        client.listen_addr().map(|a| a.port())
+    } else {
+        None
+    };
     if let Some(port) = actual_port {
         j.last_listen_port = Some(port);
     }
@@ -622,7 +764,11 @@ pub(super) async fn resolve(
         dht: client.get_dht().is_some(),
         local_discovery: actual_local,
         original_trackers: kept_original.len() as u32,
-        extra_trackers: (initial.len() + extra.len()) as u32,
+        extra_trackers: if rebuilt {
+            extra.len() as u32
+        } else {
+            (initial.len() + extra.len()) as u32
+        },
         update_failed: !is_private && p.subscribe && p.update_failed(),
         proxied,
         upload_enabled: upload_now,
@@ -637,6 +783,7 @@ pub(super) async fn resolve(
         peers,
         extra,
         stats,
+        _dht_guard: dht_guard,
     })
 }
 
@@ -708,7 +855,10 @@ pub(super) async fn preview(root: &Path, source: Source, public: bool) -> Result
         upload_allowed: None,
         logger: None,
     };
-    let client = session(&folder, &limits, dht, local, &extra, &policy, false, None).await?;
+    let (client, _dht_guard) = session(
+        root, &folder, &limits, dht, local, &extra, &policy, false, None,
+    )
+    .await?;
     let _cancel = client.cancellation_token().clone().drop_guard();
     let list = metadata(&client, add, &source.peers, &folder).await?;
     if public && list.info.info().private {
@@ -775,5 +925,33 @@ mod tests {
         };
         assert!(!policy.allows_tracker("udp://tracker.example:6969/a").await);
         assert!(policy.allows_tracker("https://ok.example/announce").await);
+    }
+
+    #[test]
+    fn dht_cache_guard_prevents_concurrent_write_collision_and_cleans_warm_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let primary_path = root.join("dht.json");
+        fs::write(&primary_path, b"{}").unwrap();
+
+        let (g1, p1) = DhtCacheGuard::acquire(root);
+        let p1_path = p1.unwrap().config_filename.unwrap();
+        assert_eq!(p1_path, std::path::absolute(&primary_path).unwrap());
+
+        let (g2, p2) = DhtCacheGuard::acquire(root);
+        let p2_path = p2.unwrap().config_filename.unwrap();
+        assert_ne!(p2_path, p1_path);
+        assert!(p2_path.is_file());
+
+        drop(g2);
+        assert!(!p2_path.exists());
+        drop(g1);
+
+        // 主租约释放后，新会话可重新获得 dht.json 的持久化写权
+        let (_g3, p3) = DhtCacheGuard::acquire(root);
+        assert_eq!(
+            p3.unwrap().config_filename.unwrap(),
+            std::path::absolute(&primary_path).unwrap()
+        );
     }
 }

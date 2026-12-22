@@ -98,14 +98,18 @@ impl RecentFolders {
     }
 }
 
-pub(super) fn load(ui: &App, settings: DesktopOptions, paths: &SaveOptions) {
+pub(super) fn load(ui: &App, root: &Path, settings: DesktopOptions, paths: &SaveOptions) {
     let display = |p: &Option<PathBuf>| -> SharedString {
         p.as_ref()
             .map(|dir| dir.to_string_lossy().into_owned())
             .unwrap_or_default()
             .into()
     };
-    ui.set_default_folder(display(&paths.default_folder));
+    let default_folder = paths
+        .default_folder
+        .clone()
+        .unwrap_or_else(|| ofdown::config::default_download_folder(root));
+    ui.set_default_folder(default_folder.to_string_lossy().as_ref().into());
     ui.set_torrent_add_folder(display(&paths.torrent_on_add));
     ui.set_torrent_done_folder(display(&paths.torrent_on_finish));
     ui.set_archive_group(paths.category_group.clone().into());
@@ -125,11 +129,14 @@ pub(super) fn load(ui: &App, settings: DesktopOptions, paths: &SaveOptions) {
 
 pub(super) fn read(
     ui: &App,
+    root: &Path,
     previous: &SaveOptions,
 ) -> ofdown::Result<(DesktopOptions, SaveOptions)> {
     let read_path = |raw: SharedString| (!raw.trim().is_empty()).then(|| PathBuf::from(raw.trim()));
+    let default_folder = read_path(ui.get_default_folder())
+        .or_else(|| Some(ofdown::config::default_download_folder(root)));
     let paths = SaveOptions {
-        default_folder: read_path(ui.get_default_folder()),
+        default_folder,
         category_group: ui.get_archive_group().trim().into(),
         torrent_on_add: read_path(ui.get_torrent_add_folder()),
         torrent_on_finish: read_path(ui.get_torrent_done_folder()),

@@ -462,6 +462,8 @@ struct View {
     pending_mime: String,
     pending_file_size: Option<u64>,
     hide_seen: bool,
+    hidden_in_tray: bool,
+    bootstrapped_trackers: bool,
     actions: completion::Actions,
 }
 impl View {
@@ -738,8 +740,71 @@ impl View {
         ui.set_confirm_label(label.into());
         ui.set_modal(2);
     }
-    fn request_exit(&mut self, ui: &App) {
+    fn should_hide_to_tray(&self) -> bool {
+        cfg!(windows)
+            && (self.settings.desktop.close == WindowClose::AlwaysTray
+                || (self.settings.desktop.close == WindowClose::ActiveTray && self.active()))
+    }
+    fn needs_tray(&self, active: bool, has_finished: bool) -> bool {
+        self.hidden_in_tray
+            || self.settings.desktop.tray_always
+            || self.settings.desktop.close == WindowClose::AlwaysTray
+            || has_finished
+            || active
+    }
+    fn restore_window(&mut self, ui: &App, tray: &TrayState) -> bool {
+        let visible = ui.show().is_ok();
+        if visible {
+            self.hidden_in_tray = false;
+            ui.window().set_minimized(false);
+            focus_main_window(tray.icon());
+            tray.sync(ui, self.needs_tray(self.active(), false));
+        }
+        visible
+    }
+    /// 统一处理自定义关闭按钮与系统关闭请求；返回 true 表示由调用方隐藏主窗口。
+    fn close_window(&mut self, ui: &App, tray: &TrayState) -> bool {
+        let modal = ui.get_modal();
+        // 先关闭新建/批量/确认等临时模态弹窗，避免误操作丢弃输入；主界面与设置页直接执行关闭策略。
+        if modal != 0 && modal != 3 {
+            if !ui.get_busy() {
+                ui.set_modal(0);
+            }
+            return false;
+        }
+        if modal == 3 && ui.get_busy() {
+            return false;
+        }
+        if self.should_hide_to_tray() && tray.ensure(ui).is_some() {
+            if self.hide_seen || !self.settings.desktop.tray_hint {
+                self.hidden_in_tray = true;
+                return true;
+            }
+            let active = self.active();
+            let body = if active {
+                "下载将在后台继续。点击托盘中的 OFDown 图标可重新打开窗口。"
+            } else {
+                "OFDown 将在系统托盘中后台运行。点击托盘中的 OFDown 图标可重新打开窗口。"
+            };
+            self.ask(
+                ui,
+                Pending::Hide,
+                "转到系统托盘？",
+                body.into(),
+                if active {
+                    "后台下载"
+                } else {
+                    "转入托盘"
+                },
+            );
+            return false;
+        }
+        self.request_exit(ui, tray);
+        false
+    }
+    fn request_exit(&mut self, ui: &App, tray: &TrayState) {
         if self.active() {
+            let _ = self.restore_window(ui, tray);
             let n = self
                 .jobs
                 .iter()
@@ -843,6 +908,7 @@ impl View {
         match cmd {
             "feed-edit" => self.discovery.edit(ui),
             "feed-refresh" => self.discovery.refresh(ui, service),
+            "feed-use-default" => self.discovery.use_default(ui, service),
             #[cfg(windows)]
             "system-status" | "login-enable" | "login-disable" | "associate-enable"
             | "associate-disable" | "default-apps" => {
@@ -922,9 +988,15 @@ impl View {
                 ui.set_speed_limit(self.settings.global_kib.to_string().into());
                 ui.set_retries(self.settings.retries.to_string().into());
                 transfer_settings::load(ui, &self.settings);
-                preferences::load(ui, self.settings.desktop, &self.destinations);
-                advanced_settings::load(ui, self);
+                preferences::load(ui, root, self.settings.desktop, &self.destinations);
+                advanced_settings::load(ui, root, self);
                 seeding_settings::load(ui, &self.settings.seeding);
+                ui.set_config_file(
+                    ofdown::config::config_path(root)
+                        .to_string_lossy()
+                        .as_ref()
+                        .into(),
+                );
                 #[cfg(windows)]
                 windows_integration::action(ui, "system-status");
                 ui.set_single(self.settings.single);
@@ -961,13 +1033,14 @@ impl View {
                             return;
                         }
                     };
-                    let (desktop, destinations) = match preferences::read(ui, &self.destinations) {
-                        Ok(values) => values,
-                        Err(e) => {
-                            ui.set_warning(e.into());
-                            return;
-                        }
-                    };
+                    let (desktop, destinations) =
+                        match preferences::read(ui, root, &self.destinations) {
+                            Ok(values) => values,
+                            Err(e) => {
+                                ui.set_warning(e.into());
+                                return;
+                            }
+                        };
                     let proxy = match ui.get_proxy_mode() {
                         0 => String::new(),
                         1 => "direct".into(),
@@ -982,7 +1055,7 @@ impl View {
                         }
                     };
                     let (network, credentials, logging, keep_http_password, keep_bt_password) =
-                        match advanced_settings::read(ui, self, &proxy) {
+                        match advanced_settings::read(ui, root, self, &proxy) {
                             Ok(values) => values,
                             Err(e) => {
                                 ui.set_warning(e.into());
@@ -1505,12 +1578,32 @@ impl View {
                 );
             }
             "theme" => {
-                let _ = fs::write(
-                    root.join("theme"),
-                    if ui.get_dark() { "dark" } else { "light" },
+                if let Err(err) = ofdown::config::write_dark_theme(root, ui.get_dark()) {
+                    ui.set_warning(err.into());
+                }
+            }
+            "config-reveal" => {
+                let target = ofdown::config::config_path(root);
+                if let Err(err) = completion::reveal(&target) {
+                    ui.set_warning(err.into());
+                }
+            }
+            "config-copy-path" => {
+                let text = ofdown::config::config_path(root)
+                    .to_string_lossy()
+                    .into_owned();
+                let copied = arboard::Clipboard::new()
+                    .and_then(|mut cb| cb.set_text(text))
+                    .is_ok();
+                ui.set_warning(
+                    if copied {
+                        "已复制配置文件路径"
+                    } else {
+                        "无法写入剪贴板"
+                    }
+                    .into(),
                 );
             }
-            "exit" => self.request_exit(ui),
             "double-click" => {
                 let Some(job) = self.jobs.iter().find(|j| j.id == id) else {
                     return;
@@ -1558,6 +1651,7 @@ impl View {
                     }
                     Some(Pending::Hide) => {
                         self.hide_seen = true;
+                        self.hidden_in_tray = true;
                         let _ = ui.hide();
                     }
                     None => {}
@@ -1697,6 +1791,104 @@ fn batch_hint(text: &str) -> String {
         ),
     }
 }
+#[cfg(windows)]
+type NativeTrayIcon = TrayIcon;
+#[cfg(unix)]
+type NativeTrayIcon = completion::TrayIcon;
+
+/// 管理系统托盘图标的延迟创建与动态显隐，确保隐藏到后台后始终可恢复。
+#[derive(Default)]
+struct TrayState(std::cell::OnceCell<Option<NativeTrayIcon>>);
+
+impl TrayState {
+    fn ensure(&self, ui: &App) -> Option<&NativeTrayIcon> {
+        let icon = self.0.get_or_init(|| tray(ui)).as_ref()?;
+        #[cfg(windows)]
+        let _ = icon.set_visible(true);
+        Some(icon)
+    }
+
+    fn sync(&self, ui: &App, visible: bool) -> Option<&NativeTrayIcon> {
+        if visible {
+            return self.ensure(ui);
+        }
+        #[cfg(windows)]
+        if let Some(icon) = self.0.get().and_then(Option::as_ref) {
+            let _ = icon.set_visible(false);
+        }
+        None
+    }
+
+    fn icon(&self) -> Option<&NativeTrayIcon> {
+        self.0.get().and_then(Option::as_ref)
+    }
+}
+
+/// 在 Windows 上将已显示或刚恢复的主窗口还原并提到前台激活。
+#[cfg(windows)]
+fn focus_main_window(tray_icon: Option<&TrayIcon>) {
+    use windows_sys::{
+        Win32::{
+            Foundation::{HWND, LPARAM},
+            UI::WindowsAndMessaging::{
+                EnumWindows, GW_OWNER, GetWindow, GetWindowTextW, GetWindowThreadProcessId,
+                IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+            },
+        },
+        core::BOOL,
+    };
+
+    struct Search {
+        pid: u32,
+        skip: HWND,
+        found: HWND,
+    }
+
+    unsafe extern "system" fn inspect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: lparam 在 EnumWindows 同步返回前始终指向有效的栈上 Search 实例。
+        let search = unsafe { &mut *(lparam as *mut Search) };
+        if hwnd == search.skip {
+            return 1;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid != search.pid {
+            return 1;
+        }
+        if !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null() {
+            return 1;
+        }
+        let mut title = [0u16; 64];
+        let len = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) };
+        if len > 0 && String::from_utf16_lossy(&title[..len as usize]).starts_with("OFDown") {
+            search.found = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    let mut search = Search {
+        pid: std::process::id(),
+        skip: tray_icon
+            .map(TrayIcon::window_handle)
+            .unwrap_or(std::ptr::null_mut()),
+        found: std::ptr::null_mut(),
+    };
+    // SAFETY: 回调与栈上 search 在本次同步枚举调用期间有效。
+    unsafe {
+        EnumWindows(Some(inspect), std::ptr::from_mut(&mut search) as LPARAM);
+        if !search.found.is_null() {
+            if IsIconic(search.found) != 0 {
+                ShowWindow(search.found, SW_RESTORE);
+            }
+            SetForegroundWindow(search.found);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn focus_main_window(_tray_icon: Option<&NativeTrayIcon>) {}
+
 #[cfg(unix)]
 fn tray(_: &App) -> Option<completion::TrayIcon> {
     None
@@ -1729,10 +1921,10 @@ fn tray(ui: &App) -> Option<TrayIcon> {
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
         let quit = e.id == exit_id;
         let _ = weak.upgrade_in_event_loop(move |ui| {
-            let _ = ui.show();
-            ui.window().set_minimized(false);
             if quit {
                 ui.invoke_execute("exit".into(), "".into());
+            } else {
+                ui.invoke_execute("tray-show".into(), "".into());
             }
         });
     }));
@@ -1744,11 +1936,13 @@ fn tray(ui: &App) -> Option<TrayIcon> {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
+            } | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
             }
         ) {
             let _ = weak.upgrade_in_event_loop(|ui| {
-                let _ = ui.show();
-                ui.window().set_minimized(false);
+                ui.invoke_execute("tray-show".into(), "".into());
             });
         }
     }));
@@ -1851,7 +2045,13 @@ pub fn run() -> Result<(), String> {
     ui.set_folder(folder.to_string_lossy().as_ref().into());
     ui.set_disk(dir_space(folder).into());
     recent.show(&ui);
-    ui.set_dark(fs::read_to_string(root.join("theme")).as_deref().ok() == Some("dark"));
+    ui.set_config_file(
+        ofdown::config::config_path(&root)
+            .to_string_lossy()
+            .as_ref()
+            .into(),
+    );
+    ui.set_dark(ofdown::config::read_dark_theme(&root));
     ui.set_info(format!("{shortcut} + N   新建下载      ·      {shortcut} + V   粘贴链接").into());
     ui.on_destination_preview(|base, name, group| {
         let guess = suggested_name(&name);
@@ -1869,20 +2069,25 @@ pub fn run() -> Result<(), String> {
             .as_ref()
             .into()
     });
-    // A window opened just to inspect history does not need a tray menu.
-    // Once created it must stay alive even after the last hidden job finishes.
-    let tray_icon = Rc::new(std::cell::OnceCell::new());
-    let close_tray = tray_icon.clone();
-    let close_tray_btn = tray_icon.clone();
-    // Only start hidden if the user explicitly requested it and there is
-    // already a native menu through which the window can be restored.
+    let tray_state = Rc::new(TrayState::default());
+    let close_tray = tray_state.clone();
+    let exec_tray = tray_state.clone();
+    // 仅在显式要求托盘启动且系统托盘图标创建成功时隐藏主窗口，避免启动后无法恢复。
     let start_in_tray = cfg!(windows)
         && args.first().is_some_and(|arg| arg == "--tray")
-        && tray_icon.get_or_init(|| tray(&ui)).is_some();
+        && tray_state.ensure(&ui).is_some();
+    // 默认常驻托盘或配置了关闭转托盘时，启动即在系统托盘（隐藏的图标区）展示图标。
+    if cfg!(windows)
+        && !start_in_tray
+        && (initial.desktop.tray_always || initial.desktop.close == WindowClose::AlwaysTray)
+    {
+        let _ = tray_state.ensure(&ui);
+    }
     let view = Rc::new(RefCell::new(View {
         settings: initial.clone(),
         destinations,
         recent,
+        hidden_in_tray: start_in_tray,
         ..View::default()
     }));
     ui.set_rows(ModelRc::from(view.borrow().rows.clone()));
@@ -1912,6 +2117,33 @@ pub fn run() -> Result<(), String> {
             v.has_bt_password = snap.has_bt_password;
             v.ip_filter_count = snap.ip_filter_count;
             v.history = snap.history;
+            if !v.bootstrapped_trackers {
+                v.bootstrapped_trackers = true;
+                #[cfg(feature = "bt")]
+                {
+                    let is_smoke =
+                        cfg!(feature = "smoke") && std::env::var_os("OFDOWN_SMOKE_DIR").is_some();
+                    if !is_smoke
+                        && let Ok(mut disc) = history_service.discovery()
+                        && disc.feed.is_empty()
+                        && !disc.subscribe
+                        && disc.manual.is_empty()
+                        && disc.dht != ofdown::discovery::Dht::Off
+                    {
+                        disc.dht = ofdown::discovery::Dht::Public;
+                        disc.local = true;
+                        disc.subscribe = true;
+                        disc.feed = ofdown::discovery::DEFAULT_TRACKER_FEED.into();
+                        if let Ok(valid) = disc.validated() {
+                            history_service.send(Command::Options(
+                                v.settings.clone(),
+                                v.proxy.clone(),
+                                Box::new(valid),
+                            ));
+                        }
+                    }
+                }
+            }
             if let Some(auto) = &snap.automation {
                 v.automation.apply_snapshot(&ui, auto);
             }
@@ -1934,13 +2166,8 @@ pub fn run() -> Result<(), String> {
             if !snap.error.is_empty() {
                 v.reloading_filter = false;
             }
-            if v.settings.desktop.tray_always
-                || v.settings.desktop.close == WindowClose::AlwaysTray
-                || snap.finished.is_some()
-                || snap.jobs.iter().any(|j| j.phase.group() == 1)
-            {
-                tray_icon.get_or_init(|| tray(&ui));
-            }
+            let has_active = snap.jobs.iter().any(|j| j.phase.group() == 1);
+            let icon = tray_state.sync(&ui, v.needs_tray(has_active, snap.finished.is_some()));
             let dl_sleep = snap.settings.desktop.prevent_sleep
                 && snap.jobs.iter().any(|j| {
                     !j.is_seeding_task()
@@ -1959,7 +2186,6 @@ pub fn run() -> Result<(), String> {
             if !v.awake.update(prevent_sleep) && snap.saved {
                 ui.set_info("系统未授予防休眠请求".into());
             }
-            let icon = tray_icon.get().and_then(Option::as_ref);
             if snap.saved
                 && (ui.get_modal() == 5
                     || (ui.get_modal() == 3 && !matches!(ui.get_section(), 13 | 14)))
@@ -2012,7 +2238,11 @@ pub fn run() -> Result<(), String> {
                 ui.set_info(
                     if ui.get_scheduled() {
                         "任务已加入计划，请保持 OFDown 运行"
-                    } else if icon.is_some() && v.settings.desktop.close != WindowClose::Exit {
+                    } else if icon.is_some() && v.settings.desktop.close == WindowClose::AlwaysTray
+                    {
+                        "关闭窗口将隐藏到系统托盘并在后台运行"
+                    } else if icon.is_some() && v.settings.desktop.close == WindowClose::ActiveTray
+                    {
                         "关闭窗口可将进行中的任务转入托盘"
                     } else {
                         "退出前会保存可恢复的进度"
@@ -2108,12 +2338,16 @@ pub fn run() -> Result<(), String> {
                         }
                     });
                 } else {
-                    if ui.get_modal() != 0 || ui.get_busy() || ui.show().is_err() {
+                    if ui.get_modal() != 0 || ui.get_busy() {
                         let _ = reply.send(ofdown::bridge::BrowserAck::Busy);
                         return;
                     }
-                    ui.window().set_minimized(false);
-                    state.borrow_mut().browser_form(&ui, item);
+                    let mut v = state.borrow_mut();
+                    if !v.restore_window(&ui, &exec_tray) {
+                        let _ = reply.send(ofdown::bridge::BrowserAck::Busy);
+                        return;
+                    }
+                    v.browser_form(&ui, item);
                     // 确认模式仅打开了弹窗，尚未建立任务；回报 Opened 让扩展保留浏览器原下载。
                     let _ = reply.send(if ui.get_modal() == 1 {
                         ofdown::bridge::BrowserAck::Opened
@@ -2155,15 +2389,15 @@ pub fn run() -> Result<(), String> {
                 return;
             }
             if cmd == "browse-log" {
-                let start = if ui.get_log_folder().is_empty() {
-                    ui.get_folder()
+                let candidate = ui.get_log_folder();
+                let start = if !candidate.is_empty() && Path::new(candidate.as_str()).is_dir() {
+                    PathBuf::from(candidate.as_str())
+                } else if root.is_dir() {
+                    root.clone()
                 } else {
-                    ui.get_log_folder()
+                    PathBuf::from(ui.get_folder().as_str())
                 };
-                if let Some(dir) = rfd::FileDialog::new()
-                    .set_directory(start.as_str())
-                    .pick_folder()
-                {
+                if let Some(dir) = rfd::FileDialog::new().set_directory(start).pick_folder() {
                     ui.set_log_folder(dir.to_string_lossy().as_ref().into());
                 }
                 return;
@@ -2194,30 +2428,17 @@ pub fn run() -> Result<(), String> {
                 }
                 return;
             }
+            if cmd == "tray-show" {
+                let _ = state.borrow_mut().restore_window(&ui, &exec_tray);
+                return;
+            }
+            if cmd == "exit" {
+                state.borrow_mut().request_exit(&ui, &exec_tray);
+                return;
+            }
             if cmd == "win-close" {
-                let mut v = state.borrow_mut();
-                if ui.get_modal() != 0 {
-                    if !ui.get_busy() {
-                        ui.set_modal(0);
-                    }
-                } else if cfg!(windows)
-                    && (v.settings.desktop.close == WindowClose::AlwaysTray
-                        || (v.settings.desktop.close == WindowClose::ActiveTray && v.active()))
-                    && close_tray_btn.get_or_init(|| tray(&ui)).is_some()
-                {
-                    if v.hide_seen || !v.settings.desktop.tray_hint {
-                        let _ = ui.hide();
-                    } else {
-                        v.ask(
-                            &ui,
-                            Pending::Hide,
-                            "转到系统托盘？",
-                            "下载将在后台继续。点击托盘中的 OFDown 图标可重新打开窗口。".into(),
-                            "后台下载",
-                        );
-                    }
-                } else {
-                    v.request_exit(&ui);
+                if state.borrow_mut().close_window(&ui, &exec_tray) {
+                    let _ = ui.hide();
                 }
                 return;
             }
@@ -2237,7 +2458,9 @@ pub fn run() -> Result<(), String> {
                     match incoming {
                         ofdown::bridge::Incoming::Show => {
                             let visible = ui.show().is_ok();
-                            ui.window().set_minimized(false);
+                            if visible {
+                                ui.invoke_execute("tray-show".into(), "".into());
+                            }
                             let _ = reply.send(visible);
                         }
                         ofdown::bridge::Incoming::Download(_) => {
@@ -2249,7 +2472,7 @@ pub fn run() -> Result<(), String> {
                                 let _ = reply.send(false);
                                 return;
                             }
-                            ui.window().set_minimized(false);
+                            ui.invoke_execute("tray-show".into(), "".into());
                             let cmd =
                                 if parse_source(&url).is_ok_and(|(protocol, _)| protocol.p2p()) {
                                     "system-open"
@@ -2287,30 +2510,10 @@ pub fn run() -> Result<(), String> {
     }
     let weak = ui.as_weak();
     ui.window().on_close_requested(move || {
-        if let Some(ui) = weak.upgrade() {
-            let mut v = view.borrow_mut();
-            if ui.get_modal() != 0 {
-                if !ui.get_busy() {
-                    ui.set_modal(0);
-                }
-            } else if cfg!(windows)
-                && (v.settings.desktop.close == WindowClose::AlwaysTray
-                    || (v.settings.desktop.close == WindowClose::ActiveTray && v.active()))
-                && close_tray.get_or_init(|| tray(&ui)).is_some()
-            {
-                if v.hide_seen || !v.settings.desktop.tray_hint {
-                    return slint::CloseRequestResponse::HideWindow;
-                }
-                v.ask(
-                    &ui,
-                    Pending::Hide,
-                    "转到系统托盘？",
-                    "下载将在后台继续。点击托盘中的 OFDown 图标可重新打开窗口。".into(),
-                    "后台下载",
-                );
-            } else {
-                v.request_exit(&ui)
-            }
+        if let Some(ui) = weak.upgrade()
+            && view.borrow_mut().close_window(&ui, &close_tray)
+        {
+            return slint::CloseRequestResponse::HideWindow;
         }
         slint::CloseRequestResponse::KeepWindowShown
     });

@@ -177,7 +177,14 @@ def exercise(folder, previous=None, csv_file=None):
     exe = program(folder)
     with tempfile.TemporaryDirectory(prefix="ofdown-bt-") as temp, Swarm(previous is None) as peer:
         d = Path(temp)
-        options = dict(cwd=d, env={**os.environ, "OFDOWN_HOME": str(d / "data")},
+        data_dir = d / "data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        # 1.11.0 默认开启公开 DHT 与 LPD；本离线回环回归显式写入 config.json 关闭辅助发现。
+        (data_dir / "config.json").write_text(
+            json.dumps({"discovery": {"dht": "Off", "local_peers": False, "subscribe": False, "feed": ""}}),
+            encoding="utf-8",
+        )
+        options = dict(cwd=d, env={**os.environ, "OFDOWN_HOME": str(data_dir)},
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if os.name == "nt":
             options["creationflags"] = subprocess.CREATE_NO_WINDOW

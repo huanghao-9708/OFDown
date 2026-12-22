@@ -77,8 +77,8 @@ fn seed_archive_preserves_existing_files_and_reuses_identical_copy() {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WindowClose {
-    #[default]
     ActiveTray,
+    #[default]
     AlwaysTray,
     Exit,
 }
@@ -102,13 +102,36 @@ impl Default for DesktopOptions {
             active_double_pause: false,
             done_double_reveal: false,
             start_minimized: false,
-            close: WindowClose::ActiveTray,
-            tray_always: false,
-            tray_hint: true,
+            close: WindowClose::AlwaysTray,
+            tray_always: true,
+            tray_hint: false,
             prevent_sleep: false,
             recent_folders: 8,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_options_default_to_close_to_tray_and_preserve_legacy_json() {
+    let defaults = DesktopOptions::default();
+    assert_eq!(defaults.close, WindowClose::AlwaysTray);
+    assert!(defaults.tray_always);
+    assert!(!defaults.tray_hint);
+
+    // 兼容旧版本已显式保存的配置值
+    let legacy: DesktopOptions = serde_json::from_str(
+        r#"{"close":"ActiveTray","tray_always":false,"tray_hint":true,"recent_folders":6}"#,
+    )
+    .unwrap();
+    assert_eq!(legacy.close, WindowClose::ActiveTray);
+    assert!(!legacy.tray_always);
+    assert!(legacy.tray_hint);
+    assert_eq!(legacy.recent_folders, 6);
+
+    // 旧版空设置对象反序列化后应自动启用新的默认托盘行为
+    let upgraded: DesktopOptions = serde_json::from_str("{}").unwrap();
+    assert_eq!(upgraded, defaults);
 }
 
 #[cfg(feature = "bt")]

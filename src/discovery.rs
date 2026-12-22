@@ -8,6 +8,8 @@ const MAX_BODY: usize = 256 * 1024;
 const MAX_MANUAL: usize = 32;
 const MAX_ONLINE: usize = 128;
 const MAX_URL: usize = 2048;
+/// 默认推荐的公网高质量在线 Tracker 列表（HTTPS 直连，仅用于公开 BT 任务，私有种子始终禁用）。
+pub const DEFAULT_TRACKER_FEED: &str = "https://cf.trackerslist.com/best.txt";
 #[cfg(feature = "bt")]
 const DAY: i64 = 86_400_000;
 #[cfg(feature = "bt")]
@@ -15,16 +17,17 @@ const BACKOFF: i64 = 900_000;
 #[cfg(feature = "bt")]
 const LEASE: i64 = 10_000;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Dht {
-    /// Preserve the original fallback for sources without usable trackers or peers.
-    #[default]
+    /// 仅在缺少可用原始 Tracker 与直连节点时启用 DHT。
     Auto,
+    /// 对所有公开任务始终启用 DHT（私有种子仍强制禁用）。
+    #[default]
     Public,
     Off,
 }
 
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Discovery {
     pub dht: Dht,
@@ -33,6 +36,19 @@ pub struct Discovery {
     pub subscribe: bool,
     pub feed: String,
     cache: Cache,
+}
+
+impl Default for Discovery {
+    fn default() -> Self {
+        Self {
+            dht: Dht::Public,
+            local: true,
+            manual: Vec::new(),
+            subscribe: false,
+            feed: String::new(),
+            cache: Cache::default(),
+        }
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +161,13 @@ fn parse_list(text: &str, source: Option<&Url>) -> Result<Vec<String>> {
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
             continue;
         }
+        // 在线公共列表中常附带浏览器 WebTorrent 专用的 ws/wss 地址，桌面端解析在线列表时自动忽略。
+        if source.is_some()
+            && (line.len() >= 5 && line[..5].eq_ignore_ascii_case("ws://")
+                || line.len() >= 6 && line[..6].eq_ignore_ascii_case("wss://"))
+        {
+            continue;
+        }
         let Some(url) = tracker(line) else {
             return Err(format!(
                 "第 {} 行无效，请使用 HTTP、HTTPS 或带端口的 UDP 地址",
@@ -217,12 +240,15 @@ impl Discovery {
         self = self.validated()?;
         let url = subscription(&self.feed)?;
         let started = chrono::Utc::now().timestamp_millis();
-        let client = reqwest::Client::builder()
-            .no_proxy()
+        let builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(8))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| "无法初始化列表请求")?;
+            .redirect(reqwest::redirect::Policy::none());
+        let builder = if local_host(&url) {
+            builder.no_proxy()
+        } else {
+            builder
+        };
+        let client = builder.build().map_err(|_| "无法初始化列表请求")?;
         let mut response = client
             .get(url.clone())
             .send()
@@ -370,6 +396,18 @@ mod tests {
             assert!(parse_list(data, Some(&remote)).is_err(), "{data}");
         }
         assert!(parse_list("udp://tracker.example.org:6969/announce", Some(&remote)).is_ok());
+        // 在线公共列表应自动跳过浏览器 WebTorrent 的 wss:// 行，保留其余有效条目
+        assert_eq!(
+            parse_list(
+                "https://tracker.example.org/announce\nwss://tracker.openwebtorrent.com:443/announce\nudp://tracker.example.org:6969/announce\n",
+                Some(&remote),
+            )
+            .unwrap(),
+            [
+                "https://tracker.example.org/announce",
+                "udp://tracker.example.org:6969/announce"
+            ]
+        );
         let local = subscription("http://127.0.0.1:80/list").unwrap();
         assert!(parse_list("http://127.0.0.1:50100/announce", Some(&local)).is_ok());
     }

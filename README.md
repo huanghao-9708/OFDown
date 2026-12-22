@@ -1,4 +1,4 @@
-# OFDown 1.10.1
+# OFDown 1.11.0
 
 原生、多协议、黑白两色的下载管理器。用同一份本地任务库管理 HTTP(S)、匿名 FTP、HLS 点播、BT v1 种子和磁力链接，并支持默认关闭的 RSS 订阅与监控自动化、受控本地 Web 管理界面、可选的只读显式 BT 做种与上传，以及 Chrome / Edge / Firefox 浏览器插件全局下载接管。可以只打开桌面窗口，也可以通过命令行、Web 管理或已有的 SSH 连接操作。
 
@@ -10,8 +10,8 @@
 
 ## 直接运行
 
-- **Windows x64**　工作区已打包时可直接打开 `dist\OFDown-1.10.1-Windows-x64\OFDown.exe`。也可解压 `OFDown-1.10.1-Windows-x64.zip` 后启动，或选择按用户安装的 MSI。需要托盘启动时使用 `.\OFDown.exe --tray`。下载目标请选择本地 NTFS 盘。
-- **Linux x64**　本仓库含 `sh scripts/package-unix.sh` 打包脚本；1.10.1 尚需在 Linux 宿主环境独立编译生成 `OFDown-1.10.1-Linux-x64.tar.gz`（需中文字体、Fontconfig 和图形桌面）或 `--cli-only` 静态 musl 命令行包。
+- **Windows x64**　工作区已打包时可直接打开 `dist\OFDown-1.11.0-Windows-x64\OFDown.exe`。也可解压 `OFDown-1.11.0-Windows-x64.zip` 后启动，或选择按用户安装的 MSI。需要托盘启动时使用 `.\OFDown.exe --tray`。下载目标请选择本地 NTFS 盘。
+- **Linux x64**　本仓库含 `sh scripts/package-unix.sh` 打包脚本；1.11.0 尚需在 Linux 宿主环境独立编译生成 `OFDown-1.11.0-Linux-x64.tar.gz`（需中文字体、Fontconfig 和图形桌面）或 `--cli-only` 静态 musl 命令行包。
 - **macOS**　目前提供源代码和本机打包脚本。Apple Silicon 目标已通过交叉编译检查，尚未完成 macOS 实机链接和运行验收。
 
 第一次打开可按左下角「本地试下载」，选择可写目录，开始后试试暂停和继续。示例只使用本机回环网络。完成的文件为 16 MiB，SHA-256 应为 `341aacac661ccb210720bedaa9ead5d668fe5ea41a73532fc147c71e34040df1`。
@@ -26,9 +26,9 @@
 | 慢 BT 让位 | 「设置 → 下载 → BT 队列」可开启。取数停滞且有其他任务能接手时，会保存进度并释放并发位置 |
 | 备用限速 | 「设置 → 下载 → 备用限速」可使用常规速度、固定备用速度或按每天的本地时段切换 |
 | 种子选文件 | 单条 BT 任务提交前可浏览目录、按名称或后缀筛选、全选、反选和清空。选择「仅添加」可稍后开始 |
-| 补充来源 | 在[BT 与磁力](doc/demo/bt-settings.png)设置 DHT、局域网发现与手工 Tracker。可选择[在线列表](doc/demo/bt-subscription.png)。旧磁链暂停后可单独确认「提前找源」 |
-| 文件归档 | 可设固定默认目录、最近目录和分类父文件夹。按任务保存本地种子的添加时或完成后副本 |
-| 桌面行为 | 可设置双击动作和启动最小化。Windows 支持可撤销的登录启动、默认应用候选、托盘和下载防休眠 |
+| 补充来源 | 在[BT 与磁力](doc/demo/bt-settings.png)设置 DHT（默认「公开任务」并持久化路由表）、局域网发现（默认开启）与手工 Tracker。内置推荐在线列表（`cf.trackerslist.com/best.txt`）一键填入与自动引导，支持 TCP + μTP 双协议穿透（开启 BT 代理自动禁 UDP/DHT/LPD 防泄漏） |
+| 文件归档 | 可设固定默认目录（显式展示并在 `config.json` 同步）、最近目录和分类父文件夹。按任务保存本地种子的添加时或完成后副本 |
+| 桌面行为 | 默认关闭窗口缩入系统托盘后台运行，最小化保留任务栏图标；支持单击/双击托盘唤醒置顶、双击任务操作与启动最小化。全部非敏感设置显式保存在 `config.json`，支持在「设置 → 通用与外观」一键打开位置。Windows 支持可撤销的登录启动、默认应用候选与防休眠 |
 | 搜索和筛选 | Ctrl+K 按名称搜索，组合状态、类别和排序。已完成历史分页显示 |
 | 校验与恢复 | 可填写可信 SHA-256。校验失败保留现场。已有同名文件自动避让。移除完成记录保留文件 |
 | 浏览器接管 | 在 Chrome、Edge、Firefox 中启用[浏览器连接](browser/README.md)，支持右键发送、手动粘贴以及全局 `downloads` 自动无弹窗接管（传递建议文件名、来源页 `Referer`、MIME 与大小，不转发 Cookie；可选弹窗确认或直接加入队列下载） |
@@ -86,7 +86,7 @@ Windows 执行 `.\scripts\smoke.ps1` 做独立桌面回归，`.\scripts\package.
 
 要复核本机平台的发行包，可用 `python -B tests/test_archive.py 压缩包路径`。脚本会在独立临时目录检查文件清单，用本地样例验证中文路径、重名避让、摘要与重启后状态。加 `--http-connections` 可验证单任务分段上限。跨平台检查文件时加 `--check-only`。
 
-通过 `python -B tests/test_bt_release.py dist/OFDown-1.10.1-Windows-x64` 可离线复现节点停发、恢复和成品校验。加上 `--previous dist/OFDown-1.8.0-Windows-x64` 可复测跨版本暂停续传。通过 `python -B scripts/perf_io.py dist/OFDown-1.10.1-Windows-x64 --rounds 3` 与 `benchmark.py` 可复现 I/O 吞吐与桌面资源占用测量。脚本只使用临时任务库，Linux 同样传入已解压的对应目录。
+通过 `python -B tests/test_bt_release.py dist/OFDown-1.11.0-Windows-x64` 可离线复现节点停发、恢复和成品校验。加上 `--previous dist/OFDown-1.8.0-Windows-x64` 可复测跨版本暂停续传。通过 `python -B scripts/perf_io.py dist/OFDown-1.11.0-Windows-x64 --rounds 3` 与 `benchmark.py` 可复现 I/O 吞吐与桌面资源占用测量。脚本只使用临时任务库，Linux 同样传入已解压的对应目录。
 
 离线手册已经包含截图，阅读时无需联网或安装前端依赖。重新生成时可在 Node.js 22.15+ 环境准备 `marked@18.4.1` 后运行 `node scripts/review.cjs`。安装 `playwright-core` 并指定 `OFDOWN_BROWSER` 为 Chromium 系浏览器路径后可运行 `node tests/review.cjs` 进行离线检查。
 

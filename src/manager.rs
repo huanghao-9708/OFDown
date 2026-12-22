@@ -256,7 +256,7 @@ impl Service {
             .map_err(io)?;
         lock.try_lock()
             .map_err(|_| "OFDown 已经在运行，请查看任务栏或托盘")?;
-        let db = Db::open(&root)?;
+        let mut db = Db::open(&root)?;
         let mut jobs = db.load()?;
         let (history, done) = if matches!(delivery, Delivery::Headless | Delivery::Serve) {
             (History::default(), Vec::new())
@@ -265,14 +265,96 @@ impl Service {
         };
         jobs.extend(done);
         jobs.sort_unstable_by_key(|j| std::cmp::Reverse(j.order));
-        let settings = db.settings()?;
-        let destinations = Arc::new(db.destinations()?);
-        let initial_destinations = destinations.clone();
-        let proxy = db.proxy()?;
+        let mut settings = db.settings()?;
+        let mut destinations_raw = db.destinations()?;
+        let mut proxy = db.proxy()?;
         let credentials = db.credentials()?;
-        let automation = db.automation_profile()?;
+        let discovery = db.discovery()?;
+        let mut automation = db.automation_profile()?;
         let mut automation_state = db.automation_state()?;
-        let web_profile = db.web_profile()?;
+        let mut web_profile = db.web_profile()?;
+        let mut startup_config_err = String::new();
+        match crate::config::AppConfig::load(&root) {
+            Ok(Some(file_cfg)) => {
+                let theme_dark = file_cfg.appearance.theme.eq_ignore_ascii_case("dark");
+                match file_cfg.apply_to_state(
+                    &root,
+                    &settings,
+                    &destinations_raw,
+                    &discovery,
+                    &automation,
+                    &web_profile,
+                    &credentials,
+                ) {
+                    Ok(resolved) => {
+                        let changed = resolved.settings != settings
+                            || resolved.destinations != destinations_raw
+                            || resolved.proxy != proxy
+                            || resolved.discovery != discovery;
+                        if changed {
+                            let _ = db.configure_all_options(
+                                resolved.settings.clone(),
+                                &resolved.proxy,
+                                Some(resolved.discovery.clone()),
+                                Some(&resolved.destinations),
+                                None,
+                            );
+                        }
+                        if resolved.automation != automation {
+                            let _ = db.save_automation_profile(&resolved.automation);
+                        }
+                        if resolved.web_profile != web_profile {
+                            let _ = db.save_web_profile(&resolved.web_profile);
+                        }
+                        settings = resolved.settings;
+                        destinations_raw = resolved.destinations;
+                        proxy = resolved.proxy;
+                        automation = resolved.automation;
+                        web_profile = resolved.web_profile;
+                        let canonical = crate::config::AppConfig::from_state(
+                            &root,
+                            &settings,
+                            &destinations_raw,
+                            &proxy,
+                            &resolved.discovery,
+                            &automation,
+                            &web_profile.options,
+                            theme_dark,
+                        );
+                        if canonical != file_cfg {
+                            let _ = canonical.save_atomic(&root);
+                        }
+                    }
+                    Err(err) => {
+                        startup_config_err =
+                            format!("读取 config.json 失败，已沿用上次有效设置：{err}");
+                    }
+                }
+            }
+            Ok(None) => {
+                if destinations_raw.default_folder.is_none() {
+                    destinations_raw.default_folder =
+                        Some(crate::config::default_download_folder(&root));
+                }
+                let theme_dark = crate::config::read_dark_theme(&root);
+                let initial_cfg = crate::config::AppConfig::from_state(
+                    &root,
+                    &settings,
+                    &destinations_raw,
+                    &proxy,
+                    &discovery,
+                    &automation,
+                    &web_profile.options,
+                    theme_dark,
+                );
+                let _ = initial_cfg.save_atomic(&root);
+            }
+            Err(err) => {
+                startup_config_err = format!("读取 config.json 失败，已沿用上次有效设置：{err}");
+            }
+        }
+        let destinations = Arc::new(destinations_raw);
+        let initial_destinations = destinations.clone();
         let active_feed_ids: std::collections::HashSet<&str> =
             automation.rss.feeds.iter().map(|f| f.id.as_str()).collect();
         automation_state.prune_missing_feeds(&active_feed_ids);
@@ -314,6 +396,12 @@ impl Service {
                     (None, IpFilterSet::default(), err)
                 }
             };
+        let startup_err = match (startup_config_err.is_empty(), startup_filter_err.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => startup_config_err,
+            (true, false) => startup_filter_err,
+            (false, false) => format!("{startup_config_err}；{startup_filter_err}"),
+        };
         logger.record("SERVICE", None, "任务管理器已启动");
         // An idle window, a history query and a future schedule don't need
         // an HTTP connection pool or the platform's TLS/proxy initialization.
@@ -401,7 +489,7 @@ impl Service {
                     ip_filter_count: state.ip_filter.len(),
                     saved: false,
                     jobs: state.jobs.clone(),
-                    error: startup_filter_err,
+                    error: startup_err,
                     created: None,
                     finished: None,
                 });
@@ -1642,6 +1730,7 @@ impl Manager {
         updated.seeding = opts;
         self.db.configure(updated.clone(), &self.proxy)?;
         self.settings = updated;
+        self.sync_config_file();
         self.reconcile_seeding()?;
         self.logger.record(
             "SEED",
@@ -1730,9 +1819,27 @@ impl Manager {
             .min()
     }
     fn default_fallback_folder(&self) -> PathBuf {
-        dirs::download_dir()
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| self.db.root().to_path_buf())
+        crate::config::default_download_folder(self.db.root())
+    }
+    /// 将当前全部非敏感有效设置原子同步到 `<数据目录>/config.json`，始终输出完整显式值。
+    fn sync_config_file(&self) {
+        let root = self.db.root();
+        let discovery = self.db.discovery().unwrap_or_default();
+        let theme_dark = crate::config::read_dark_theme(root);
+        let cfg = crate::config::AppConfig::from_state(
+            root,
+            &self.settings,
+            &self.destinations,
+            &self.proxy,
+            &discovery,
+            &self.automation,
+            &self.web_profile.options,
+            theme_dark,
+        );
+        if let Err(err) = cfg.save_atomic(root) {
+            self.logger
+                .record("SETTINGS", None, &format!("写入 config.json 失败: {err}"));
+        }
     }
     fn active_bt_hashes(&self) -> std::collections::HashSet<String> {
         self.jobs
@@ -2150,6 +2257,7 @@ impl Manager {
             }
         }
         self.web_profile = next;
+        self.sync_config_file();
         self.web_error.clear();
         if self.web_profile.options.enabled
             && !self.shutdown
@@ -2622,6 +2730,7 @@ impl Manager {
                 let rss_turned_on = !self.automation.rss.enabled && validated.rss.enabled;
                 let watch_turned_on = !self.automation.watch.enabled && validated.watch.enabled;
                 self.automation = validated;
+                self.sync_config_file();
                 self.rss_next_poll = if self.automation.rss.enabled {
                     if rss_turned_on {
                         Some(Instant::now() + Duration::from_secs(1))
@@ -2719,6 +2828,7 @@ impl Manager {
                 self.db.configure(settings.clone(), &self.proxy)?;
                 self.logger.reconfigure(settings.logging.clone());
                 self.settings = settings;
+                self.sync_config_file();
                 self.extra.change(self.settings.range_limit);
                 self.client = None;
                 self.reconcile_seeding()?;
@@ -2826,6 +2936,7 @@ impl Manager {
                 if let Some(paths) = destinations {
                     self.destinations = Arc::new(paths);
                 }
+                self.sync_config_file();
                 self.extra.change(self.settings.range_limit);
                 self.reconcile_seeding()?;
                 self.logger.record(
@@ -2882,6 +2993,12 @@ impl Manager {
                         },
                     )?;
                     j.single = single;
+                    if j.protocol.p2p()
+                        && self.settings.seeding.enabled
+                        && self.settings.seeding.allow_while_downloading
+                    {
+                        j.allow_upload = true;
+                    }
                     j.schedule(start_at);
                     self.prepare_archive(&mut j);
                     jobs.push(j);
@@ -3086,6 +3203,12 @@ impl Manager {
                 j.public_magnet = public_magnet;
                 j.single = single;
                 j.range_limit = range_limit;
+                if j.protocol.p2p()
+                    && self.settings.seeding.enabled
+                    && self.settings.seeding.allow_while_downloading
+                {
+                    j.allow_upload = true;
+                }
                 j.expected_mime = expected_mime.trim().to_owned();
                 j.expected_size = expected_size.filter(|&n| n > 0);
                 if !referrer.trim().is_empty() {

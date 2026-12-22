@@ -1,5 +1,20 @@
 # OFDown 验证报告
 
+## 00　1.11.0：托盘常驻、显式配置文件与 BT 节点发现升级
+
+在 `1.10.1` 基线及 `Cargo.lock` 安全依赖升级（提交 `6f6abca`）之上，完成三项核心体验与引擎升级：
+
+- **默认关闭窗口缩入系统托盘后台运行**：`WindowClose` 默认改为 `AlwaysTray`，`DesktopOptions` 默认更新为 `tray_always: true`、`tray_hint: false`（兼容保留旧库显式配置）；最小化保留任务栏图标，关闭隐藏主窗口并驻留系统托盘，单击/双击托盘图标及二次启动自动还原并置顶前台（`SetForegroundWindow`），右键「保存进度并退出」无活动任务时直接静默退出；新增 `TrayState` 动态同步图标显隐。
+- **统一显式配置文件 `config.json` 与默认值展示**：新增 `src/config.rs`，在用户数据目录（支持 `OFDOWN_HOME`）原子维护格式化 `config.json`，完整显式输出全部 12 个分组的默认值（含系统下载目录、`<数据目录>\logs`、`bt_proxy_host: "127.0.0.1"`、可读限速时段等）；代理密码、Web 密码哈希及含查询令牌的订阅/Tracker 地址仍仅加密存库；启动时自动校验并合并手动修改，损坏文件不覆写并安全回退；「设置 → 通用与外观」新增配置文件路径卡片与「打开位置」「复制路径」入口，默认保存目录与日志目录在设置界面显式回显。
+- **BT 节点发现与引擎穿透升级（第一档 + 第二档）**：默认 DHT 策略升至 `Dht::Public`（公开任务始终启用，私有种子与 BT 代理下仍强制禁用）、LPD 默认开启，单任务/全局连接预算默认放宽至 `120` / `500`；在线公共列表自动跳过 `ws://` / `wss://` 条目并支持跟随系统代理，预置 `https://cf.trackerslist.com/best.txt`（桌面端无自定义源时自动引导启用，「设置 → BT 与磁力」新增「推荐列表」按钮）；修复公开磁链重建会话时可能丢失额外 Tracker 的问题；启用全局做种与「允许边下边传」后新加 BT/磁力任务自动参与互助上传；内置 5 个全球公共 DHT 引导节点，通过 `DhtCacheGuard` 安全持久化共享 `dht.json` 实现热启动；非代理模式下统一开启 **TCP + μTP** 双协议穿透（代理模式下继续强制禁 UDP/DHT/LPD 防泄漏）。
+- **回归与产物校验**：
+  - `cargo fmt --check`、全特性与仅 BT CLI 双配置 `cargo clippy --locked --release --all-targets -- -D warnings` 均零警告通过。
+  - `node --test tests/browser.cjs`（15/15）、`python -B tests/test_registration.py`（1/1）、`python -B scripts/roadmap.py --check`（258 条）全部通过。
+  - 功能代码阶段全量 `--release` 测试：`lib` 43/43、`main` 4/4、`automation` 4/4、`bridge` 3/3、`cli` 3/3、`download` 21/21、`management` 8/8（含新增 `config_json_persists_explicit_defaults_syncs_saves_and_reloads_manual_edits`）、`parallel` 10/10、`protocols` 6/6、`seeding` 5/5、`torrent` 16/16、`web` 6/6 全部通过（`protocols` 在首轮并行负载中曾偶发一次超时，重跑 6/6 通过）。
+  - 发行包 `dist/OFDown-1.11.0-Windows-x64.zip`（18,218,779 字节，29 项含 `LICENSE`，SHA-256 `df988d7eafdddd873b2c6575bc0c91aaa19c41fa29d20c5dea4f972b8ce40184`）与 `dist/OFDown-1.11.0-Windows-x64.msi`（14,209,024 字节，29 项，SHA-256 `66317fac20e801c13d53e0c1eef99802683dc4e5337f4edc05be39461060f5e6`）已生成。
+  - `tests/test_archive.py dist/OFDown-1.11.0-Windows-x64.zip --http-connections` 通过（29 项）；`tests/test_bt_release.py dist/OFDown-1.11.0-Windows-x64 --previous dist/OFDown-1.10.1-Windows-x64` 通过（停发 7.501s 后恢复，跨版本自 `4,194,304` 字节续传完成，SHA-256 均为 `f1b564c9d9903f64e33d24f951f8edaa818a279faa4c72750c184b70edab15d8`；离线回环夹具显式写入关闭辅助发现的 `config.json`）。源码包散列见发行目录 `OFDown-1.11.0-SHA256SUMS.txt`。
+- **当前平台说明**：本版仅构建并验证 Windows x64 便携包、按用户 MSI 与源码包（未做代码签名与扩展商店发布）；Linux / macOS 实机验收与打包待后续在对应环境完成。
+
 ## 00　1.10.1 补丁版：1.10.0 评审修复与发行包复验
 
 针对 `doc/project-review-1.10.0.md` 列出的 16 项代码与交付问题完成修复，并同步补齐 `GPL-3.0-only` 许可证（`LICENSE`、`Cargo.toml`、`README.md` 及打包清单）、依赖安全升级与 Web 管理页内联 SVG favicon：

@@ -225,6 +225,7 @@ impl Transfer<'_> {
             session,
             extra,
             stats,
+            ..
         } = self.ready;
         let folder = j.folder.to_string_lossy().into_owned();
         let id = list.info_hash.as_string();

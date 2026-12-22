@@ -1,6 +1,7 @@
 //! OFDown's portable download engine. No Slint types cross this boundary.
 pub mod automation;
 pub mod bridge;
+pub mod config;
 pub mod control;
 mod destinations;
 pub mod discovery;

@@ -66,6 +66,7 @@ export component SettingsPage inherits Rectangle {
     in property <length> side-w: Ink.w-side;
     in property <string> version;
     in property <string> build-info;
+    in property <string> config-file;
     in property <string> shortcut-key: "Ctrl";
     in property <bool> windows-desktop;
     in property <bool> bt-enabled;
@@ -521,6 +522,19 @@ export component SettingsPage inherits Rectangle {
                                     enabled: !root.busy;
                                 }
                             }
+                            SettingCard {
+                                title: "统一配置文件 (config.json)";
+                                subtitle: "全部非敏感设置均以显式默认值保存在此 JSON 文件中（密码仍加密存库），手动编辑后重启即可生效。";
+                                FormItem {
+                                    label: "配置文件路径";
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Field { horizontal-stretch: 1; value: root.config-file; enabled: false; }
+                                        Btn { width: 88px; label: "打开位置"; outline: true; enabled: !root.busy; clicked => { root.execute("config-reveal", ""); } }
+                                        Btn { width: 88px; label: "复制路径"; outline: true; enabled: !root.busy; clicked => { root.execute("config-copy-path", ""); } }
+                                    }
+                                }
+                            }
                         }
 
                         // ===== 2. 下载与限速 (0 / 5) =====
@@ -548,7 +562,7 @@ export component SettingsPage inherits Rectangle {
                                     }
                                     FormItem {
                                         label: "网络错误自动重试 (0–5 次)";
-                                        Field { value <=> root.retries; hint: "3"; enabled: !root.busy; }
+                                        Field { value <=> root.retries; hint: "2"; enabled: !root.busy; }
                                     }
                                 }
                             }
@@ -589,12 +603,12 @@ export component SettingsPage inherits Rectangle {
                             spacing: 16px;
                             SettingCard {
                                 title: "下载路径与归档";
-                                subtitle: "留空默认目录时会沿用最近一次选择的文件夹。";
+                                subtitle: "新建下载将默认保存到下方目录，对应配置保存在 config.json 的 paths.default_folder。";
                                 FormItem {
                                     label: "默认保存目录";
                                     HorizontalLayout {
                                         spacing: 8px;
-                                        Field { horizontal-stretch: 1; value <=> root.default-folder; hint: "留空使用最近目录"; enabled: !root.busy; }
+                                        Field { horizontal-stretch: 1; value <=> root.default-folder; hint: "选择默认保存目录"; enabled: !root.busy; }
                                         Btn { width: 76px; label: "浏览"; outline: true; enabled: !root.busy; clicked => { root.execute("browse-pref", "default"); } }
                                     }
                                 }
@@ -608,7 +622,7 @@ export component SettingsPage inherits Rectangle {
                                         label: "最近目录记录数 (0–20)";
                                         HorizontalLayout {
                                             spacing: 8px;
-                                            Field { horizontal-stretch: 1; value <=> root.recent-limit; hint: "6"; enabled: !root.busy; }
+                                            Field { horizontal-stretch: 1; value <=> root.recent-limit; hint: "8"; enabled: !root.busy; }
                                             Btn { width: 108px; label: "清空最近目录"; outline: true; enabled: !root.busy; clicked => { root.execute("clear-recent", ""); } }
                                         }
                                     }
@@ -835,10 +849,10 @@ export component SettingsPage inherits Rectangle {
                             }
                             SettingCard {
                                 title: "在线 Tracker 列表订阅";
-                                subtitle: "24 小时内复用缓存，更新失败保留上次列表，最多 128 条。";
+                                subtitle: "24 小时内复用缓存，自动忽略 WebSocket 条目，更新失败保留上次列表，最多 128 条。";
                                 SettingToggle {
                                     label: "为公开任务自动添加在线 Tracker";
-                                    desc: "请使用可信 HTTPS 来源，更新后检查内容再点击保存生效。";
+                                    desc: "仅作用于非私有种子与公开磁链；点击「推荐列表」可一键填入国内可直连高速列表。";
                                     checked <=> root.subscribe;
                                     enabled: !root.busy;
                                 }
@@ -848,11 +862,18 @@ export component SettingsPage inherits Rectangle {
                                         horizontal-stretch: 1;
                                         value <=> root.feed-url;
                                         enabled: !root.busy && !root.refreshing;
-                                        hint: "HTTPS 纯文本列表地址";
+                                        hint: "https://cf.trackerslist.com/best.txt";
                                         edited => { root.execute("feed-edit", ""); }
                                     }
                                     Btn {
-                                        width: 98px;
+                                        width: 88px;
+                                        outline: true;
+                                        label: "推荐列表";
+                                        enabled: !root.busy && !root.refreshing;
+                                        clicked => { root.execute("feed-use-default", ""); }
+                                    }
+                                    Btn {
+                                        width: 92px;
                                         outline: true;
                                         label: root.refreshing ? "更新中" : "立即更新";
                                         enabled: !root.busy && !root.refreshing;
@@ -968,7 +989,7 @@ export component SettingsPage inherits Rectangle {
                             spacing: 16px;
                             SettingCard {
                                 title: "全局做种开关";
-                                subtitle: "默认全部关闭且零上传；需同时打开总开关与单任务授权才会上传分块。";
+                                subtitle: "开启「允许边下边传」后，新添加的 BT/磁力任务将自动参与互助上传，可显著提升公网下载速度；禁用 UPnP，开代理强禁监听。";
                                 SettingToggle {
                                     label: "允许 BT 做种与分块上传";
                                     desc: "只读成品模式，禁用 UPnP 自动端口映射；开 BT 代理时强制禁监听防泄露。";
@@ -1002,8 +1023,8 @@ export component SettingsPage inherits Rectangle {
                                         Field { value <=> root.seeding-max-seeds; hint: "2"; enabled: root.seeding-enabled && !root.busy; }
                                     }
                                     FormItem {
-                                        label: "上传慢速阈值 (KiB/s)";
-                                        Field { value <=> root.seeding-slow-kib; hint: "10"; enabled: root.seeding-enabled && !root.busy; }
+                                        label: "上传慢速阈值 (KiB/s，0 表示跟随引擎默认)";
+                                        Field { value <=> root.seeding-slow-kib; hint: "0"; enabled: root.seeding-enabled && !root.busy; }
                                     }
                                 }
                             }
@@ -1026,7 +1047,7 @@ export component SettingsPage inherits Rectangle {
                                     enabled: root.seeding-enabled && !root.busy;
                                     VerticalLayout {
                                         alignment: center;
-                                        Field { width: 108px; value <=> root.seeding-duration-min; hint: "180"; enabled: root.seeding-enabled && root.seeding-duration-on && !root.busy; }
+                                        Field { width: 108px; value <=> root.seeding-duration-min; hint: "1440"; enabled: root.seeding-enabled && root.seeding-duration-on && !root.busy; }
                                     }
                                 }
                                 Rule {}
@@ -1517,10 +1538,10 @@ export component SettingsPage inherits Rectangle {
                                 SettingToggle { label: "启用本地诊断日志（默认关闭）"; checked <=> root.log-enabled; enabled: !root.busy; }
                                 Rule {}
                                 FormItem {
-                                    label: "日志保存目录（留空使用数据目录 logs 文件夹）";
+                                    label: "日志保存目录（默认使用数据目录下的 logs 文件夹）";
                                     HorizontalLayout {
                                         spacing: 8px;
-                                        Field { horizontal-stretch: 1; value <=> root.log-folder; hint: "留空使用默认路径"; enabled: root.log-enabled && !root.busy; }
+                                        Field { horizontal-stretch: 1; value <=> root.log-folder; hint: "选择日志保存目录"; enabled: root.log-enabled && !root.busy; }
                                         Btn { width: 76px; label: "浏览"; outline: true; enabled: root.log-enabled && !root.busy; clicked => { root.execute("browse-log", ""); } }
                                     }
                                 }

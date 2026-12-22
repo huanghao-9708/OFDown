@@ -4,7 +4,7 @@ use ofdown::{
     BtProxyMode, LogOptions, LogRetainUnit, NetworkOptions, ProxyCredentials, local_interface_hints,
 };
 
-pub(super) fn load(ui: &App, view: &View) {
+pub(super) fn load(ui: &App, root: &Path, view: &View) {
     let net = &view.settings.network;
     ui.set_http_proxy_auth(net.http_proxy_auth);
     ui.set_http_proxy_user(view.http_username.clone().into());
@@ -50,13 +50,11 @@ pub(super) fn load(ui: &App, view: &View) {
 
     let log = &view.settings.logging;
     ui.set_log_enabled(log.enabled);
-    ui.set_log_folder(
-        log.folder
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default()
-            .into(),
-    );
+    let log_dir = log
+        .folder
+        .clone()
+        .unwrap_or_else(|| ofdown::config::default_log_folder(root));
+    ui.set_log_folder(log_dir.to_string_lossy().as_ref().into());
     ui.set_log_rotate_size(log.rotate_on_size);
     ui.set_log_max_kib(log.max_kib.to_string().into());
     ui.set_log_prune_old(log.prune_old);
@@ -86,6 +84,7 @@ pub(super) fn blocked_list(ui: &App) -> Vec<String> {
 
 pub(super) fn read(
     ui: &App,
+    root: &Path,
     view: &View,
     proxy: &str,
 ) -> ofdown::Result<(NetworkOptions, ProxyCredentials, LogOptions, bool, bool)> {
@@ -214,7 +213,7 @@ pub(super) fn read(
     let log_dir = ui.get_log_folder();
     let logging = LogOptions {
         enabled: log_enabled,
-        folder: (!log_dir.trim().is_empty()).then(|| PathBuf::from(log_dir.trim())),
+        folder: ofdown::config::normalize_log_folder(root, log_dir.as_str()),
         rotate_on_size: log_rotate_size,
         max_kib,
         prune_old: log_prune_old,

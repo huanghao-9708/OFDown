@@ -30,6 +30,15 @@ impl Draft {
         show_cache(ui, &self.0.lock().unwrap());
     }
 
+    pub fn use_default(&self, ui: &App, service: &Service) {
+        if ui.get_refreshing() || ui.get_busy() || ui.get_modal() != 3 {
+            return;
+        }
+        ui.set_feed_url(ofdown::discovery::DEFAULT_TRACKER_FEED.into());
+        ui.set_subscribe(true);
+        self.refresh(ui, service);
+    }
+
     pub fn read(&self, ui: &App) -> ofdown::Result<Discovery> {
         let mut draft = self.0.lock().unwrap().clone();
         draft.dht = match ui.get_dht_mode() {
