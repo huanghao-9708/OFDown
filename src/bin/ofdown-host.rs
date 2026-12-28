@@ -23,6 +23,18 @@ fn read_request(mut input: impl Read) -> Option<Message> {
     serde_json::from_slice(&frame).ok()
 }
 
+#[cfg(windows)]
+fn allow_desktop_foreground() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+    // SAFETY: 标准 Win32 进程级调用，无指针解引用；仅在需要桌面端弹出确认窗口前移交前台激活权。
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+}
+
+#[cfg(not(windows))]
+fn allow_desktop_foreground() {}
+
 fn run() -> bridge::DownloadReply {
     let reply = |status| bridge::DownloadReply {
         status,
@@ -51,10 +63,18 @@ fn run() -> bridge::DownloadReply {
     let root = data_folder();
     runtime.block_on(async {
         match message {
-            Message::Link { url } => reply(bridge::send(&root, &url).await),
+            Message::Link { url } => {
+                allow_desktop_foreground();
+                reply(bridge::send(&root, &url).await)
+            }
             Message::Probe { probe: true } => reply(bridge::probe(&root).await),
             Message::Probe { probe: false } => reply("invalid"),
-            Message::Download(item) => bridge::send_download(&root, &item).await,
+            Message::Download(item) => {
+                if !item.auto_start {
+                    allow_desktop_foreground();
+                }
+                bridge::send_download(&root, &item).await
+            }
         }
     })
 }

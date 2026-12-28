@@ -10,7 +10,7 @@ const host = "org.ofdown.bridge";
 const messages = {
   accepted: "已发送，请在 OFDown 确认下载。",
   started: "已接管并加入 OFDown 下载队列。",
-  opened: "已在 OFDown 打开确认窗口，原浏览器下载已保留。",
+  opened: "已接管，请在 OFDown 确认下载。",
   rejected: "OFDown 未能建立任务，已保留浏览器原下载。",
   busy: "OFDown 正在编辑任务或响应超时，已保留浏览器原下载。",
   invalid: "请使用不带账号密码的 HTTP(S) 直链。",
@@ -183,18 +183,22 @@ async function takeoverDownload(item, allowPending, deferSuggest = false, lease 
   const result = await sendLink(targetUrl, meta);
   // 共享截止时间检查：若放行定时器已经触发，严禁迟到回执取消或擦除浏览器原下载。
   if (lease?.released) return false;
-  // 只有自动接管模式明确收到 taskId（已写入桌面任务库）才允许取消原下载；确认模式保留原下载。
+  // 自动开始模式必须收到真实 taskId（确认已写入桌面任务库）才取消浏览器下载；
+  // 确认模式在桌面端明确打开下载确认窗口后即取消浏览器下载，避免浏览器继续弹出「另存为」保存框。
   const confirmedCreated = meta?.autoStart === true && result.status === "accepted" && Boolean(result.taskId);
-  if (confirmedCreated) {
+  const confirmedOpened = !meta?.autoStart && (result.status === "opened" || result.status === "accepted");
+  if (confirmedCreated || confirmedOpened) {
     try {
       const [latest] = await webext.downloads.search({ id: item.id });
       if (lease?.released) return false;
-      if (latest && latest.state !== "complete") {
+      if (!latest) return true;
+      if (latest.state !== "complete") {
         await webext.downloads.cancel(item.id);
-        await webext.downloads.erase({ id: item.id });
+        try {
+          await webext.downloads.erase({ id: item.id });
+        } catch { /* 清理浏览器下载记录失败不影响已取消状态 */ }
         return true;
       }
-      return !latest;
     } catch { /* 若下载已自然完成或已被用户删除，绝不误删文件 */ }
     return false;
   }

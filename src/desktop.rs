@@ -756,7 +756,9 @@ impl View {
         let visible = ui.show().is_ok();
         if visible {
             self.hidden_in_tray = false;
-            ui.window().set_minimized(false);
+            if ui.window().is_minimized() {
+                ui.window().set_minimized(false);
+            }
             focus_main_window(tray.icon());
             tray.sync(ui, self.needs_tray(self.active(), false));
         }
@@ -1824,15 +1826,28 @@ impl TrayState {
     }
 }
 
-/// 在 Windows 上将已显示或刚恢复的主窗口还原并提到前台激活。
 #[cfg(windows)]
-fn focus_main_window(tray_icon: Option<&TrayIcon>) {
+fn allow_existing_foreground() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+    // SAFETY: 标准 Win32 进程级调用，用于在单实例唤醒前向已有实例移交前台激活权。
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+}
+
+#[cfg(not(windows))]
+fn allow_existing_foreground() {}
+
+/// 在 Windows 上查找 OFDown 主窗口句柄（排除托盘隐藏窗口）。
+#[cfg(windows)]
+fn find_main_window(
+    skip: windows_sys::Win32::Foundation::HWND,
+) -> windows_sys::Win32::Foundation::HWND {
     use windows_sys::{
         Win32::{
             Foundation::{HWND, LPARAM},
             UI::WindowsAndMessaging::{
                 EnumWindows, GW_OWNER, GetWindow, GetWindowTextW, GetWindowThreadProcessId,
-                IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
             },
         },
         core::BOOL,
@@ -1851,14 +1866,17 @@ fn focus_main_window(tray_icon: Option<&TrayIcon>) {
             return 1;
         }
         let mut pid = 0u32;
+        // SAFETY: GetWindowThreadProcessId 写入栈上有效的 pid 变量。
         unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
         if pid != search.pid {
             return 1;
         }
+        // SAFETY: 仅查询当前句柄的 owner 关系，不解引用返回值。
         if !unsafe { GetWindow(hwnd, GW_OWNER) }.is_null() {
             return 1;
         }
         let mut title = [0u16; 64];
+        // SAFETY: title 为有效定长 UTF-16 缓冲区，长度显式传入。
         let len = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) };
         if len > 0 && String::from_utf16_lossy(&title[..len as usize]).starts_with("OFDown") {
             search.found = hwnd;
@@ -1869,21 +1887,150 @@ fn focus_main_window(tray_icon: Option<&TrayIcon>) {
 
     let mut search = Search {
         pid: std::process::id(),
-        skip: tray_icon
-            .map(TrayIcon::window_handle)
-            .unwrap_or(std::ptr::null_mut()),
+        skip,
         found: std::ptr::null_mut(),
     };
     // SAFETY: 回调与栈上 search 在本次同步枚举调用期间有效。
     unsafe {
         EnumWindows(Some(inspect), std::ptr::from_mut(&mut search) as LPARAM);
-        if !search.found.is_null() {
-            if IsIconic(search.found) != 0 {
-                ShowWindow(search.found, SW_RESTORE);
-            }
-            SetForegroundWindow(search.found);
-        }
     }
+    search.found
+}
+
+/// 在 Windows 上将目标窗口还原并强力提到屏幕最前方激活（突破后台进程前台锁）。
+#[cfg(windows)]
+fn bring_hwnd_to_front(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::{
+        System::Threading::{AttachThreadInput, GetCurrentThreadId},
+        UI::{
+            Input::KeyboardAndMouse::SetActiveWindow,
+            WindowsAndMessaging::{
+                BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, HWND_NOTOPMOST,
+                HWND_TOPMOST, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
+                SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos,
+                ShowWindow, SwitchToThisWindow,
+            },
+        },
+    };
+
+    if hwnd.is_null() {
+        return false;
+    }
+
+    // SAFETY: 所有调用均针对当前进程已校验的非空顶层窗口句柄，线程输入附加与分离严格成对执行。
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else if IsWindowVisible(hwnd) == 0 {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+
+        let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() == hwnd {
+            BringWindowToTop(hwnd);
+            return true;
+        }
+
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+        let fg_tid = if !fg.is_null() && fg != hwnd {
+            GetWindowThreadProcessId(fg, std::ptr::null_mut())
+        } else {
+            0
+        };
+
+        let attached_fg =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        let attached_target = target_tid != 0
+            && target_tid != cur_tid
+            && target_tid != fg_tid
+            && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+
+        // 先短暂提升至置顶层拉到浏览器上方并激活焦点，随后恢复普通层级，避免后续永久遮挡其他软件。
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        SetActiveWindow(hwnd);
+        SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+
+        if attached_target {
+            AttachThreadInput(cur_tid, target_tid, 0);
+        }
+        if attached_fg {
+            AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+
+        if GetForegroundWindow() != hwnd {
+            SwitchToThisWindow(hwnd, 1);
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(hwnd);
+        }
+
+        GetForegroundWindow() == hwnd
+    }
+}
+
+/// 在 Windows 上将已显示或刚恢复的主窗口还原并提到屏幕最前方激活。
+#[cfg(windows)]
+fn focus_main_window(tray_icon: Option<&TrayIcon>) {
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic, IsWindowVisible},
+    };
+
+    let skip_raw = tray_icon
+        .map(|icon| icon.window_handle() as usize)
+        .unwrap_or(0);
+    let hwnd = find_main_window(skip_raw as HWND);
+    let _ = bring_hwnd_to_front(hwnd);
+    // 窗口刚从托盘恢复或浏览器取消下载瞬间可能发生短暂焦点竞争，80ms 后若仍未处于前台再补做一次置前。
+    slint::Timer::single_shot(std::time::Duration::from_millis(80), move || {
+        let hwnd = find_main_window(skip_raw as HWND);
+        if hwnd.is_null() {
+            return;
+        }
+        // SAFETY: 仅对当前进程重新枚举到的有效句柄查询状态。
+        let should_retry = unsafe {
+            IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && GetForegroundWindow() != hwnd
+        };
+        if should_retry {
+            bring_hwnd_to_front(hwnd);
+        }
+    });
 }
 
 #[cfg(not(windows))]
@@ -2022,6 +2169,7 @@ pub fn run() -> Result<(), String> {
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?;
+            allow_existing_foreground();
             let delivered = if let Some(open) = open.as_deref() {
                 rt.block_on(ofdown::bridge::open_bt(&root, open))
             } else {
@@ -2343,12 +2491,13 @@ pub fn run() -> Result<(), String> {
                         return;
                     }
                     let mut v = state.borrow_mut();
-                    if !v.restore_window(&ui, &exec_tray) {
+                    if ui.show().is_err() {
                         let _ = reply.send(ofdown::bridge::BrowserAck::Busy);
                         return;
                     }
                     v.browser_form(&ui, item);
-                    // 确认模式仅打开了弹窗，尚未建立任务；回报 Opened 让扩展保留浏览器原下载。
+                    let _ = v.restore_window(&ui, &exec_tray);
+                    // 确认模式成功打开桌面确认弹窗后回报 Opened，通知浏览器扩展取消原下载。
                     let _ = reply.send(if ui.get_modal() == 1 {
                         ofdown::bridge::BrowserAck::Opened
                     } else {
@@ -2472,7 +2621,6 @@ pub fn run() -> Result<(), String> {
                                 let _ = reply.send(false);
                                 return;
                             }
-                            ui.invoke_execute("tray-show".into(), "".into());
                             let cmd =
                                 if parse_source(&url).is_ok_and(|(protocol, _)| protocol.p2p()) {
                                     "system-open"
@@ -2480,6 +2628,7 @@ pub fn run() -> Result<(), String> {
                                     "browser"
                                 };
                             ui.invoke_execute(cmd.into(), url.into());
+                            ui.invoke_execute("tray-show".into(), "".into());
                             let _ = reply.send(ui.get_modal() == 1);
                         }
                     }

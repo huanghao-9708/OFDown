@@ -407,8 +407,8 @@ test("firefox waits on onCreated/onChanged until metadata resolves before takeov
   assert.deepEqual(dlActions, [["pause", 19], ["cancel", 19], ["erase", 19]]);
 });
 
-test("confirm mode, missing taskId, late reply and duplicates never cancel browser download", async () => {
-  // 1. 确认模式返回 opened：保留浏览器原下载
+test("confirm mode cancels browser download once dialog opens, while failures and late replies fall back safely", async () => {
+  // 1. 确认模式返回 opened：OFDown 已弹出确认窗口，应取消并清理浏览器下载且不得调用 suggest（防止弹保存文件框）
   let openedSuggested = false;
   const opened = setupDownloads("chrome", {
     chromiumStyle: true,
@@ -419,8 +419,35 @@ test("confirm mode, missing taskId, late reply and duplicates never cancel brows
     id: 101, state: "in_progress", url: "https://cdn.example/confirm.zip", filename: "confirm.zip",
   }, () => { openedSuggested = true; });
   await new Promise(resolve => setTimeout(resolve, 20));
-  assert.equal(openedSuggested, true);
-  assert.deepEqual(opened.dlActions, []);
+  assert.equal(openedSuggested, false);
+  assert.deepEqual(opened.dlActions, [["cancel", 101], ["erase", 101]]);
+  assert.equal(opened.ui.badge, "✓");
+
+  // 1b. 确认模式下桌面繁忙或拒绝：放行交还浏览器原下载
+  let confirmBusySuggested = false;
+  const confirmBusy = setupDownloads("chrome", {
+    chromiumStyle: true,
+    initialRules: { autoCapture: true, autoStart: false },
+    nativeReply: () => ({ status: "busy" }),
+  });
+  confirmBusy.events.determining({
+    id: 103, state: "in_progress", url: "https://cdn.example/busy.zip", filename: "busy.zip",
+  }, () => { confirmBusySuggested = true; });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(confirmBusySuggested, true);
+  assert.deepEqual(confirmBusy.dlActions, []);
+
+  // 1c. Firefox 确认模式返回 opened：先 pause，确认弹窗打开后 cancel 并 erase
+  const ffConfirm = setupDownloads("browser", {
+    chromiumStyle: false,
+    initialRules: { autoCapture: true, autoStart: false },
+    nativeReply: () => ({ status: "opened" }),
+  });
+  ffConfirm.events.created({
+    id: 104, state: "in_progress", url: "https://cdn.example/ff.zip", filename: "/tmp/ff.zip",
+  });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(ffConfirm.dlActions, [["pause", 104], ["cancel", 104], ["erase", 104]]);
 
   // 2. 自动模式缺少 taskId 的 accepted：严禁取消浏览器原下载
   let noIdSuggested = false;

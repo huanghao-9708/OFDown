@@ -100,7 +100,7 @@ pub struct DownloadReply {
 pub enum BrowserAck {
     /// 自动接管任务已写入数据库并返回真实任务编号。
     Created(String),
-    /// 确认模式仅打开了桌面弹窗，尚未建立任务，浏览器应保留原下载。
+    /// 确认模式已打开桌面下载确认弹窗，等待用户确认下载。
     Opened,
     /// 桌面正忙或超时。
     Busy,

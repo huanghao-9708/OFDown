@@ -1,5 +1,19 @@
 # OFDown 验证报告
 
+## 00　1.11.1：浏览器接管消除保存弹窗与确认窗口置前激活
+
+在 `1.11.0` 基线之上，修复浏览器全局自动接管与 Windows 桌面确认窗口激活两项核心交互问题：
+
+- **消除浏览器接管后仍弹出「下载保存文件框」**：修改 `browser/extension/worker.js`，在全局自动接管「确认模式」（`autoStart: false`）下，当 OFDown 桌面端成功打开下载确认窗口并返回 `opened`（或无附加元数据时的 `accepted`）后，立即取消并清理浏览器原下载，不再调用 `suggest()`，彻底阻止 Chrome/Edge 弹出「另存为」保存对话框；同时将 `erase` 单独异常保护，并继续保留离线、繁忙、拒绝、迟到回执（> 2.5s）、已完成文件及自动模式缺 `taskId` 时的安全交还浏览器机制。
+- **Windows 弹出下载确认页面强制显示在屏幕最前方**：在 `src/bin/ofdown-host.rs`（非探活、非静默直下场景）与 `src/desktop.rs`（单实例唤醒）中调用 `AllowSetForegroundWindow(ASFW_ANY)` 移交前台激活权；重构 `src/desktop.rs` 窗口置前流程，先填充确认表单再恢复并置前，避免对未最小化的最大化窗口误调用 `set_minimized(false)`，结合 `AttachThreadInput`、短暂 `HWND_TOPMOST` 抬升、`BringWindowToTop`、`SetForegroundWindow`、`SetActiveWindow`、恢复 `HWND_NOTOPMOST` 及 `SwitchToThisWindow` 保底，并增加 80 ms 后的轻量条件复检，确保从后台/最小化/托盘弹出时稳定显示在浏览器正前方且不永久遮挡其他软件。
+- **回归与产物校验**：
+  - `cargo fmt --check`、全特性与仅 BT CLI 双配置 `cargo clippy --locked --release --all-targets -- -D warnings` 均零警告通过。
+  - `node --test tests/browser.cjs`（15/15，新增确认模式取消且不调 `suggest`、繁忙放行与 Firefox 确认模式覆盖）、`python -B tests/test_registration.py`（1/1）、`python -B scripts/roadmap.py --check`（258 条）全部通过。
+  - 全量 `--release` 测试：`lib` 43/43、`main` 4/4、`automation` 4/4、`bridge` 3/3、`cli` 3/3、`download` 21/21、`management` 8/8、`parallel` 10/10、`protocols` 6/6、`seeding` 5/5、`torrent` 16/16、`web` 6/6 共 125 项全部通过。
+  - 发行包 `dist/OFDown-1.11.1-Windows-x64.zip`（18,215,900 字节，29 项含 `LICENSE`，SHA-256 `2250c98d1cb07bbcf7c717b20d7963f11562a4707a00f7fc50d2cf57e21132f0`）与 `dist/OFDown-1.11.1-Windows-x64.msi`（14,204,928 字节，29 项，SHA-256 `d31a6447914da580b25bb34cafd1bd354f880f73f1b9c39f0eba8c62ac7594bb`）已生成。
+  - `tests/test_archive.py dist/OFDown-1.11.1-Windows-x64.zip --http-connections` 通过（29 项）；`tests/test_bt_release.py dist/OFDown-1.11.1-Windows-x64 --previous dist/OFDown-1.11.0-Windows-x64` 通过（停发 7.507s 后恢复，跨版本自 `4,194,304` 字节续传完成，SHA-256 均为 `f1b564c9d9903f64e33d24f951f8edaa818a279faa4c72750c184b70edab15d8`）。源码包散列见发行目录 `OFDown-1.11.1-SHA256SUMS.txt`。
+- **当前平台说明**：本版仅构建并验证 Windows x64 便携包、按用户 MSI 与源码包（未做代码签名与扩展商店发布）；Linux / macOS 实机验收与打包待后续在对应环境完成。
+
 ## 00　1.11.0：托盘常驻、显式配置文件与 BT 节点发现升级
 
 在 `1.10.1` 基线及 `Cargo.lock` 安全依赖升级（提交 `6f6abca`）之上，完成三项核心体验与引擎升级：
